@@ -411,7 +411,13 @@ impl Sender {
             .create_new(true)
             .open(&self.recovery_review_marker)
         {
-            Ok(file) => file.sync_all().map_err(HostError::Io),
+            Ok(mut file) => {
+                let origin = crate::source_review::RecoveryOrigin::from_clock(
+                    self.store.replica().clock()).map_err(HostError::Io)?;
+                let bytes = serde_json::to_vec(&origin).map_err(|_| HostError::Configuration)?;
+                file.write_all(&bytes).map_err(HostError::Io)?;
+                file.sync_all().map_err(HostError::Io)
+            }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
             Err(error) => Err(HostError::Io(error)),
         }
@@ -457,7 +463,14 @@ impl Sender {
             return Err(HostError::Configuration);
         }
         self.store.refresh().map_err(HostError::Store)?;
-        crate::source_review::archive(&root, self.store.replica(), &output)
+        let bytes = read_bounded(&self.recovery_review_marker, 128 * 1024)?;
+        let origin = if bytes.is_empty() { None } else {
+            Some(serde_json::from_slice(&bytes).map_err(|_| HostError::Configuration)?)
+        };
+        if let Some(origin) = &origin {
+            crate::source_review::RecoveryOrigin::context(origin).map_err(HostError::Io)?;
+        }
+        crate::source_review::archive(&root, self.store.replica(), &output, origin)
             .map_err(HostError::Io)
     }
 

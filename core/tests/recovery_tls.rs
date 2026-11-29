@@ -224,6 +224,9 @@ fn pinned_tls_peer_supplies_anchor_then_catchup_satisfies_startup_gate() {
         let report = recovered.archive_recovered_source(&recovered_source, &archive).unwrap();
         assert_eq!(report.missing, vec![vec!["next.tja".to_owned()]]);
         assert_eq!(report.files.len(), 2);
+        let origin = report.recovery_origin.as_ref().unwrap();
+        assert_eq!(origin.id.len(), 32);
+        assert!(origin.frontier.is_empty());
         assert_eq!(std::fs::read(archive.join("source/song.tja")).unwrap(), b"anchor exchange");
         assert_eq!(std::fs::read(archive.join("source/unsent/nested/draft.tja")).unwrap(),
             b"local draft not sent");
@@ -287,6 +290,13 @@ fn pinned_tls_peer_supplies_anchor_then_catchup_satisfies_startup_gate() {
         assert!(!verify().status.success());
         let manifest_path = archive.join("manifest.json");
         let original_manifest = std::fs::read(&manifest_path).unwrap();
+        let mut bad_origin: serde_json::Value = serde_json::from_slice(&original_manifest).unwrap();
+        bad_origin["recovery_origin"]["frontier"] = serde_json::json!([
+            {"peer": "invalid", "sequence": 1}
+        ]);
+        std::fs::write(&manifest_path, bad_origin.to_string()).unwrap();
+        assert!(p2p_sync_core::source_review::verify_archive(&archive).is_err());
+        std::fs::write(&manifest_path, &original_manifest).unwrap();
         let mut omitted: serde_json::Value = serde_json::from_slice(&original_manifest).unwrap();
         omitted["files"].as_array_mut().unwrap().remove(0);
         std::fs::write(&manifest_path, omitted.to_string()).unwrap();

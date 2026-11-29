@@ -9,7 +9,7 @@ use crate::{
     local_target::open_root,
     names::{collision_key, recovery_name},
     projection::Projection,
-    replica::{Change, EntryKind, EventId, Replica},
+    replica::{Change, EntryKind, EventId, Replica, VersionVector},
 };
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -18,6 +18,58 @@ pub struct SourceArchiveReport {
     pub files: Vec<ArchivedSourceFile>,
     pub directories: Vec<Vec<String>>,
     pub missing: Vec<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_origin: Option<RecoveryOrigin>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct RecoveryOrigin {
+    pub id: String,
+    pub frontier: Vec<RecoveryFrontier>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct RecoveryFrontier {
+    pub peer: String,
+    pub sequence: u64,
+}
+
+impl RecoveryOrigin {
+    pub(crate) fn from_clock(clock: &VersionVector) -> io::Result<Self> {
+        let mut id = [0u8; 16];
+        getrandom::fill(&mut id).map_err(|error| io::Error::other(error.to_string()))?;
+        Ok(Self {
+            id: id.iter().map(|byte| format!("{byte:02x}")).collect(),
+            frontier: clock.iter().map(|(peer, sequence)| RecoveryFrontier {
+                peer: peer.iter().map(|byte| format!("{byte:02x}")).collect(),
+                sequence: *sequence,
+            }).collect(),
+        })
+    }
+
+    pub(crate) fn context(&self) -> io::Result<VersionVector> {
+        let valid_hex = |value: &str, bytes: usize| {
+            value.len() == bytes * 2 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+        };
+        if !valid_hex(&self.id, 16) || self.frontier.len() > 1024 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid recovery origin"));
+        }
+        let mut clock = VersionVector::new();
+        for head in &self.frontier {
+            if !valid_hex(&head.peer, 32) || head.sequence == 0 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid recovery frontier"));
+            }
+            let bytes = (0..32).map(|index| {
+                u8::from_str_radix(&head.peer[index * 2..index * 2 + 2], 16)
+            }).collect::<Result<Vec<_>, _>>()
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid recovery peer"))?;
+            let peer: [u8; 32] = bytes.try_into().expect("32 parsed bytes");
+            if clock.insert(peer, head.sequence).is_some() {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "duplicate recovery peer"));
+            }
+        }
+        Ok(clock)
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -141,7 +193,8 @@ fn format_event(id: EventId) -> String {
 
 /// Save physical review candidates without modifying the source or emitting
 /// an event. A missing manifest means this new archive is incomplete.
-pub(crate) fn archive(root: &Path, replica: &Replica, output: &Path)
+pub(crate) fn archive(root: &Path, replica: &Replica, output: &Path,
+                      recovery_origin: Option<RecoveryOrigin>)
     -> io::Result<SourceArchiveReport>
 {
     let paths = candidates(root, replica)?;
@@ -151,6 +204,7 @@ pub(crate) fn archive(root: &Path, replica: &Replica, output: &Path)
     fs::create_dir(&saved)?;
     let mut report = SourceArchiveReport {
         candidates: paths.clone(), files: Vec::new(), directories: Vec::new(), missing: Vec::new(),
+        recovery_origin,
     };
     let mut covered = Vec::<Vec<String>>::new();
     for path in paths {
@@ -191,6 +245,9 @@ pub fn verify_archive(output: &Path) -> io::Result<SourceArchiveReport> {
     }
     let report: SourceArchiveReport = serde_json::from_slice(&bytes)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid archive manifest"))?;
+    if let Some(origin) = &report.recovery_origin {
+        origin.context()?;
+    }
     let root = archive.open_dir_nofollow("source")?;
     let mut seen = BTreeSet::new();
     let mut expected_directories = BTreeSet::new();
