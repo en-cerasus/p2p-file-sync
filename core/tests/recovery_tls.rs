@@ -143,6 +143,34 @@ fn archived_offline_edits_become_concurrent_with_remote_delete_and_edit() {
         .any(|item| item["conflict"] == true && item["bytes"] == 13));
     assert_eq!(std::fs::read(source.join("song.tja")).unwrap(), b"offline song edit");
     assert_eq!(std::fs::read(source.join("other.tja")).unwrap(), b"offline other edit");
+    let receiver_config = setup.join("receiver/direct.json");
+    let mut receiver: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&receiver_config).unwrap()).unwrap();
+    let second_endpoint: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(setup.join("sender/direct.json")).unwrap()).unwrap();
+    let listener = recovered.bind().unwrap();
+    receiver["address"] = listener.local_addr().unwrap().to_string().into();
+    receiver["server_pin"] = second_endpoint["server_pin"].clone();
+    receiver["server_name"] = second_endpoint["server_name"].clone();
+    receiver["event_peer"] = first_id.peer.iter()
+        .map(|byte| format!("{byte:02x}")).collect::<String>().into();
+    receiver.as_object_mut().unwrap().remove("fallback_peers");
+    std::fs::write(&receiver_config, receiver.to_string()).unwrap();
+    let destination = root.path().join("receiver-files");
+    std::fs::create_dir(&destination).unwrap();
+    std::thread::scope(|threads| {
+        let server = threads.spawn(|| {
+            let (socket, _) = listener.accept().unwrap();
+            recovered.serve(socket).unwrap();
+        });
+        let summary = pull_from_config(&receiver_config, &root.path().join("receiver-state"),
+            &destination).unwrap();
+        assert!(summary.events_added >= 9);
+        server.join().unwrap();
+    });
+    assert!(!destination.join("song.tja").exists());
+    assert!(!destination.join("other.tja").exists());
+    assert!(!destination.join("third.tja").exists());
 }
 
 #[test]
@@ -612,7 +640,15 @@ fn receiver_anchor_rejects_restored_old_database_before_touching_destination() {
 
     sender.revise("song.tja", None).unwrap();
     pull_once(&mut sender);
+    // Windows applies the deletion immediately. macOS has no conditional
+    // existing-file adapter, so the prior file remains pending recovery.
+    #[cfg(windows)]
     assert!(!destination.join("song.tja").exists());
+    #[cfg(not(windows))]
+    assert_eq!(
+        std::fs::read(destination.join("song.tja")).unwrap(),
+        b"deleted after first pull"
+    );
     let anchor = setup.join("receiver-anchor.bin");
     sender.export_recovery_anchor(&anchor).unwrap();
     let peer: String = trusted_peer
@@ -656,6 +692,7 @@ fn receiver_anchor_rejects_restored_old_database_before_touching_destination() {
     std::fs::copy(&old_database, &database).unwrap();
     std::fs::remove_dir_all(&witness).unwrap();
     std::fs::rename(&old_witness, &witness).unwrap();
+    let destination_before_rejection = std::fs::read(destination.join("song.tja")).ok();
     assert!(matches!(
         pull_from_config(&receiver_config, &state, &destination),
         Err(HostError::Recovery(RecoveryError::Behind(_)))
@@ -680,7 +717,10 @@ fn receiver_anchor_rejects_restored_old_database_before_touching_destination() {
         },
         8
     );
-    assert!(!destination.join("song.tja").exists());
+    assert_eq!(
+        std::fs::read(destination.join("song.tja")).ok(),
+        destination_before_rejection
+    );
 
     std::fs::write(destination.join("song.tja"), b"deleted after first pull").unwrap();
     std::thread::scope(|threads| {
