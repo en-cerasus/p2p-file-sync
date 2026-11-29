@@ -194,7 +194,7 @@ impl Replica {
         self.events.insert(event.id, event);
     }
 
-    fn heads_at(&self, object: ObjectId, context: &VersionVector) -> BTreeSet<EventId> {
+    pub(crate) fn heads_at(&self, object: ObjectId, context: &VersionVector) -> BTreeSet<EventId> {
         let mut heads = BTreeSet::new();
         if let Some(history) = self.history.get(&object) {
             // History is applied in causal order, including when different

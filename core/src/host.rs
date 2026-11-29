@@ -29,7 +29,8 @@ use crate::{
     projection::Projection,
     publish::{
         publish_directory_path, publish_file, publish_tree, refresh_tree, relocate_file,
-        relocate_file_with_content, resolve_file_conflict, restore_archived_file, revise_file,
+        relocate_file_with_content, publish_recovered_revision, resolve_file_conflict,
+        restore_archived_file, revise_file,
         store_file, PublishError, TreeSummary,
     },
     recovery::{self, RecoveryError},
@@ -484,6 +485,79 @@ impl Sender {
         self.store.refresh().map_err(HostError::Store)?;
         let report = crate::source_review::verify_archive(archive).map_err(HostError::Io)?;
         Ok(crate::source_review::preview_adoption(&report, self.store.replica()))
+    }
+
+    /// Reissue one archived local edit at the pre-recovery frontier. Remote
+    /// changes remain as concurrent heads and require explicit resolution.
+    pub fn adopt_recovered_source_file(
+        &mut self,
+        archive: &Path,
+        shared_path: &str,
+    ) -> Result<EventId, HostError> {
+        let _lock = self.lock_state()?;
+        if !self.recovery_review_marker.try_exists().map_err(HostError::Io)? {
+            return Err(HostError::RecoveryReviewRequired);
+        }
+        let saved = read_bounded(&self.recovery_review_marker, 128 * 1024)?;
+        let marker: crate::source_review::RecoveryOrigin = serde_json::from_slice(&saved)
+            .map_err(|_| HostError::Configuration)?;
+        let context = marker.context().map_err(HostError::Io)?;
+        let report = crate::source_review::verify_archive(archive).map_err(HostError::Io)?;
+        let origin = report.recovery_origin.as_ref().ok_or(HostError::Configuration)?;
+        if origin.id != marker.id || origin.context().map_err(HostError::Io)? != context {
+            return Err(HostError::Configuration);
+        }
+        let target: Vec<_> = shared_path.split('/').map(collision_key)
+            .collect::<Result<_, _>>()
+            .map_err(|error| HostError::Publish(PublishError::InvalidName(error)))?;
+        let file = report.files.iter().find(|file| {
+            file.path.iter().map(|name| collision_key(name)).collect::<Result<Vec<_>, _>>()
+                .is_ok_and(|key| key == target)
+        }).ok_or(HostError::Configuration)?;
+        self.store.refresh().map_err(HostError::Store)?;
+        let base = {
+            let replica = self.store.replica();
+            let before = Projection::at(replica, &context);
+            let mut candidates = replica.objects().filter(|&object| {
+                before.path(object).ok().and_then(|path| {
+                    path.into_iter().map(collision_key).collect::<Result<Vec<_>, _>>().ok()
+                }).is_some_and(|path| path == target)
+            });
+            let object = candidates.next().ok_or(HostError::Configuration)?;
+            if candidates.next().is_some() || replica.has_conflict(object) {
+                return Err(HostError::Publish(PublishError::NameConflict));
+            }
+            let visible = replica.heads_at(object, &context);
+            if visible.len() != 1 {
+                return Err(HostError::Publish(PublishError::StaleBase));
+            }
+            let base = *visible.first().expect("one visible head");
+            if !replica.get(base).and_then(|event| event.change.entry())
+                .is_some_and(|entry| matches!(entry.kind, EntryKind::File(_)))
+            {
+                return Err(HostError::Publish(PublishError::StaleBase));
+            }
+            let current = Projection::new(replica);
+            for other in replica.objects().filter(|&other| other != object) {
+                match current.path(other) {
+                    Ok(path) if path.iter().copied().map(collision_key)
+                        .collect::<Result<Vec<_>, _>>().is_ok_and(|path| path == target) => {
+                            return Err(HostError::Publish(PublishError::NameConflict));
+                        }
+                    Err(_) if replica.heads(other).filter_map(|head| head.change.entry())
+                        .any(|entry| collision_key(&entry.name).ok() == target.last().cloned()) => {
+                        return Err(HostError::Publish(PublishError::NameConflict));
+                    }
+                    _ => {}
+                }
+            }
+            base
+        };
+        let replacement = crate::source_review::cache_archived_file(archive, file, &self.completed)
+            .map_err(HostError::Io)?;
+        publish_recovered_revision(&mut self.store, &self.roster, &self.signer,
+                                   &self.completed, base, context, replacement)
+            .map_err(HostError::Publish)
     }
 
     /// Resume automatic source scanning only when the selected source folder

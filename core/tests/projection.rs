@@ -51,6 +51,7 @@ fn resolves_by_parent_identity_and_blocks_canonical_sibling_collisions() {
         Projection::new(&replica).path(CHILD),
         Ok(vec!["譜面", "É.tja"])
     );
+    let before_move = replica.clock().clone();
     add(
         &mut replica,
         ROOT,
@@ -63,6 +64,8 @@ fn resolves_by_parent_identity_and_blocks_canonical_sibling_collisions() {
         Projection::new(&replica).path(CHILD),
         Ok(vec!["移動済", "É.tja"])
     );
+    assert_eq!(Projection::at(&replica, &before_move).path(CHILD),
+        Ok(vec!["譜面", "É.tja"]));
 
     add(
         &mut replica,
@@ -73,6 +76,8 @@ fn resolves_by_parent_identity_and_blocks_canonical_sibling_collisions() {
     assert_eq!(projection.path(CHILD), Err(PathIssue::NameCollision(CHILD)));
     assert_eq!(projection.path(OTHER), Err(PathIssue::NameCollision(OTHER)));
     assert_eq!(projection.path(ROOT), Ok(vec!["移動済"]));
+    assert_eq!(Projection::at(&replica, &before_move).path(CHILD),
+        Ok(vec!["譜面", "É.tja"]));
 }
 
 #[test]

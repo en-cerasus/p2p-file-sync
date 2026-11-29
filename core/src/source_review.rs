@@ -5,6 +5,7 @@ use cap_std::fs::{Dir, OpenOptions};
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    blob::{Blob, BlobStore},
     chunks::Manifest,
     local_target::open_root,
     names::{collision_key, recovery_name},
@@ -300,6 +301,34 @@ pub fn verify_archive(output: &Path) -> io::Result<SourceArchiveReport> {
             "archive contents do not match manifest"));
     }
     Ok(report)
+}
+
+/// Reopen one verified manifest entry without following links and cache the
+/// exact bytes that will be referenced by a signed recovery revision.
+pub(crate) fn cache_archived_file(output: &Path, entry: &ArchivedSourceFile,
+                                  completed: &BlobStore) -> io::Result<Blob> {
+    validate_archive_path(&entry.path)?;
+    let archive = open_root(output)?.open_dir_nofollow("source")?;
+    let (name, parents) = entry.path.split_last().expect("validated path");
+    let mut directory = archive;
+    for parent in parents {
+        directory = directory.open_dir_nofollow(parent)?;
+    }
+    let mut options = OpenOptions::new();
+    options.read(true).follow(FollowSymlinks::No);
+    let mut file = directory.open_with(name, &options)?;
+    let length = file.metadata()?.len();
+    if length != entry.bytes {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "archived file size changed"));
+    }
+    let blob = Manifest::build(&mut file, length)?.file();
+    let hash: String = blob.hash.iter().map(|byte| format!("{byte:02x}")).collect();
+    if hash != entry.sha256 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "archived file hash changed"));
+    }
+    file.rewind()?;
+    completed.put(blob, &mut file)?;
+    Ok(blob)
 }
 
 fn scan_archive_tree(directory: &Dir, prefix: &mut Vec<String>,

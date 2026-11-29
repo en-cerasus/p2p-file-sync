@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
     names::collision_key,
-    replica::{Entry, EntryKind, ObjectId, Replica},
+    replica::{Entry, EntryKind, Event, ObjectId, Replica, VersionVector},
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -20,14 +20,29 @@ pub enum PathIssue {
 /// branches reserve their names so other objects cannot claim those paths.
 pub struct Projection<'a> {
     replica: &'a Replica,
+    context: Option<&'a VersionVector>,
     occupants: BTreeMap<(Option<ObjectId>, String), BTreeSet<ObjectId>>,
 }
 
 impl<'a> Projection<'a> {
     pub fn new(replica: &'a Replica) -> Self {
+        Self::build(replica, None)
+    }
+
+    /// Resolve names as they were visible at a verified causal frontier.
+    pub fn at(replica: &'a Replica, context: &'a VersionVector) -> Self {
+        Self::build(replica, Some(context))
+    }
+
+    fn build(replica: &'a Replica, context: Option<&'a VersionVector>) -> Self {
         let mut occupants = BTreeMap::<_, BTreeSet<_>>::new();
         for object in replica.objects() {
-            for entry in replica.heads(object).filter_map(|head| head.change.entry()) {
+            let heads: Vec<_> = match context {
+                Some(clock) => replica.heads_at(object, clock).into_iter()
+                    .filter_map(|id| replica.get(id)).collect(),
+                None => replica.heads(object).collect(),
+            };
+            for entry in heads.into_iter().filter_map(|head| head.change.entry()) {
                 if let Ok(key) = collision_key(&entry.name) {
                     occupants
                         .entry((entry.parent, key))
@@ -36,7 +51,7 @@ impl<'a> Projection<'a> {
                 }
             }
         }
-        Self { replica, occupants }
+        Self { replica, context, occupants }
     }
 
     pub fn path(&self, object: ObjectId) -> Result<Vec<&'a str>, PathIssue> {
@@ -77,7 +92,11 @@ impl<'a> Projection<'a> {
     }
 
     fn entry(&self, object: ObjectId) -> Result<&'a Entry, PathIssue> {
-        let mut heads = self.replica.heads(object);
+        let mut heads: Box<dyn Iterator<Item = &'a Event> + '_> = match self.context {
+            Some(clock) => Box::new(self.replica.heads_at(object, clock).into_iter()
+                .filter_map(|id| self.replica.get(id))),
+            None => Box::new(self.replica.heads(object)),
+        };
         let head = heads.next().ok_or(PathIssue::Missing(object))?;
         let entry = head.change.entry();
         if heads.any(|other| other.change.entry() != entry) {

@@ -7,6 +7,123 @@ use p2p_sync_core::{
 };
 
 #[test]
+fn archived_offline_edits_become_concurrent_with_remote_delete_and_edit() {
+    let root = tempfile::tempdir().unwrap();
+    let setup = root.path().join("setup");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_p2p-send"))
+        .arg("setup").arg(&setup)
+        .args(["127.0.0.1:8788", "127.0.0.1:8788", "1", "2"])
+        .output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let first_config = setup.join("sender/server.json");
+    let second_config = setup.join("writer-2/server.json");
+    let direct_config = setup.join("writer-2/direct.json");
+    for config in [&first_config, &second_config] {
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(config).unwrap()).unwrap();
+        json["bind"] = "127.0.0.1:0".into();
+        std::fs::write(config, json.to_string()).unwrap();
+    }
+    let first_state = root.path().join("first-state");
+    let second_state = root.path().join("second-state");
+    let song = root.path().join("song.tja");
+    let other = root.path().join("other.tja");
+    let remote_edit = root.path().join("remote-other.tja");
+    let source = root.path().join("offline-source");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(&song, b"original song").unwrap();
+    std::fs::write(&other, b"original other").unwrap();
+    let mut first = Sender::open(&first_config, &first_state).unwrap();
+    let first_peer = first.publish(&song).unwrap().peer;
+    first.publish(&other).unwrap();
+    let listener = first.bind().unwrap();
+    let mut direct: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&direct_config).unwrap()).unwrap();
+    direct["address"] = listener.local_addr().unwrap().to_string().into();
+    let peer_hex: String = first_peer.iter().map(|byte| format!("{byte:02x}")).collect();
+    direct["event_peer"] = peer_hex.clone().into();
+    direct.as_object_mut().unwrap().remove("fallback_peers");
+    std::fs::write(&direct_config, direct.to_string()).unwrap();
+    let mut second = Sender::open(&second_config, &second_state).unwrap();
+    std::thread::scope(|threads| {
+        let server = threads.spawn(|| {
+            let (socket, _) = listener.accept().unwrap();
+            first.serve(socket).unwrap();
+        });
+        assert_eq!(second.catch_up(&direct_config).unwrap(), 2);
+        server.join().unwrap();
+    });
+    drop(second);
+    std::fs::write(source.join("song.tja"), b"offline song edit").unwrap();
+    std::fs::write(source.join("other.tja"), b"offline other edit").unwrap();
+    std::fs::write(&remote_edit, b"remote other edit").unwrap();
+    first.revise("song.tja", None).unwrap();
+    first.revise("other.tja", Some(&remote_edit)).unwrap();
+    let anchor = setup.join("recovery-anchor.bin");
+    first.export_recovery_anchor(&anchor).unwrap();
+    let mut settings: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&second_config).unwrap()).unwrap();
+    settings["recovery_anchor"] = serde_json::json!({
+        "file": "../recovery-anchor.bin", "peer": peer_hex
+    });
+    std::fs::write(&second_config, settings.to_string()).unwrap();
+    assert!(matches!(Sender::open(&second_config, &second_state),
+        Err(HostError::Recovery(RecoveryError::Behind(_)))));
+    std::thread::scope(|threads| {
+        let server = threads.spawn(|| {
+            let (socket, _) = listener.accept().unwrap();
+            first.serve(socket).unwrap();
+        });
+        assert_eq!(Sender::recover_from_anchor(&second_config, &second_state,
+            &direct_config).unwrap(), 2);
+        server.join().unwrap();
+    });
+    let mut recovered = Sender::open(&second_config, &second_state).unwrap();
+    let archive = root.path().join("offline-archive");
+    let report = recovered.archive_recovered_source(&source, &archive).unwrap();
+    assert_eq!(report.files.len(), 2);
+    let origin = report.recovery_origin.unwrap();
+    assert_eq!(origin.frontier.len(), 1);
+    assert_eq!(origin.frontier[0].sequence, 2);
+    let manifest_path = archive.join("manifest.json");
+    let original_manifest = std::fs::read(&manifest_path).unwrap();
+    let mut wrong_origin: serde_json::Value = serde_json::from_slice(&original_manifest).unwrap();
+    wrong_origin["recovery_origin"]["id"] = "00000000000000000000000000000000".into();
+    std::fs::write(&manifest_path, wrong_origin.to_string()).unwrap();
+    assert!(recovered.adopt_recovered_source_file(&archive, "song.tja").is_err());
+    std::fs::write(&manifest_path, &original_manifest).unwrap();
+    assert!(recovered.adopt_recovered_source_file(&archive, "unknown.tja").is_err());
+    let first_id = recovered.adopt_recovered_source_file(&archive, "song.tja").unwrap();
+    assert_eq!(first_id.sequence, 1);
+    assert!(recovered.adopt_recovered_source_file(&archive, "song.tja").is_err());
+    std::fs::write(archive.join("source/other.tja"), b"changed archive").unwrap();
+    assert!(recovered.adopt_recovered_source_file(&archive, "other.tja").is_err());
+    std::fs::write(archive.join("source/other.tja"), b"offline other edit").unwrap();
+    let second_adoption = std::process::Command::new(env!("CARGO_BIN_EXE_p2p-send"))
+        .arg("adopt-recovered-source-file").arg(&second_config).arg(&second_state)
+        .arg(&archive).arg("other.tja").output().unwrap();
+    assert!(second_adoption.status.success(), "{}",
+        String::from_utf8_lossy(&second_adoption.stderr));
+    let conflicts = recovered.conflicts().unwrap();
+    assert_eq!(conflicts.len(), 2);
+    assert!(conflicts.iter().any(|heads| heads.iter().any(|head| head.change.entry().is_none())
+        && heads.iter().any(|head| head.change.entry().is_some_and(|entry|
+            entry.kind == p2p_sync_core::replica::EntryKind::File(
+                p2p_sync_core::sha256(b"offline song edit"))))));
+    assert!(conflicts.iter().any(|heads| heads.iter().any(|head| head.change.entry()
+        .is_some_and(|entry| entry.kind == p2p_sync_core::replica::EntryKind::File(
+            p2p_sync_core::sha256(b"remote other edit"))))
+        && heads.iter().any(|head| head.change.entry().is_some_and(|entry|
+            entry.kind == p2p_sync_core::replica::EntryKind::File(
+                p2p_sync_core::sha256(b"offline other edit"))))));
+    let protected = recovered.protected_originals_report().unwrap();
+    assert!(protected["originals"].as_array().unwrap().iter()
+        .any(|item| item["conflict"] == true && item["bytes"] == 13));
+    assert_eq!(std::fs::read(source.join("song.tja")).unwrap(), b"offline song edit");
+    assert_eq!(std::fs::read(source.join("other.tja")).unwrap(), b"offline other edit");
+}
+
+#[test]
 fn receiver_auto_registers_first_anchor_after_successful_sync() {
     let root = tempfile::tempdir().unwrap();
     let setup = root.path().join("setup");

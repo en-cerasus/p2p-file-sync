@@ -354,6 +354,73 @@ pub fn revise_file(
     )
 }
 
+/// Publish an archived local edit from the frontier known before history
+/// recovery. Later remote edits or deletion remain concurrent heads.
+pub(crate) fn publish_recovered_revision(
+    store: &mut Store,
+    roster: &Roster,
+    key: &PeerSigningKey,
+    completed: &BlobStore,
+    base: EventId,
+    mut context: crate::replica::VersionVector,
+    replacement: Blob,
+) -> Result<EventId, PublishError> {
+    let peer = authorize(store, roster, key)?;
+    store.refresh().map_err(PublishError::Store)?;
+    let replica = store.replica();
+    let old_local = context.get(&peer).copied().unwrap_or(0);
+    let current_local = replica.clock().get(&peer).copied().unwrap_or(0);
+    if old_local > current_local || context.iter().any(|(peer, sequence)| {
+            replica.clock().get(peer).copied().unwrap_or(0) < *sequence
+        })
+    {
+        return Err(PublishError::StaleBase);
+    }
+    // Earlier local reissues may have advanced our sequence. None may have
+    // learned a remote event beyond this recovery frontier.
+    if old_local < current_local {
+        for sequence in (old_local + 1)..=current_local {
+            let prior = replica.get(EventId { peer, sequence }).ok_or(PublishError::StaleBase)?;
+            if prior.context.iter().any(|(other, seen)| {
+                *other != peer && *seen > context.get(other).copied().unwrap_or(0)
+            }) {
+                return Err(PublishError::StaleBase);
+            }
+        }
+    }
+    let event = replica.get(base).ok_or(PublishError::StaleBase)?;
+    let object = event.object;
+    let visible = replica.heads_at(object, &context);
+    if visible.len() != 1 || !visible.contains(&base)
+        || replica.has_conflict(object)
+        || store.signed_event(base).is_none()
+    {
+        return Err(PublishError::StaleBase);
+    }
+    let Some(entry) = event.change.entry() else { return Err(PublishError::StaleBase) };
+    let EntryKind::File(old_hash) = entry.kind else { return Err(PublishError::StaleBase) };
+    if replacement.hash == old_hash {
+        return Err(PublishError::StaleBase);
+    }
+    completed.open_verified(replacement).map_err(PublishError::Io)?;
+    let old_content = verified_content(completed, old_hash)?;
+    let path = Projection::at(replica, &context).path(object)
+        .map_err(|_| PublishError::StaleBase)?;
+    let previous = AppliedFile {
+        event: base,
+        contents: Some(old_content),
+        path: Some(path.into_iter().map(str::to_owned).collect()),
+    };
+    let change = Change::Revise {
+        base,
+        entry: Some(Entry { kind: EntryKind::File(replacement.hash), ..entry.clone() }),
+    };
+    if current_local != 0 {
+        context.insert(peer, current_local);
+    }
+    append_change_at(store, roster, key, peer, object, change, Some(previous), context)
+}
+
 /// Change the shared path of a regular file without changing its identity or bytes.
 pub fn relocate_file(
     store: &mut Store,
@@ -687,6 +754,19 @@ fn append_change(
     previous: Option<AppliedFile>,
 ) -> Result<EventId, PublishError> {
     let context = store.replica().clock().clone();
+    append_change_at(store, roster, key, peer, object, change, previous, context)
+}
+
+fn append_change_at(
+    store: &mut Store,
+    roster: &Roster,
+    key: &PeerSigningKey,
+    peer: crate::replica::PeerId,
+    object: ObjectId,
+    change: Change,
+    previous: Option<AppliedFile>,
+    context: crate::replica::VersionVector,
+) -> Result<EventId, PublishError> {
     let sequence = context
         .get(&peer)
         .copied()
