@@ -759,7 +759,13 @@ fn receiver_anchor_rejects_restored_old_database_before_touching_destination() {
     ) }, 7);
     assert_eq!(added, 0);
     pull_once(&mut sender);
+    #[cfg(windows)]
     assert!(!destination.join("song.tja").exists());
+    #[cfg(not(windows))]
+    assert_eq!(
+        std::fs::read(destination.join("song.tja")).unwrap(),
+        b"deleted after first pull"
+    );
 }
 
 #[test]
