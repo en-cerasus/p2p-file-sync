@@ -1,6 +1,13 @@
 name: Build unsigned iOS IPA
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - 'ios/**'
+      - 'core/**'
+      - 'Cargo.lock'
+      - '.github/workflows/ios-ipa.yml'
   workflow_dispatch:
 
 permissions:
