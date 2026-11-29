@@ -423,6 +423,7 @@ fn signed_payload(payload: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::replica::{Change, Entry};
 
     #[test]
     fn transition_authenticates_scope_checkpoint_and_membership() {
@@ -465,5 +466,59 @@ mod tests {
         invalid.next = 10;
         invalid.members.retain(|_, role| *role == Role::Reader);
         assert_eq!(invalid.sign(&admin), Err(TransitionError::Invalid));
+    }
+
+    #[test]
+    fn removed_writer_cannot_inject_an_event_into_the_next_generation() {
+        let admin = SigningKey::from_bytes(&[51; 32]);
+        let retained = SigningKey::from_bytes(&[52; 32]);
+        let removed = SigningKey::from_bytes(&[53; 32]);
+        let share = [54; 16];
+        let old = Roster::new(share, 1, [
+            (retained.verifying_key().to_bytes(), Role::Writer),
+            (removed.verifying_key().to_bytes(), Role::Writer),
+        ].into());
+        let checkpoint = GenerationCheckpoint {
+            version: GenerationCheckpoint::VERSION,
+            share,
+            generation: 1,
+            frontier: VersionVector::new(),
+            events: Vec::new(),
+            signed_events: Vec::new(),
+            heads: Vec::new(),
+            protected: Vec::new(),
+            archives: Vec::new(),
+        };
+        let bytes = checkpoint.encode().unwrap();
+        let transition = GenerationTransition {
+            share, previous: 1, next: 2, checkpoint: crate::sha256(&bytes),
+            members: [(retained.verifying_key().to_bytes(), Role::Writer)].into(),
+        };
+        let wire = transition.sign(&admin).unwrap();
+        let temporary = tempfile::tempdir().unwrap();
+        let blobs = BlobStore::open(temporary.path().join("files")).unwrap();
+        let mut next = GenerationBaseline::load(
+            &wire, &bytes, &admin.verifying_key(), &old, &blobs,
+        ).unwrap();
+        let event = |key: &SigningKey| Event {
+            id: EventId { peer: key.verifying_key().to_bytes(), sequence: 1 },
+            context: VersionVector::new(),
+            object: [55; 16],
+            change: Change::Create(Entry {
+                parent: None, name: "chart".into(), kind: EntryKind::Directory,
+            }),
+        };
+        let stale_new = Roster::new(share, 2, [
+            (retained.verifying_key().to_bytes(), Role::Writer),
+            (removed.verifying_key().to_bytes(), Role::Writer),
+        ].into());
+        let forged = stale_new.sign_event(&removed, &event(&removed)).unwrap();
+        assert!(matches!(next.receive(&forged),
+            Err(BaselineError::Authentication(AuthError::UnknownPeer))));
+        let old_scope = old.sign_event(&removed, &event(&removed)).unwrap();
+        assert!(matches!(next.receive(&old_scope),
+            Err(BaselineError::Authentication(AuthError::WrongScope))));
+        let valid = stale_new.sign_event(&retained, &event(&retained)).unwrap();
+        assert_eq!(next.receive(&valid).unwrap(), Apply::Added);
     }
 }
