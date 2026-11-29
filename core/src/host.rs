@@ -36,7 +36,7 @@ use crate::{
         store_file, PublishError, TreeSummary,
     },
     recovery::{self, RecoveryError},
-    replica::{EntryKind, Event, EventId, PeerId},
+    replica::{EntryKind, Event, EventId, PeerId, VersionVector},
     store::{Store, StoreError},
     sync::{Destination, FileResult},
     tls::{CertificatePin, Client, Credentials, Server, TlsError},
@@ -489,14 +489,9 @@ impl Sender {
         Ok(crate::source_review::preview_adoption(&report, self.store.replica()))
     }
 
-    /// Reissue one archived file at the pre-recovery frontier. An old edit
-    /// remains concurrent with remote changes; a new file gets a new identity.
-    pub fn adopt_recovered_source_file(
-        &mut self,
-        archive: &Path,
-        shared_path: &str,
-    ) -> Result<EventId, HostError> {
-        let _lock = self.lock_state()?;
+    fn verified_recovered_archive(&self, archive: &Path)
+        -> Result<(crate::source_review::SourceArchiveReport, VersionVector), HostError>
+    {
         if !self.recovery_review_marker.try_exists().map_err(HostError::Io)? {
             return Err(HostError::RecoveryReviewRequired);
         }
@@ -509,6 +504,18 @@ impl Sender {
         if origin.id != marker.id || origin.context().map_err(HostError::Io)? != context {
             return Err(HostError::Configuration);
         }
+        Ok((report, context))
+    }
+
+    /// Reissue one archived file at the pre-recovery frontier. An old edit
+    /// remains concurrent with remote changes; a new file gets a new identity.
+    pub fn adopt_recovered_source_file(
+        &mut self,
+        archive: &Path,
+        shared_path: &str,
+    ) -> Result<EventId, HostError> {
+        let _lock = self.lock_state()?;
+        let (report, context) = self.verified_recovered_archive(archive)?;
         let target: Vec<_> = shared_path.split('/').map(collision_key)
             .collect::<Result<_, _>>()
             .map_err(|error| HostError::Publish(PublishError::InvalidName(error)))?;
@@ -582,6 +589,47 @@ impl Sender {
                     &self.completed, &file.path, context, replacement)
             },
         }.map_err(HostError::Publish)
+    }
+
+    /// Register one verified archived directory, including an empty one.
+    /// Ancestors are reused or published at the pre-recovery frontier.
+    pub fn adopt_recovered_source_directory(
+        &mut self,
+        archive: &Path,
+        shared_path: &str,
+    ) -> Result<EventId, HostError> {
+        let _lock = self.lock_state()?;
+        let (report, context) = self.verified_recovered_archive(archive)?;
+        let target = shared_path.split('/').map(collision_key)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| HostError::Publish(PublishError::InvalidName(error)))?;
+        let directory = report.directories.iter().find(|directory| {
+            directory.iter().map(|name| collision_key(name))
+                .collect::<Result<Vec<_>, _>>()
+                .is_ok_and(|path| path == target)
+        }).ok_or(HostError::Configuration)?;
+        self.store.refresh().map_err(HostError::Store)?;
+        let current = Projection::new(self.store.replica());
+        if self.store.replica().objects().any(|object| {
+            current.path(object).ok().and_then(|path| {
+                path.into_iter().map(collision_key).collect::<Result<Vec<_>, _>>().ok()
+            }).is_some_and(|path| path == target)
+        }) {
+            return Err(HostError::Publish(PublishError::NameConflict));
+        }
+        let mut published = None;
+        for depth in 1..=directory.len() {
+            let prefix = &directory[..depth];
+            let archived = report.directories.iter().any(|item| {
+                item.iter().map(|name| collision_key(name))
+                    .collect::<Result<Vec<_>, _>>()
+                    .is_ok_and(|path| path == target[..depth])
+            });
+            published = Some(ensure_recovered_directory(
+                &mut self.store, &self.roster, &self.signer, prefix, context.clone(), archived,
+            ).map_err(HostError::Publish)?);
+        }
+        published.ok_or(HostError::Configuration)
     }
 
     /// Resume automatic source scanning only when the selected source folder

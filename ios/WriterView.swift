@@ -99,6 +99,18 @@ struct WriterView: View {
                             }
                         }
                     }
+                    ForEach(adoptionPreview.directories.indices, id: \.self) { index in
+                        let directory = adoptionPreview.directories[index]
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("フォルダー \(directory.path.joined(separator: "/")) · \(adoptionDirectoryStatus(directory.status))")
+                            if directory.status == "unmatched_path" {
+                                Button("この退避フォルダーを登録") {
+                                    Task { await adoptRecoveredArchiveDirectory(directory.path) }
+                                }
+                                .disabled(serving || refreshing || catchingUp || inspecting)
+                            }
+                        }
+                    }
                     Text("過去の削除が履歴から整理された場合、一致先なしでも再発行には確認が必要です。照合だけでは同期履歴を変更しません。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
@@ -496,6 +508,16 @@ struct WriterView: View {
         }
     }
 
+    private func adoptionDirectoryStatus(_ status: String) -> String {
+        switch status {
+        case "identical": "登録済み"
+        case "type_conflict": "同名ファイルあり"
+        case "deleted_path": "現在は削除済み"
+        case "ambiguous": "競合・判定不能"
+        default: "現在の一致先なし（過去の削除は要確認）"
+        }
+    }
+
     private func previewRecoveredArchive() async {
         guard !serving, !refreshing, !catchingUp, !inspecting, let recoveredArchive,
               configFolder != nil else { return }
@@ -542,6 +564,44 @@ struct WriterView: View {
             result = candidate.status == "unmatched_path"
                 ? "\(name) を新規ファイルとして登録しました。"
                 : "\(name) を競合版として登録しました。遠隔の版と削除は残っています。"
+            do {
+                adoptionPreview = try await runWriter { config, state in
+                    let scoped = recoveredArchive.startAccessingSecurityScopedResource()
+                    guard ownArchive || scoped else { throw WriterFailure.permissionUnavailable }
+                    defer { if scoped { recoveredArchive.stopAccessingSecurityScopedResource() } }
+                    return try SyncCore.previewRecoveredSourceArchive(
+                        configuration: config, state: state, archive: recoveredArchive)
+                }
+            } catch {
+                adoptionPreview = nil
+                result += " 照合結果の再表示に失敗しました。"
+            }
+        } catch {
+            result = writerError(error)
+        }
+    }
+
+    private func adoptRecoveredArchiveDirectory(_ path: [String]) async {
+        guard !serving, !refreshing, !catchingUp, !inspecting, let recoveredArchive,
+              configFolder != nil,
+              adoptionPreview?.directories.contains(where: {
+                  $0.path == path && $0.status == "unmatched_path"
+              }) == true else { return }
+        inspecting = true
+        defer { inspecting = false }
+        let name = path.joined(separator: "/")
+        do {
+            let documents = try FileManager.default.url(for: .documentDirectory,
+                in: .userDomainMask, appropriateFor: nil, create: true).standardizedFileURL
+            let ownArchive = recoveredArchive.standardizedFileURL.path.hasPrefix(documents.path + "/")
+            try await runWriter { config, state in
+                let scoped = recoveredArchive.startAccessingSecurityScopedResource()
+                guard ownArchive || scoped else { throw WriterFailure.permissionUnavailable }
+                defer { if scoped { recoveredArchive.stopAccessingSecurityScopedResource() } }
+                try SyncCore.adoptRecoveredSourceDirectory(configuration: config, state: state,
+                    archive: recoveredArchive, sharedPath: name)
+            }
+            result = "\(name) をフォルダーとして登録しました。"
             do {
                 adoptionPreview = try await runWriter { config, state in
                     let scoped = recoveredArchive.startAccessingSecurityScopedResource()

@@ -49,6 +49,8 @@ internal sealed class SyncWindow : Window
     private readonly Button previewRecoveredArchiveButton = new() { Content = "退避データと現在の履歴を照合", Margin = new Thickness(0, 8, 0, 0) };
     private readonly Button adoptRecoveredArchiveButton = new() { Content = "選択した退避ファイルを履歴に登録", Margin = new Thickness(0, 8, 0, 0) };
     private readonly ListBox adoptionPreviewList = new() { MaxHeight = 200 };
+    private readonly ListBox adoptionDirectoryList = new() { MaxHeight = 160 };
+    private readonly Button adoptRecoveredDirectoryButton = new() { Content = "選択した退避フォルダーを履歴に登録", Margin = new Thickness(0, 8, 0, 0) };
     private readonly ListBox recoveredSourceList = new() { MaxHeight = 200 };
     private readonly Button resumeRecoveredSourceButton = new() { Content = "変更操作を再開", Margin = new Thickness(0, 8, 0, 0) };
     private readonly TextBlock recoveredSourceStatus = new() { TextWrapping = TextWrapping.Wrap };
@@ -162,6 +164,8 @@ internal sealed class SyncWindow : Window
         panel.Children.Add(previewRecoveredArchiveButton);
         panel.Children.Add(adoptionPreviewList);
         panel.Children.Add(adoptRecoveredArchiveButton);
+        panel.Children.Add(adoptionDirectoryList);
+        panel.Children.Add(adoptRecoveredDirectoryButton);
         panel.Children.Add(resumeRecoveredSourceButton);
         panel.Children.Add(recoveredSourceStatus);
         panel.Children.Add(loadMissingButton);
@@ -249,6 +253,7 @@ internal sealed class SyncWindow : Window
                 recoveredSourceList.ItemsSource = null;
                 adoptionPreviewArchive = null;
                 adoptionPreviewList.ItemsSource = null;
+                adoptionDirectoryList.ItemsSource = null;
                 ClearWriterProtection();
                 SavePreferences();
             }
@@ -268,6 +273,7 @@ internal sealed class SyncWindow : Window
                 recoveredSourceList.ItemsSource = null;
                 adoptionPreviewArchive = null;
                 adoptionPreviewList.ItemsSource = null;
+                adoptionDirectoryList.ItemsSource = null;
                 ClearWriterProtection();
                 SavePreferences();
             }
@@ -293,7 +299,9 @@ internal sealed class SyncWindow : Window
         verifyRecoveredArchiveButton.Click += async (_, _) => await VerifyRecoveredArchive();
         previewRecoveredArchiveButton.Click += async (_, _) => await PreviewRecoveredArchive();
         adoptRecoveredArchiveButton.Click += async (_, _) => await AdoptRecoveredArchiveFile();
+        adoptRecoveredDirectoryButton.Click += async (_, _) => await AdoptRecoveredArchiveDirectory();
         adoptionPreviewList.SelectionChanged += (_, _) => UpdateControls();
+        adoptionDirectoryList.SelectionChanged += (_, _) => UpdateControls();
         resumeRecoveredSourceButton.Click += async (_, _) => await ResumeRecoveredSource();
         loadMissingButton.Click += async (_, _) => await LoadMissingFiles();
         deleteMissingButton.Click += async (_, _) => await DeleteMissingFile();
@@ -487,6 +495,10 @@ internal sealed class SyncWindow : Window
             && adoptionPreviewArchive is not null
             && adoptionPreviewList.SelectedItem is SyncCore.AdoptionCandidate selected
             && selected.Status is "different" or "deleted_path" or "unmatched_path";
+        adoptRecoveredDirectoryButton.IsEnabled = previewRecoveredArchiveButton.IsEnabled
+            && adoptionPreviewArchive is not null
+            && adoptionDirectoryList.SelectedItem is SyncCore.AdoptionDirectoryCandidate directory
+            && directory.Status == "unmatched_path";
         resumeRecoveredSourceButton.IsEnabled = refreshWriterButton.IsEnabled && recoveredSourceReviewed
             && recoveredSourceList.Items.Count == 0;
         loadMissingButton.IsEnabled = refreshWriterButton.IsEnabled;
@@ -739,6 +751,7 @@ internal sealed class SyncWindow : Window
         if (picker.ShowDialog(this) != true) return;
         syncing = true;
         adoptionPreviewList.ItemsSource = null;
+        adoptionDirectoryList.ItemsSource = null;
         adoptionPreviewArchive = null;
         recoveredSourceStatus.Text = "退避物を再検証して現在の履歴と照合しています…";
         UpdateControls();
@@ -750,7 +763,8 @@ internal sealed class SyncWindow : Window
             {
                 adoptionPreviewArchive = picker.FolderName;
                 adoptionPreviewList.ItemsSource = preview.Files;
-                recoveredSourceStatus.Text = $"照合結果: ファイル {preview.Files.Length} 件、退避時に共有元になかった項目 {preview.Missing.Length} 件。\n"
+                adoptionDirectoryList.ItemsSource = preview.Directories;
+                recoveredSourceStatus.Text = $"照合結果: ファイル {preview.Files.Length} 件、フォルダー {preview.Directories.Length} 件、退避時に共有元になかった項目 {preview.Missing.Length} 件。\n"
                     + "削除・競合を確認するための表示です。ここでは同期履歴を変更しません。";
             }
             else
@@ -788,6 +802,7 @@ internal sealed class SyncWindow : Window
                 var refreshed = await Task.Run(() =>
                     SyncCore.PreviewRecoveredSourceArchive(config, state, archive));
                 adoptionPreviewList.ItemsSource = refreshed.Status == 0 ? refreshed.Preview?.Files : null;
+                adoptionDirectoryList.ItemsSource = refreshed.Status == 0 ? refreshed.Preview?.Directories : null;
                 recoveredSourceStatus.Text = selected.Status == "unmatched_path"
                     ? $"{path} を新規ファイルとして登録しました。"
                     : $"{path} を署名付きの競合版として登録しました。遠隔の版と削除は残っています。競合一覧で確認してください。";
@@ -800,6 +815,44 @@ internal sealed class SyncWindow : Window
         catch (Exception error) when (error is JsonException or DllNotFoundException or EntryPointNotFoundException or BadImageFormatException)
         {
             recoveredSourceStatus.Text = "競合版の登録処理を読み込めませんでした。";
+        }
+        finally
+        {
+            syncing = false;
+            UpdateControls();
+        }
+    }
+
+    private async Task AdoptRecoveredArchiveDirectory()
+    {
+        if (closing || syncing || writerServing || writerConfiguration is not string config
+            || writerState is not string state || adoptionPreviewArchive is not string archive
+            || adoptionDirectoryList.SelectedItem is not SyncCore.AdoptionDirectoryCandidate selected
+            || selected.Status != "unmatched_path") return;
+        var path = string.Join('/', selected.Path);
+        syncing = true;
+        recoveredSourceStatus.Text = $"{path} の退避フォルダーを履歴に登録しています…";
+        UpdateControls();
+        try
+        {
+            var status = await Task.Run(() =>
+                SyncCore.AdoptRecoveredSourceDirectory(config, state, archive, path));
+            if (status == 0)
+            {
+                var refreshed = await Task.Run(() =>
+                    SyncCore.PreviewRecoveredSourceArchive(config, state, archive));
+                adoptionPreviewList.ItemsSource = refreshed.Status == 0 ? refreshed.Preview?.Files : null;
+                adoptionDirectoryList.ItemsSource = refreshed.Status == 0 ? refreshed.Preview?.Directories : null;
+                recoveredSourceStatus.Text = $"{path} をフォルダーとして登録しました。";
+            }
+            else
+            {
+                recoveredSourceStatus.Text = $"フォルダーを登録できませんでした: {SyncCore.ErrorMessage(status)}";
+            }
+        }
+        catch (Exception error) when (error is JsonException or DllNotFoundException or EntryPointNotFoundException or BadImageFormatException)
+        {
+            recoveredSourceStatus.Text = "フォルダーの登録処理を読み込めませんでした。";
         }
         finally
         {
@@ -1487,6 +1540,7 @@ internal static class SyncCore
 
     internal sealed record RecoveredSourceAdoptionPreview(
         [property: JsonPropertyName("files")] AdoptionCandidate[] Files,
+        [property: JsonPropertyName("directories")] AdoptionDirectoryCandidate[] Directories,
         [property: JsonPropertyName("missing")] string[][] Missing);
 
     internal sealed record AdoptionCandidate(
@@ -1500,6 +1554,21 @@ internal static class SyncCore
                 "different" => "現在の版と異なる",
                 "deleted_path" => "現在は削除済み",
                 "type_conflict" => "現在はフォルダー",
+                "ambiguous" => "競合・判定不能",
+                _ => "現在の一致先なし（過去の削除は要確認）"
+            }}";
+    }
+
+    internal sealed record AdoptionDirectoryCandidate(
+        [property: JsonPropertyName("path")] string[] Path,
+        [property: JsonPropertyName("status")] string Status,
+        [property: JsonPropertyName("current_versions")] string[] CurrentVersions)
+    {
+        public override string ToString() =>
+            $"{string.Join('/', Path)} · {Status switch {
+                "identical" => "登録済み",
+                "type_conflict" => "同名ファイルあり",
+                "deleted_path" => "現在は削除済み",
                 "ambiguous" => "競合・判定不能",
                 _ => "現在の一致先なし（過去の削除は要確認）"
             }}";
@@ -1808,6 +1877,18 @@ internal static class SyncCore
             archiveBytes, (nuint)archiveBytes.Length, pathBytes, (nuint)pathBytes.Length);
     }
 
+    internal static int AdoptRecoveredSourceDirectory(string config, string state,
+                                                       string archive, string sharedPath)
+    {
+        var configBytes = Encoding.UTF8.GetBytes(config);
+        var stateBytes = Encoding.UTF8.GetBytes(state);
+        var archiveBytes = Encoding.UTF8.GetBytes(archive);
+        var pathBytes = Encoding.UTF8.GetBytes(sharedPath);
+        return WriterAdoptRecoveredSourceDirectoryNative(
+            configBytes, (nuint)configBytes.Length, stateBytes, (nuint)stateBytes.Length,
+            archiveBytes, (nuint)archiveBytes.Length, pathBytes, (nuint)pathBytes.Length);
+    }
+
     internal static (int Status, TreeSummary Summary) RefreshWriterTree(string config, string state, string source)
     {
         var configBytes = Encoding.UTF8.GetBytes(config);
@@ -1985,6 +2066,11 @@ internal static class SyncCore
 
     [DllImport("p2p_sync_core", EntryPoint = "p2p_sync_writer_adopt_recovered_source_file_v1", CallingConvention = CallingConvention.Cdecl)]
     private static extern int WriterAdoptRecoveredSourceFileNative(
+        byte[] config, nuint configLength, byte[] state, nuint stateLength,
+        byte[] archive, nuint archiveLength, byte[] sharedPath, nuint sharedPathLength);
+
+    [DllImport("p2p_sync_core", EntryPoint = "p2p_sync_writer_adopt_recovered_source_directory_v1", CallingConvention = CallingConvention.Cdecl)]
+    private static extern int WriterAdoptRecoveredSourceDirectoryNative(
         byte[] config, nuint configLength, byte[] state, nuint stateLength,
         byte[] archive, nuint archiveLength, byte[] sharedPath, nuint sharedPathLength);
 

@@ -83,6 +83,7 @@ pub struct ArchivedSourceFile {
 #[derive(Debug, Deserialize, Serialize)]
 pub struct SourceAdoptionPreview {
     pub files: Vec<AdoptionCandidate>,
+    pub directories: Vec<AdoptionCandidate>,
     pub missing: Vec<Vec<String>>,
 }
 
@@ -113,6 +114,7 @@ pub(crate) fn preview_adoption(report: &SourceArchiveReport, replica: &Replica)
     let mut current = BTreeMap::<Vec<String>, Vec<(EventId, EntryKind)>>::new();
     let mut deleted = BTreeMap::<Vec<String>, Vec<EventId>>::new();
     let mut unresolved = false;
+    let mut unresolved_paths = BTreeSet::<Vec<String>>::new();
     for object in replica.objects() {
         let heads: Vec<_> = replica.heads(object).collect();
         if heads.iter().any(|head| head.change.entry().is_some()) {
@@ -129,7 +131,25 @@ pub(crate) fn preview_adoption(report: &SourceArchiveReport, replica: &Replica)
                         unresolved = true;
                     }
                 }
-                Err(_) => unresolved = true,
+                Err(_) => {
+                    for head in &heads {
+                        let Some(entry) = head.change.entry() else { continue };
+                        let mut path = if let Some(parent) = entry.parent {
+                            match projection.path(parent) {
+                                Ok(path) => path.into_iter().map(str::to_owned).collect::<Vec<_>>(),
+                                Err(_) => { unresolved = true; continue }
+                            }
+                        } else {
+                            Vec::new()
+                        };
+                        path.push(entry.name.clone());
+                        if let Some(key) = path_key(path.iter().map(String::as_str)) {
+                            unresolved_paths.insert(key);
+                        } else {
+                            unresolved = true;
+                        }
+                    }
+                },
             }
         }
         for head in heads {
@@ -163,7 +183,10 @@ pub(crate) fn preview_adoption(report: &SourceArchiveReport, replica: &Replica)
         let versions = matches.map(|heads| heads.iter().map(|(id, _)| format_event(*id)).collect())
             .or_else(|| tombstones.map(|heads| heads.iter().map(|id| format_event(*id)).collect()))
             .unwrap_or_default();
-        let status = match matches {
+        let status = if key.as_ref().is_some_and(|key| unresolved_paths.iter()
+            .any(|path| key.starts_with(path) || path.starts_with(key))) {
+            AdoptionStatus::Ambiguous
+        } else { match matches {
             Some(_) if tombstones.is_some() => AdoptionStatus::Ambiguous,
             Some(heads) if heads.len() == 1 => match &heads[0].1 {
                 EntryKind::File(hash) => {
@@ -177,10 +200,33 @@ pub(crate) fn preview_adoption(report: &SourceArchiveReport, replica: &Replica)
             None if tombstones.is_some() => AdoptionStatus::DeletedPath,
             None if unresolved => AdoptionStatus::Ambiguous,
             None => AdoptionStatus::UnmatchedPath,
-        };
+        }};
         AdoptionCandidate { path: file.path.clone(), status, current_versions: versions }
     }).collect();
-    SourceAdoptionPreview { files, missing: report.missing.clone() }
+    let directories = report.directories.iter().map(|path| {
+        let key = path_key(path.iter().map(String::as_str));
+        let matches = key.as_ref().and_then(|key| current.get(key));
+        let tombstones = key.as_ref().and_then(|key| deleted.get(key));
+        let versions = matches.map(|heads| heads.iter().map(|(id, _)| format_event(*id)).collect())
+            .or_else(|| tombstones.map(|heads| heads.iter().map(|id| format_event(*id)).collect()))
+            .unwrap_or_default();
+        let status = if key.as_ref().is_some_and(|key| unresolved_paths.iter()
+            .any(|path| key.starts_with(path) || path.starts_with(key))) {
+            AdoptionStatus::Ambiguous
+        } else { match matches {
+            Some(_) if tombstones.is_some() => AdoptionStatus::Ambiguous,
+            Some(heads) if heads.len() == 1 => match &heads[0].1 {
+                EntryKind::Directory => AdoptionStatus::Identical,
+                EntryKind::File(_) => AdoptionStatus::TypeConflict,
+            },
+            Some(_) => AdoptionStatus::Ambiguous,
+            None if tombstones.is_some() => AdoptionStatus::DeletedPath,
+            None if unresolved => AdoptionStatus::Ambiguous,
+            None => AdoptionStatus::UnmatchedPath,
+        }};
+        AdoptionCandidate { path: path.clone(), status, current_versions: versions }
+    }).collect();
+    SourceAdoptionPreview { files, directories, missing: report.missing.clone() }
 }
 
 fn path_key<'a>(components: impl Iterator<Item = &'a str>) -> Option<Vec<String>> {

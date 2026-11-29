@@ -380,6 +380,7 @@ enum SyncCore {
         }
 
         let files: [Candidate]
+        let directories: [Candidate]
         let missing: [[String]]
     }
 
@@ -694,6 +695,28 @@ enum SyncCore {
                 folder.withUnsafeBufferPointer { archiveBytes in
                     path.withUnsafeBufferPointer { pathBytes in
                         p2p_sync_writer_adopt_recovered_source_file_v1(
+                            configBytes.baseAddress, configBytes.count,
+                            stateBytes.baseAddress, stateBytes.count,
+                            archiveBytes.baseAddress, archiveBytes.count,
+                            pathBytes.baseAddress, pathBytes.count)
+                    }
+                }
+            }
+        }
+        guard status == P2P_SYNC_OK else { throw CoreError.writerFailed(status) }
+    }
+
+    static func adoptRecoveredSourceDirectory(configuration: URL, state: URL,
+                                             archive: URL, sharedPath: String) throws {
+        let config = Array(configuration.path.utf8)
+        let storage = Array(state.path.utf8)
+        let folder = Array(archive.path.utf8)
+        let path = Array(sharedPath.utf8)
+        let status = config.withUnsafeBufferPointer { configBytes in
+            storage.withUnsafeBufferPointer { stateBytes in
+                folder.withUnsafeBufferPointer { archiveBytes in
+                    path.withUnsafeBufferPointer { pathBytes in
+                        p2p_sync_writer_adopt_recovered_source_directory_v1(
                             configBytes.baseAddress, configBytes.count,
                             stateBytes.baseAddress, stateBytes.count,
                             archiveBytes.baseAddress, archiveBytes.count,

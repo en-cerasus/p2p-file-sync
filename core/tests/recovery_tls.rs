@@ -66,6 +66,9 @@ fn archived_offline_edits_become_concurrent_with_remote_delete_and_edit() {
     std::fs::write(source.join("fresh.tja"), b"offline new file").unwrap();
     std::fs::write(source.join("set/new.tja"), b"offline nested new file").unwrap();
     std::fs::create_dir_all(source.join("new-a/new-b")).unwrap();
+    std::fs::create_dir_all(source.join("empty-a/empty-b")).unwrap();
+    std::fs::create_dir(source.join("empty-cli")).unwrap();
+    std::fs::create_dir(source.join("empty-ffi")).unwrap();
     std::fs::write(source.join("new-a/new-b/one.tja"), b"first new directory file").unwrap();
     std::fs::write(source.join("new-a/new-b/two.tja"), b"second new directory file").unwrap();
     std::fs::create_dir(source.join("occupied-dir")).unwrap();
@@ -111,6 +114,7 @@ fn archived_offline_edits_become_concurrent_with_remote_delete_and_edit() {
     let report = recovered.archive_recovered_source(&source, &archive).unwrap();
     assert_eq!(report.files.len(), 10);
     assert!(report.directories.contains(&vec!["new-a".into(), "new-b".into()]));
+    assert!(report.directories.contains(&vec!["empty-a".into(), "empty-b".into()]));
     let origin = report.recovery_origin.unwrap();
     assert_eq!(origin.frontier.len(), 1);
     assert_eq!(origin.frontier[0].sequence, 4);
@@ -120,6 +124,7 @@ fn archived_offline_edits_become_concurrent_with_remote_delete_and_edit() {
     wrong_origin["recovery_origin"]["id"] = "00000000000000000000000000000000".into();
     std::fs::write(&manifest_path, wrong_origin.to_string()).unwrap();
     assert!(recovered.adopt_recovered_source_file(&archive, "song.tja").is_err());
+    assert!(recovered.adopt_recovered_source_directory(&archive, "empty-a/empty-b").is_err());
     std::fs::write(&manifest_path, &original_manifest).unwrap();
     assert!(recovered.adopt_recovered_source_file(&archive, "unknown.tja").is_err());
     let first_id = recovered.adopt_recovered_source_file(&archive, "song.tja").unwrap();
@@ -166,6 +171,25 @@ fn archived_offline_edits_become_concurrent_with_remote_delete_and_edit() {
     let second_new = recovered.adopt_recovered_source_file(&archive, "new-a/new-b/two.tja").unwrap();
     assert_eq!(second_new.sequence, 9);
     assert!(recovered.adopt_recovered_source_file(&archive, "new-a/new-b/one.tja").is_err());
+    let preview = recovered.preview_recovered_source_archive(&archive).unwrap();
+    assert!(preview.directories.iter().any(|candidate| candidate.path == vec!["empty-a".to_string(), "empty-b".to_string()]
+        && matches!(candidate.status, p2p_sync_core::source_review::AdoptionStatus::UnmatchedPath)));
+    let empty_id = recovered.adopt_recovered_source_directory(&archive, "empty-a/empty-b").unwrap();
+    assert_eq!(empty_id.sequence, 11);
+    assert!(recovered.adopt_recovered_source_directory(&archive, "empty-a/empty-b").is_err());
+    let cli_directory = std::process::Command::new(env!("CARGO_BIN_EXE_p2p-send"))
+        .arg("adopt-recovered-source-directory").arg(&second_config).arg(&second_state)
+        .arg(&archive).arg("empty-cli").output().unwrap();
+    assert!(cli_directory.status.success(), "{}",
+        String::from_utf8_lossy(&cli_directory.stderr));
+    let ffi_directory_path = b"empty-ffi";
+    let ffi_directory = || unsafe { p2p_sync_core::p2p_sync_writer_adopt_recovered_source_directory_v1(
+        config.as_ptr(), config.len(), state.as_ptr(), state.len(),
+        archive_path.as_ptr(), archive_path.len(),
+        ffi_directory_path.as_ptr(), ffi_directory_path.len(),
+    ) };
+    assert_eq!(ffi_directory(), 0);
+    assert_ne!(ffi_directory(), 0);
     let conflicts = recovered.conflicts().unwrap();
     assert_eq!(conflicts.len(), 3);
     assert!(conflicts.iter().any(|heads| heads.iter().any(|head| head.change.entry().is_none())
@@ -211,7 +235,7 @@ fn archived_offline_edits_become_concurrent_with_remote_delete_and_edit() {
         });
         let summary = pull_from_config(&receiver_config, &root.path().join("receiver-state"),
             &destination).unwrap();
-        assert!(summary.events_added >= 20);
+        assert!(summary.events_added >= 24);
         server.join().unwrap();
     });
     assert!(!destination.join("song.tja").exists());
@@ -226,6 +250,9 @@ fn archived_offline_edits_become_concurrent_with_remote_delete_and_edit() {
     assert_eq!(std::fs::read(destination.join("new-a/new-b/two.tja")).unwrap(),
         b"second new directory file");
     assert!(!destination.join("occupied-dir/blocked.tja").exists());
+    assert!(destination.join("empty-a/empty-b").is_dir());
+    assert!(destination.join("empty-cli").is_dir());
+    assert!(destination.join("empty-ffi").is_dir());
     assert_eq!(std::fs::read(destination.join("occupied.tja")).unwrap(), b"created remotely");
 }
 
