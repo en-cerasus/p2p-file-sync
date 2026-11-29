@@ -47,6 +47,7 @@ internal sealed class SyncWindow : Window
     private readonly Button archiveRecoveredSourceButton = new() { Content = "復旧前の差分を退避", Margin = new Thickness(0, 8, 0, 0) };
     private readonly Button verifyRecoveredArchiveButton = new() { Content = "退避データを検証", Margin = new Thickness(0, 8, 0, 0) };
     private readonly Button previewRecoveredArchiveButton = new() { Content = "退避データと現在の履歴を照合", Margin = new Thickness(0, 8, 0, 0) };
+    private readonly Button adoptRecoveredArchiveButton = new() { Content = "選択した退避ファイルを競合版として登録", Margin = new Thickness(0, 8, 0, 0) };
     private readonly ListBox adoptionPreviewList = new() { MaxHeight = 200 };
     private readonly ListBox recoveredSourceList = new() { MaxHeight = 200 };
     private readonly Button resumeRecoveredSourceButton = new() { Content = "変更操作を再開", Margin = new Thickness(0, 8, 0, 0) };
@@ -102,6 +103,7 @@ internal sealed class SyncWindow : Window
     private string? writerConfiguration;
     private string? writerState;
     private string? writerSource;
+    private string? adoptionPreviewArchive;
 
     public SyncWindow()
     {
@@ -113,6 +115,7 @@ internal sealed class SyncWindow : Window
         var panel = new StackPanel { Margin = new Thickness(24) };
         foreach (var action in new[] { refreshWriterButton, reviewRecoveredSourceButton,
             archiveRecoveredSourceButton, verifyRecoveredArchiveButton, previewRecoveredArchiveButton,
+            adoptRecoveredArchiveButton,
             resumeRecoveredSourceButton,
             loadMissingButton, deleteMissingButton, relocateMissingButton, loadWriterProtectionButton,
             catchUpWriterButton, cancelCatchUpButton,
@@ -158,6 +161,7 @@ internal sealed class SyncWindow : Window
         panel.Children.Add(verifyRecoveredArchiveButton);
         panel.Children.Add(previewRecoveredArchiveButton);
         panel.Children.Add(adoptionPreviewList);
+        panel.Children.Add(adoptRecoveredArchiveButton);
         panel.Children.Add(resumeRecoveredSourceButton);
         panel.Children.Add(recoveredSourceStatus);
         panel.Children.Add(loadMissingButton);
@@ -243,6 +247,8 @@ internal sealed class SyncWindow : Window
                 writerStatus.Text = historyStatus.Text = conflictStatus.Text = "";
                 recoveredSourceReviewed = false;
                 recoveredSourceList.ItemsSource = null;
+                adoptionPreviewArchive = null;
+                adoptionPreviewList.ItemsSource = null;
                 ClearWriterProtection();
                 SavePreferences();
             }
@@ -260,6 +266,8 @@ internal sealed class SyncWindow : Window
                 writerStatus.Text = historyStatus.Text = conflictStatus.Text = "";
                 recoveredSourceReviewed = false;
                 recoveredSourceList.ItemsSource = null;
+                adoptionPreviewArchive = null;
+                adoptionPreviewList.ItemsSource = null;
                 ClearWriterProtection();
                 SavePreferences();
             }
@@ -284,6 +292,8 @@ internal sealed class SyncWindow : Window
         archiveRecoveredSourceButton.Click += async (_, _) => await ArchiveRecoveredSource();
         verifyRecoveredArchiveButton.Click += async (_, _) => await VerifyRecoveredArchive();
         previewRecoveredArchiveButton.Click += async (_, _) => await PreviewRecoveredArchive();
+        adoptRecoveredArchiveButton.Click += async (_, _) => await AdoptRecoveredArchiveFile();
+        adoptionPreviewList.SelectionChanged += (_, _) => UpdateControls();
         resumeRecoveredSourceButton.Click += async (_, _) => await ResumeRecoveredSource();
         loadMissingButton.Click += async (_, _) => await LoadMissingFiles();
         deleteMissingButton.Click += async (_, _) => await DeleteMissingFile();
@@ -473,6 +483,10 @@ internal sealed class SyncWindow : Window
         verifyRecoveredArchiveButton.IsEnabled = !syncing && !writerServing;
         previewRecoveredArchiveButton.IsEnabled = !syncing && !writerServing
             && writerConfiguration is not null && writerState is not null;
+        adoptRecoveredArchiveButton.IsEnabled = previewRecoveredArchiveButton.IsEnabled
+            && adoptionPreviewArchive is not null
+            && adoptionPreviewList.SelectedItem is SyncCore.AdoptionCandidate selected
+            && selected.Status is "different" or "deleted_path";
         resumeRecoveredSourceButton.IsEnabled = refreshWriterButton.IsEnabled && recoveredSourceReviewed
             && recoveredSourceList.Items.Count == 0;
         loadMissingButton.IsEnabled = refreshWriterButton.IsEnabled;
@@ -725,6 +739,7 @@ internal sealed class SyncWindow : Window
         if (picker.ShowDialog(this) != true) return;
         syncing = true;
         adoptionPreviewList.ItemsSource = null;
+        adoptionPreviewArchive = null;
         recoveredSourceStatus.Text = "退避物を再検証して現在の履歴と照合しています…";
         UpdateControls();
         try
@@ -733,6 +748,7 @@ internal sealed class SyncWindow : Window
                 SyncCore.PreviewRecoveredSourceArchive(config, state, picker.FolderName));
             if (checkedArchive.Status == 0 && checkedArchive.Preview is { } preview)
             {
+                adoptionPreviewArchive = picker.FolderName;
                 adoptionPreviewList.ItemsSource = preview.Files;
                 recoveredSourceStatus.Text = $"照合結果: ファイル {preview.Files.Length} 件、退避時に共有元になかった項目 {preview.Missing.Length} 件。\n"
                     + "削除・競合を確認するための表示です。ここでは同期履歴を変更しません。";
@@ -745,6 +761,43 @@ internal sealed class SyncWindow : Window
         catch (Exception error) when (error is JsonException or DllNotFoundException or EntryPointNotFoundException or BadImageFormatException)
         {
             recoveredSourceStatus.Text = "退避物の照合結果を読み込めませんでした。";
+        }
+        finally
+        {
+            syncing = false;
+            UpdateControls();
+        }
+    }
+
+    private async Task AdoptRecoveredArchiveFile()
+    {
+        if (closing || syncing || writerServing || writerConfiguration is not string config
+            || writerState is not string state || adoptionPreviewArchive is not string archive
+            || adoptionPreviewList.SelectedItem is not SyncCore.AdoptionCandidate selected
+            || selected.Status is not ("different" or "deleted_path")) return;
+        var path = string.Join('/', selected.Path);
+        syncing = true;
+        recoveredSourceStatus.Text = $"{path} の退避版を競合として登録しています…";
+        UpdateControls();
+        try
+        {
+            var status = await Task.Run(() =>
+                SyncCore.AdoptRecoveredSourceFile(config, state, archive, path));
+            if (status == 0)
+            {
+                var refreshed = await Task.Run(() =>
+                    SyncCore.PreviewRecoveredSourceArchive(config, state, archive));
+                adoptionPreviewList.ItemsSource = refreshed.Status == 0 ? refreshed.Preview?.Files : null;
+                recoveredSourceStatus.Text = $"{path} を署名付きの競合版として登録しました。遠隔の版と削除は残っています。競合一覧で確認してください。";
+            }
+            else
+            {
+                recoveredSourceStatus.Text = $"登録できませんでした: {SyncCore.ErrorMessage(status)}";
+            }
+        }
+        catch (Exception error) when (error is JsonException or DllNotFoundException or EntryPointNotFoundException or BadImageFormatException)
+        {
+            recoveredSourceStatus.Text = "競合版の登録処理を読み込めませんでした。";
         }
         finally
         {
@@ -1741,6 +1794,18 @@ internal static class SyncCore
             (0, JsonSerializer.Deserialize<RecoveredSourceAdoptionPreview>(json));
     }
 
+    internal static int AdoptRecoveredSourceFile(string config, string state,
+                                                  string archive, string sharedPath)
+    {
+        var configBytes = Encoding.UTF8.GetBytes(config);
+        var stateBytes = Encoding.UTF8.GetBytes(state);
+        var archiveBytes = Encoding.UTF8.GetBytes(archive);
+        var pathBytes = Encoding.UTF8.GetBytes(sharedPath);
+        return WriterAdoptRecoveredSourceFileNative(
+            configBytes, (nuint)configBytes.Length, stateBytes, (nuint)stateBytes.Length,
+            archiveBytes, (nuint)archiveBytes.Length, pathBytes, (nuint)pathBytes.Length);
+    }
+
     internal static (int Status, TreeSummary Summary) RefreshWriterTree(string config, string state, string source)
     {
         var configBytes = Encoding.UTF8.GetBytes(config);
@@ -1915,6 +1980,11 @@ internal static class SyncCore
     private static extern int WriterPreviewRecoveredSourceArchiveNative(
         byte[] config, nuint configLength, byte[] state, nuint stateLength,
         byte[] archive, nuint archiveLength, OriginalsCallback callback, IntPtr context);
+
+    [DllImport("p2p_sync_core", EntryPoint = "p2p_sync_writer_adopt_recovered_source_file_v1", CallingConvention = CallingConvention.Cdecl)]
+    private static extern int WriterAdoptRecoveredSourceFileNative(
+        byte[] config, nuint configLength, byte[] state, nuint stateLength,
+        byte[] archive, nuint archiveLength, byte[] sharedPath, nuint sharedPathLength);
 
     [DllImport("p2p_sync_core", EntryPoint = "p2p_sync_writer_resume_after_recovery_v1", CallingConvention = CallingConvention.Cdecl)]
     private static extern int WriterResumeRecoveryNative(

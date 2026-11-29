@@ -87,7 +87,15 @@ struct WriterView: View {
                 if let adoptionPreview {
                     ForEach(adoptionPreview.files.indices, id: \.self) { index in
                         let file = adoptionPreview.files[index]
-                        Text("\(file.path.joined(separator: "/")) · \(adoptionStatus(file.status))")
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("\(file.path.joined(separator: "/")) · \(adoptionStatus(file.status))")
+                            if file.status == "different" || file.status == "deleted_path" {
+                                Button("この退避版を競合として登録") {
+                                    Task { await adoptRecoveredArchiveFile(file.path) }
+                                }
+                                .disabled(serving || refreshing || catchingUp || inspecting)
+                            }
+                        }
                     }
                     Text("過去の削除が履歴から整理された場合、一致先なしでも再発行には確認が必要です。照合だけでは同期履歴を変更しません。")
                         .font(.caption).foregroundStyle(.secondary)
@@ -505,6 +513,44 @@ struct WriterView: View {
             result = "退避物を再検証し、現在の履歴と照合しました。"
         } catch {
             adoptionPreview = nil
+            result = writerError(error)
+        }
+    }
+
+    private func adoptRecoveredArchiveFile(_ path: [String]) async {
+        guard !serving, !refreshing, !catchingUp, !inspecting, let recoveredArchive,
+              configFolder != nil,
+              adoptionPreview?.files.contains(where: {
+                  $0.path == path && ($0.status == "different" || $0.status == "deleted_path")
+              }) == true else { return }
+        inspecting = true
+        defer { inspecting = false }
+        let name = path.joined(separator: "/")
+        do {
+            let documents = try FileManager.default.url(for: .documentDirectory,
+                in: .userDomainMask, appropriateFor: nil, create: true).standardizedFileURL
+            let ownArchive = recoveredArchive.standardizedFileURL.path.hasPrefix(documents.path + "/")
+            try await runWriter { config, state in
+                let scoped = recoveredArchive.startAccessingSecurityScopedResource()
+                guard ownArchive || scoped else { throw WriterFailure.permissionUnavailable }
+                defer { if scoped { recoveredArchive.stopAccessingSecurityScopedResource() } }
+                try SyncCore.adoptRecoveredSourceFile(configuration: config, state: state,
+                    archive: recoveredArchive, sharedPath: name)
+            }
+            result = "\(name) を競合版として登録しました。遠隔の版と削除は残っています。"
+            do {
+                adoptionPreview = try await runWriter { config, state in
+                    let scoped = recoveredArchive.startAccessingSecurityScopedResource()
+                    guard ownArchive || scoped else { throw WriterFailure.permissionUnavailable }
+                    defer { if scoped { recoveredArchive.stopAccessingSecurityScopedResource() } }
+                    return try SyncCore.previewRecoveredSourceArchive(
+                        configuration: config, state: state, archive: recoveredArchive)
+                }
+            } catch {
+                adoptionPreview = nil
+                result += " 照合結果の再表示に失敗しました。"
+            }
+        } catch {
             result = writerError(error)
         }
     }

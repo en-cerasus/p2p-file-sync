@@ -939,6 +939,38 @@ pub unsafe extern "C" fn p2p_sync_writer_preview_recovered_source_archive_v1(
     }
 }
 
+/// Reissue one verified archived edit as a signed concurrent version.
+/// Remote heads are not resolved or replaced, and physical source files stay
+/// untouched. This requires a matching active recovery gate.
+///
+/// # Safety
+/// All path buffers must remain readable UTF-8 for the duration of the call.
+#[no_mangle]
+pub unsafe extern "C" fn p2p_sync_writer_adopt_recovered_source_file_v1(
+    config: *const u8, config_len: usize,
+    state: *const u8, state_len: usize,
+    archive: *const u8, archive_len: usize,
+    shared_path: *const u8, shared_path_len: usize,
+) -> i32 {
+    let Some((config, state)) = (unsafe { writer_paths(config, config_len, state, state_len) })
+    else { return INVALID_ARGUMENT };
+    let Some(archive) = (unsafe { borrowed_text(archive, archive_len, 32_768) })
+    else { return INVALID_ARGUMENT };
+    let Some(shared_path) = (unsafe { borrowed_text(shared_path, shared_path_len, 32_768) })
+    else { return INVALID_ARGUMENT };
+    let result = std::panic::catch_unwind(|| {
+        let mut writer = host::Sender::open(config, state).map_err(host_error_code)?;
+        writer.adopt_recovered_source_file(std::path::Path::new(archive), shared_path)
+            .map_err(host_error_code)?;
+        Ok::<(), i32>(())
+    });
+    match result {
+        Ok(Ok(())) => OK,
+        Ok(Err(code)) => code,
+        Err(_) => 6,
+    }
+}
+
 /// Resume publishing only if the selected source exactly matches recovered
 /// history. A changed source is rejected and the recovery gate stays active.
 ///
