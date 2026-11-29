@@ -408,8 +408,35 @@ pub(crate) fn publish_recovered_creation(
     key: &PeerSigningKey,
     completed: &BlobStore,
     path: &[String],
-    mut context: VersionVector,
+    context: VersionVector,
     replacement: Blob,
+) -> Result<EventId, PublishError> {
+    completed.open_verified(replacement).map_err(PublishError::Io)?;
+    publish_recovered_entry(store, roster, key, path, context,
+        EntryKind::File(replacement.hash), true)
+}
+
+/// Keep an archived file's new ancestor at the same recovery frontier. An
+/// existing directory is reused only when its identity and path still match.
+pub(crate) fn ensure_recovered_directory(
+    store: &mut Store,
+    roster: &Roster,
+    key: &PeerSigningKey,
+    path: &[String],
+    context: VersionVector,
+    archived: bool,
+) -> Result<EventId, PublishError> {
+    publish_recovered_entry(store, roster, key, path, context, EntryKind::Directory, archived)
+}
+
+fn publish_recovered_entry(
+    store: &mut Store,
+    roster: &Roster,
+    key: &PeerSigningKey,
+    path: &[String],
+    mut context: VersionVector,
+    kind: EntryKind,
+    allow_create: bool,
 ) -> Result<EventId, PublishError> {
     let Some((name, ancestors)) = path.split_last() else {
         return Err(PublishError::InvalidParent);
@@ -422,6 +449,32 @@ pub(crate) fn publish_recovered_creation(
     advance_recovery_context(replica, peer, &mut context)?;
     let before = Projection::at(replica, &context);
     let current = Projection::new(replica);
+    let existing = replica.objects().filter(|&object| {
+        before.path(object).ok().and_then(|path| {
+            path.into_iter().map(collision_key).collect::<Result<Vec<_>, _>>().ok()
+        }).is_some_and(|path| path == target)
+    }).collect::<Vec<_>>();
+    if !existing.is_empty() {
+        let [object] = existing.as_slice() else { return Err(PublishError::NameConflict) };
+        if kind != EntryKind::Directory || replica.has_conflict(*object) {
+            return Err(PublishError::NameConflict);
+        }
+        let heads = replica.heads_at(*object, &context);
+        if heads.len() != 1 { return Err(PublishError::InvalidParent) }
+        let head = *heads.first().expect("one directory head");
+        if !replica.get(head).and_then(|event| event.change.entry())
+            .is_some_and(|entry| entry.kind == EntryKind::Directory)
+            || !replica.heads(*object).all(|event| event.change.entry()
+                .is_some_and(|entry| entry.kind == EntryKind::Directory))
+            || current.path(*object).ok().and_then(|path| {
+                path.into_iter().map(collision_key).collect::<Result<Vec<_>, _>>().ok()
+            }).is_none_or(|path| path != target)
+        {
+            return Err(PublishError::InvalidParent);
+        }
+        return Ok(head);
+    }
+    if !allow_create { return Err(PublishError::InvalidParent) }
     let parent = if ancestors.is_empty() {
         None
     } else {
@@ -467,13 +520,11 @@ pub(crate) fn publish_recovered_creation(
             if same_path { return Err(PublishError::NameConflict) }
         }
     }
-    completed.open_verified(replacement).map_err(PublishError::Io)?;
     let mut object = [0; 16];
     getrandom::fill(&mut object)
         .map_err(|error| PublishError::Io(io::Error::other(error.to_string())))?;
     append_change_at(store, roster, key, peer, object,
-        Change::Create(Entry { parent, name: name.clone(),
-            kind: EntryKind::File(replacement.hash) }), None, context)
+        Change::Create(Entry { parent, name: name.clone(), kind }), None, context)
 }
 
 fn advance_recovery_context(

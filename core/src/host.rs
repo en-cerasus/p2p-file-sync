@@ -28,7 +28,8 @@ use crate::{
     names::collision_key,
     projection::Projection,
     publish::{
-        publish_directory_path, publish_file, publish_tree, refresh_tree, relocate_file,
+        ensure_recovered_directory, publish_directory_path, publish_file, publish_tree,
+        refresh_tree, relocate_file,
         relocate_file_with_content, publish_recovered_creation, publish_recovered_revision,
         resolve_file_conflict,
         restore_archived_file, revise_file,
@@ -488,8 +489,8 @@ impl Sender {
         Ok(crate::source_review::preview_adoption(&report, self.store.replica()))
     }
 
-    /// Reissue one archived local edit at the pre-recovery frontier. Remote
-    /// changes remain as concurrent heads and require explicit resolution.
+    /// Reissue one archived file at the pre-recovery frontier. An old edit
+    /// remains concurrent with remote changes; a new file gets a new identity.
     pub fn adopt_recovered_source_file(
         &mut self,
         archive: &Path,
@@ -566,8 +567,20 @@ impl Sender {
         match base {
             Some(base) => publish_recovered_revision(&mut self.store, &self.roster, &self.signer,
                 &self.completed, base, context, replacement),
-            None => publish_recovered_creation(&mut self.store, &self.roster, &self.signer,
-                &self.completed, &file.path, context, replacement),
+            None => {
+                for depth in 1..file.path.len() {
+                    let ancestor = &file.path[..depth];
+                    let archived = report.directories.iter().any(|directory| {
+                        directory.iter().map(|name| collision_key(name))
+                            .collect::<Result<Vec<_>, _>>()
+                            .is_ok_and(|path| path == target[..depth])
+                    });
+                    ensure_recovered_directory(&mut self.store, &self.roster, &self.signer,
+                        ancestor, context.clone(), archived).map_err(HostError::Publish)?;
+                }
+                publish_recovered_creation(&mut self.store, &self.roster, &self.signer,
+                    &self.completed, &file.path, context, replacement)
+            },
         }.map_err(HostError::Publish)
     }
 
