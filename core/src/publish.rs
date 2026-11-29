@@ -15,7 +15,7 @@ use crate::{
     materialize::AppliedFile,
     names::{collision_key, NameError},
     projection::Projection,
-    replica::{Apply, Change, Entry, EntryKind, Event, EventId, ObjectId},
+    replica::{Apply, Change, Entry, EntryKind, Event, EventId, ObjectId, Replica, VersionVector},
     store::{Store, StoreError},
 };
 
@@ -362,32 +362,13 @@ pub(crate) fn publish_recovered_revision(
     key: &PeerSigningKey,
     completed: &BlobStore,
     base: EventId,
-    mut context: crate::replica::VersionVector,
+    mut context: VersionVector,
     replacement: Blob,
 ) -> Result<EventId, PublishError> {
     let peer = authorize(store, roster, key)?;
     store.refresh().map_err(PublishError::Store)?;
     let replica = store.replica();
-    let old_local = context.get(&peer).copied().unwrap_or(0);
-    let current_local = replica.clock().get(&peer).copied().unwrap_or(0);
-    if old_local > current_local || context.iter().any(|(peer, sequence)| {
-            replica.clock().get(peer).copied().unwrap_or(0) < *sequence
-        })
-    {
-        return Err(PublishError::StaleBase);
-    }
-    // Earlier local reissues may have advanced our sequence. None may have
-    // learned a remote event beyond this recovery frontier.
-    if old_local < current_local {
-        for sequence in (old_local + 1)..=current_local {
-            let prior = replica.get(EventId { peer, sequence }).ok_or(PublishError::StaleBase)?;
-            if prior.context.iter().any(|(other, seen)| {
-                *other != peer && *seen > context.get(other).copied().unwrap_or(0)
-            }) {
-                return Err(PublishError::StaleBase);
-            }
-        }
-    }
+    advance_recovery_context(replica, peer, &mut context)?;
     let event = replica.get(base).ok_or(PublishError::StaleBase)?;
     let object = event.object;
     let visible = replica.heads_at(object, &context);
@@ -415,10 +396,115 @@ pub(crate) fn publish_recovered_revision(
         base,
         entry: Some(Entry { kind: EntryKind::File(replacement.hash), ..entry.clone() }),
     };
+    append_change_at(store, roster, key, peer, object, change, Some(previous), context)
+}
+
+/// Reissue an offline file that had no identity at the pre-recovery frontier.
+/// Refuse any path used in retained signed history, including a subsequently deleted
+/// file, so this operation cannot revive or silently replace another object.
+pub(crate) fn publish_recovered_creation(
+    store: &mut Store,
+    roster: &Roster,
+    key: &PeerSigningKey,
+    completed: &BlobStore,
+    path: &[String],
+    mut context: VersionVector,
+    replacement: Blob,
+) -> Result<EventId, PublishError> {
+    let Some((name, ancestors)) = path.split_last() else {
+        return Err(PublishError::InvalidParent);
+    };
+    let target = path.iter().map(|part| collision_key(part))
+        .collect::<Result<Vec<_>, _>>().map_err(PublishError::InvalidName)?;
+    let peer = authorize(store, roster, key)?;
+    store.refresh().map_err(PublishError::Store)?;
+    let replica = store.replica();
+    advance_recovery_context(replica, peer, &mut context)?;
+    let before = Projection::at(replica, &context);
+    let current = Projection::new(replica);
+    let parent = if ancestors.is_empty() {
+        None
+    } else {
+        let parents = replica.objects().filter(|&object| {
+            before.path(object).ok().and_then(|path| {
+                path.into_iter().map(collision_key).collect::<Result<Vec<_>, _>>().ok()
+            }).is_some_and(|path| path == target[..target.len() - 1])
+        }).collect::<Vec<_>>();
+        let [object] = parents.as_slice() else { return Err(PublishError::InvalidParent) };
+        let heads = replica.heads_at(*object, &context);
+        if heads.len() != 1 || !replica.get(*heads.first().expect("one parent head"))
+            .and_then(|event| event.change.entry())
+            .is_some_and(|entry| entry.kind == EntryKind::Directory)
+            || current.path(*object).ok().and_then(|path| {
+                path.into_iter().map(collision_key).collect::<Result<Vec<_>, _>>().ok()
+            }).is_none_or(|path| path != target[..target.len() - 1])
+        {
+            return Err(PublishError::InvalidParent);
+        }
+        Some(*object)
+    };
+    if !current.vacant(parent, name) || !before.vacant(parent, name) {
+        return Err(PublishError::NameConflict);
+    }
+    // Scan superseded entries too: a tombstone may no longer be a head.
+    for (author, maximum) in replica.clock() {
+        for sequence in 1..=*maximum {
+            let event = replica.get(EventId { peer: *author, sequence })
+                .ok_or(PublishError::StaleBase)?;
+            let Some(entry) = event.change.entry() else { continue };
+            if collision_key(&entry.name).ok() != target.last().cloned() {
+                continue;
+            }
+            let same_path = if let Some(ancestor) = entry.parent {
+                let historical = Projection::at(replica, &event.context);
+                let prefix = historical.path(ancestor).map_err(|_| PublishError::NameConflict)?;
+                prefix.into_iter().map(collision_key)
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(PublishError::InvalidName)? == target[..target.len() - 1]
+            } else {
+                target.len() == 1
+            };
+            if same_path { return Err(PublishError::NameConflict) }
+        }
+    }
+    completed.open_verified(replacement).map_err(PublishError::Io)?;
+    let mut object = [0; 16];
+    getrandom::fill(&mut object)
+        .map_err(|error| PublishError::Io(io::Error::other(error.to_string())))?;
+    append_change_at(store, roster, key, peer, object,
+        Change::Create(Entry { parent, name: name.clone(),
+            kind: EntryKind::File(replacement.hash) }), None, context)
+}
+
+fn advance_recovery_context(
+    replica: &Replica,
+    peer: crate::replica::PeerId,
+    context: &mut VersionVector,
+) -> Result<(), PublishError> {
+    let old_local = context.get(&peer).copied().unwrap_or(0);
+    let current_local = replica.clock().get(&peer).copied().unwrap_or(0);
+    if old_local > current_local || context.iter().any(|(peer, sequence)| {
+            replica.clock().get(peer).copied().unwrap_or(0) < *sequence
+        })
+    {
+        return Err(PublishError::StaleBase);
+    }
+    // Earlier local reissues may have advanced our sequence. None may have
+    // learned a remote event beyond this recovery frontier.
+    if old_local < current_local {
+        for sequence in (old_local + 1)..=current_local {
+            let prior = replica.get(EventId { peer, sequence }).ok_or(PublishError::StaleBase)?;
+            if prior.context.iter().any(|(other, seen)| {
+                *other != peer && *seen > context.get(other).copied().unwrap_or(0)
+            }) {
+                return Err(PublishError::StaleBase);
+            }
+        }
+    }
     if current_local != 0 {
         context.insert(peer, current_local);
     }
-    append_change_at(store, roster, key, peer, object, change, Some(previous), context)
+    Ok(())
 }
 
 /// Change the shared path of a regular file without changing its identity or bytes.

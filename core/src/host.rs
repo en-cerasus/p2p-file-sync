@@ -29,7 +29,8 @@ use crate::{
     projection::Projection,
     publish::{
         publish_directory_path, publish_file, publish_tree, refresh_tree, relocate_file,
-        relocate_file_with_content, publish_recovered_revision, resolve_file_conflict,
+        relocate_file_with_content, publish_recovered_creation, publish_recovered_revision,
+        resolve_file_conflict,
         restore_archived_file, revise_file,
         store_file, PublishError, TreeSummary,
     },
@@ -523,41 +524,51 @@ impl Sender {
                     path.into_iter().map(collision_key).collect::<Result<Vec<_>, _>>().ok()
                 }).is_some_and(|path| path == target)
             });
-            let object = candidates.next().ok_or(HostError::Configuration)?;
-            if candidates.next().is_some() || replica.has_conflict(object) {
+            let object = candidates.next();
+            if candidates.next().is_some() {
                 return Err(HostError::Publish(PublishError::NameConflict));
             }
-            let visible = replica.heads_at(object, &context);
-            if visible.len() != 1 {
-                return Err(HostError::Publish(PublishError::StaleBase));
-            }
-            let base = *visible.first().expect("one visible head");
-            if !replica.get(base).and_then(|event| event.change.entry())
-                .is_some_and(|entry| matches!(entry.kind, EntryKind::File(_)))
-            {
-                return Err(HostError::Publish(PublishError::StaleBase));
-            }
-            let current = Projection::new(replica);
-            for other in replica.objects().filter(|&other| other != object) {
-                match current.path(other) {
-                    Ok(path) if path.iter().copied().map(collision_key)
-                        .collect::<Result<Vec<_>, _>>().is_ok_and(|path| path == target) => {
+            if let Some(object) = object {
+                if replica.has_conflict(object) {
+                    return Err(HostError::Publish(PublishError::NameConflict));
+                }
+                let visible = replica.heads_at(object, &context);
+                if visible.len() != 1 {
+                    return Err(HostError::Publish(PublishError::StaleBase));
+                }
+                let base = *visible.first().expect("one visible head");
+                if !replica.get(base).and_then(|event| event.change.entry())
+                    .is_some_and(|entry| matches!(entry.kind, EntryKind::File(_)))
+                {
+                    return Err(HostError::Publish(PublishError::StaleBase));
+                }
+                let current = Projection::new(replica);
+                for other in replica.objects().filter(|&other| other != object) {
+                    match current.path(other) {
+                        Ok(path) if path.iter().copied().map(collision_key)
+                            .collect::<Result<Vec<_>, _>>().is_ok_and(|path| path == target) => {
+                                return Err(HostError::Publish(PublishError::NameConflict));
+                            }
+                        Err(_) if replica.heads(other).filter_map(|head| head.change.entry())
+                            .any(|entry| collision_key(&entry.name).ok() == target.last().cloned()) => {
                             return Err(HostError::Publish(PublishError::NameConflict));
                         }
-                    Err(_) if replica.heads(other).filter_map(|head| head.change.entry())
-                        .any(|entry| collision_key(&entry.name).ok() == target.last().cloned()) => {
-                        return Err(HostError::Publish(PublishError::NameConflict));
+                        _ => {}
                     }
-                    _ => {}
                 }
+                Some(base)
+            } else {
+                None
             }
-            base
         };
         let replacement = crate::source_review::cache_archived_file(archive, file, &self.completed)
             .map_err(HostError::Io)?;
-        publish_recovered_revision(&mut self.store, &self.roster, &self.signer,
-                                   &self.completed, base, context, replacement)
-            .map_err(HostError::Publish)
+        match base {
+            Some(base) => publish_recovered_revision(&mut self.store, &self.roster, &self.signer,
+                &self.completed, base, context, replacement),
+            None => publish_recovered_creation(&mut self.store, &self.roster, &self.signer,
+                &self.completed, &file.path, context, replacement),
+        }.map_err(HostError::Publish)
     }
 
     /// Resume automatic source scanning only when the selected source folder

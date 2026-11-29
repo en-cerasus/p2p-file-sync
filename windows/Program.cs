@@ -47,7 +47,7 @@ internal sealed class SyncWindow : Window
     private readonly Button archiveRecoveredSourceButton = new() { Content = "復旧前の差分を退避", Margin = new Thickness(0, 8, 0, 0) };
     private readonly Button verifyRecoveredArchiveButton = new() { Content = "退避データを検証", Margin = new Thickness(0, 8, 0, 0) };
     private readonly Button previewRecoveredArchiveButton = new() { Content = "退避データと現在の履歴を照合", Margin = new Thickness(0, 8, 0, 0) };
-    private readonly Button adoptRecoveredArchiveButton = new() { Content = "選択した退避ファイルを競合版として登録", Margin = new Thickness(0, 8, 0, 0) };
+    private readonly Button adoptRecoveredArchiveButton = new() { Content = "選択した退避ファイルを履歴に登録", Margin = new Thickness(0, 8, 0, 0) };
     private readonly ListBox adoptionPreviewList = new() { MaxHeight = 200 };
     private readonly ListBox recoveredSourceList = new() { MaxHeight = 200 };
     private readonly Button resumeRecoveredSourceButton = new() { Content = "変更操作を再開", Margin = new Thickness(0, 8, 0, 0) };
@@ -486,7 +486,7 @@ internal sealed class SyncWindow : Window
         adoptRecoveredArchiveButton.IsEnabled = previewRecoveredArchiveButton.IsEnabled
             && adoptionPreviewArchive is not null
             && adoptionPreviewList.SelectedItem is SyncCore.AdoptionCandidate selected
-            && selected.Status is "different" or "deleted_path";
+            && selected.Status is "different" or "deleted_path" or "unmatched_path";
         resumeRecoveredSourceButton.IsEnabled = refreshWriterButton.IsEnabled && recoveredSourceReviewed
             && recoveredSourceList.Items.Count == 0;
         loadMissingButton.IsEnabled = refreshWriterButton.IsEnabled;
@@ -774,10 +774,10 @@ internal sealed class SyncWindow : Window
         if (closing || syncing || writerServing || writerConfiguration is not string config
             || writerState is not string state || adoptionPreviewArchive is not string archive
             || adoptionPreviewList.SelectedItem is not SyncCore.AdoptionCandidate selected
-            || selected.Status is not ("different" or "deleted_path")) return;
+            || selected.Status is not ("different" or "deleted_path" or "unmatched_path")) return;
         var path = string.Join('/', selected.Path);
         syncing = true;
-        recoveredSourceStatus.Text = $"{path} の退避版を競合として登録しています…";
+        recoveredSourceStatus.Text = $"{path} の退避版を履歴に登録しています…";
         UpdateControls();
         try
         {
@@ -788,7 +788,9 @@ internal sealed class SyncWindow : Window
                 var refreshed = await Task.Run(() =>
                     SyncCore.PreviewRecoveredSourceArchive(config, state, archive));
                 adoptionPreviewList.ItemsSource = refreshed.Status == 0 ? refreshed.Preview?.Files : null;
-                recoveredSourceStatus.Text = $"{path} を署名付きの競合版として登録しました。遠隔の版と削除は残っています。競合一覧で確認してください。";
+                recoveredSourceStatus.Text = selected.Status == "unmatched_path"
+                    ? $"{path} を新規ファイルとして登録しました。"
+                    : $"{path} を署名付きの競合版として登録しました。遠隔の版と削除は残っています。競合一覧で確認してください。";
             }
             else
             {

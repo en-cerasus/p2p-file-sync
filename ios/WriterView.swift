@@ -89,8 +89,10 @@ struct WriterView: View {
                         let file = adoptionPreview.files[index]
                         VStack(alignment: .leading, spacing: 4) {
                             Text("\(file.path.joined(separator: "/")) · \(adoptionStatus(file.status))")
-                            if file.status == "different" || file.status == "deleted_path" {
-                                Button("この退避版を競合として登録") {
+                            if file.status == "different" || file.status == "deleted_path"
+                                || file.status == "unmatched_path" {
+                                Button(file.status == "unmatched_path"
+                                    ? "この退避ファイルを新規登録" : "この退避版を競合として登録") {
                                     Task { await adoptRecoveredArchiveFile(file.path) }
                                 }
                                 .disabled(serving || refreshing || catchingUp || inspecting)
@@ -520,9 +522,9 @@ struct WriterView: View {
     private func adoptRecoveredArchiveFile(_ path: [String]) async {
         guard !serving, !refreshing, !catchingUp, !inspecting, let recoveredArchive,
               configFolder != nil,
-              adoptionPreview?.files.contains(where: {
-                  $0.path == path && ($0.status == "different" || $0.status == "deleted_path")
-              }) == true else { return }
+              let candidate = adoptionPreview?.files.first(where: { $0.path == path }),
+              ["different", "deleted_path", "unmatched_path"].contains(candidate.status)
+              else { return }
         inspecting = true
         defer { inspecting = false }
         let name = path.joined(separator: "/")
@@ -537,7 +539,9 @@ struct WriterView: View {
                 try SyncCore.adoptRecoveredSourceFile(configuration: config, state: state,
                     archive: recoveredArchive, sharedPath: name)
             }
-            result = "\(name) を競合版として登録しました。遠隔の版と削除は残っています。"
+            result = candidate.status == "unmatched_path"
+                ? "\(name) を新規ファイルとして登録しました。"
+                : "\(name) を競合版として登録しました。遠隔の版と削除は残っています。"
             do {
                 adoptionPreview = try await runWriter { config, state in
                     let scoped = recoveredArchive.startAccessingSecurityScopedResource()

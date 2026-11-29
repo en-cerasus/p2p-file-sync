@@ -40,6 +40,8 @@ fn archived_offline_edits_become_concurrent_with_remote_delete_and_edit() {
     let first_peer = first.publish(&song).unwrap().peer;
     first.publish(&other).unwrap();
     first.publish(&third).unwrap();
+    std::fs::create_dir(source.join("set")).unwrap();
+    assert_eq!(first.publish_tree(&source).unwrap().directories, 1);
     let listener = first.bind().unwrap();
     let mut direct: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&direct_config).unwrap()).unwrap();
@@ -54,18 +56,29 @@ fn archived_offline_edits_become_concurrent_with_remote_delete_and_edit() {
             let (socket, _) = listener.accept().unwrap();
             first.serve(socket).unwrap();
         });
-        assert_eq!(second.catch_up(&direct_config).unwrap(), 3);
+        assert_eq!(second.catch_up(&direct_config).unwrap(), 4);
         server.join().unwrap();
     });
     drop(second);
     std::fs::write(source.join("song.tja"), b"offline song edit").unwrap();
     std::fs::write(source.join("other.tja"), b"offline other edit").unwrap();
     std::fs::write(source.join("third.tja"), b"offline third edit").unwrap();
+    std::fs::write(source.join("fresh.tja"), b"offline new file").unwrap();
+    std::fs::write(source.join("set/new.tja"), b"offline nested new file").unwrap();
+    std::fs::write(source.join("reused.tja"), b"must not revive deletion").unwrap();
+    std::fs::write(source.join("occupied.tja"), b"must not replace remote").unwrap();
     std::fs::write(&remote_edit, b"remote other edit").unwrap();
     std::fs::write(&remote_third, b"remote third edit").unwrap();
+    let reused = root.path().join("reused.tja");
+    let occupied = root.path().join("occupied.tja");
+    std::fs::write(&reused, b"deleted remotely").unwrap();
+    std::fs::write(&occupied, b"created remotely").unwrap();
     first.revise("song.tja", None).unwrap();
     first.revise("other.tja", Some(&remote_edit)).unwrap();
     first.revise("third.tja", Some(&remote_third)).unwrap();
+    first.publish(&reused).unwrap();
+    first.revise("reused.tja", None).unwrap();
+    first.publish(&occupied).unwrap();
     let anchor = setup.join("recovery-anchor.bin");
     first.export_recovery_anchor(&anchor).unwrap();
     let mut settings: serde_json::Value =
@@ -82,16 +95,16 @@ fn archived_offline_edits_become_concurrent_with_remote_delete_and_edit() {
             first.serve(socket).unwrap();
         });
         assert_eq!(Sender::recover_from_anchor(&second_config, &second_state,
-            &direct_config).unwrap(), 3);
+            &direct_config).unwrap(), 6);
         server.join().unwrap();
     });
     let mut recovered = Sender::open(&second_config, &second_state).unwrap();
     let archive = root.path().join("offline-archive");
     let report = recovered.archive_recovered_source(&source, &archive).unwrap();
-    assert_eq!(report.files.len(), 3);
+    assert_eq!(report.files.len(), 7);
     let origin = report.recovery_origin.unwrap();
     assert_eq!(origin.frontier.len(), 1);
-    assert_eq!(origin.frontier[0].sequence, 3);
+    assert_eq!(origin.frontier[0].sequence, 4);
     let manifest_path = archive.join("manifest.json");
     let original_manifest = std::fs::read(&manifest_path).unwrap();
     let mut wrong_origin: serde_json::Value = serde_json::from_slice(&original_manifest).unwrap();
@@ -120,6 +133,18 @@ fn archived_offline_edits_become_concurrent_with_remote_delete_and_edit() {
     ) };
     assert_eq!(ffi_adopt(), 0);
     assert_ne!(ffi_adopt(), 0);
+    assert!(recovered.adopt_recovered_source_file(&archive, "reused.tja").is_err());
+    assert!(recovered.adopt_recovered_source_file(&archive, "occupied.tja").is_err());
+    let fresh_path = b"fresh.tja";
+    let fresh_ffi = || unsafe { p2p_sync_core::p2p_sync_writer_adopt_recovered_source_file_v1(
+        config.as_ptr(), config.len(), state.as_ptr(), state.len(),
+        archive_path.as_ptr(), archive_path.len(), fresh_path.as_ptr(), fresh_path.len(),
+    ) };
+    assert_eq!(fresh_ffi(), 0);
+    assert_ne!(fresh_ffi(), 0);
+    let nested_id = recovered.adopt_recovered_source_file(&archive, "set/new.tja").unwrap();
+    assert_eq!(nested_id.sequence, 5);
+    assert!(recovered.adopt_recovered_source_file(&archive, "set/new.tja").is_err());
     let conflicts = recovered.conflicts().unwrap();
     assert_eq!(conflicts.len(), 3);
     assert!(conflicts.iter().any(|heads| heads.iter().any(|head| head.change.entry().is_none())
@@ -165,12 +190,17 @@ fn archived_offline_edits_become_concurrent_with_remote_delete_and_edit() {
         });
         let summary = pull_from_config(&receiver_config, &root.path().join("receiver-state"),
             &destination).unwrap();
-        assert!(summary.events_added >= 9);
+        assert!(summary.events_added >= 15);
         server.join().unwrap();
     });
     assert!(!destination.join("song.tja").exists());
     assert!(!destination.join("other.tja").exists());
     assert!(!destination.join("third.tja").exists());
+    assert!(!destination.join("reused.tja").exists());
+    assert_eq!(std::fs::read(destination.join("fresh.tja")).unwrap(), b"offline new file");
+    assert_eq!(std::fs::read(destination.join("set/new.tja")).unwrap(),
+        b"offline nested new file");
+    assert_eq!(std::fs::read(destination.join("occupied.tja")).unwrap(), b"created remotely");
 }
 
 #[test]
