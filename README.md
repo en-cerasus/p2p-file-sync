@@ -169,8 +169,8 @@ cargo run --locked --release -p p2p-sync-core --bin p2p-send -- serve-tree .\tri
 
 ### 復旧退避物の取り込み判定
 
-`p2p-send preview-recovered-source-archive <server.json> <state-dir> <archive-dir>` は退避物を再検証してから現在の署名済み履歴と照合し、各ファイルを `identical`、`different`、`deleted_path`、`type_conflict`、`ambiguous`、`unmatched_path` に分類したJSONを表示します。Windows・iOSの書き込みピア画面からも退避フォルダーを選んで結果を確認できます。過去の削除履歴が残っていない場合は `unmatched_path` になることがあるため、この結果だけで再発行を決めず、削除・競合の確認が必要です。照合は退避物、共有元、同期履歴を変更しません。退避物の自動採用は未実装です。iOS画面のビルドと実機動作は未確認です。
+`p2p-send preview-recovered-source-archive <server.json> <state-dir> <archive-dir>` は退避物を再検証してから現在の署名済み履歴と照合し、各ファイルを `identical`、`different`、`deleted_path`、`type_conflict`、`ambiguous`、`unmatched_path` に分類したJSONを表示します。Windows・iOSの書き込みピア画面からも退避フォルダーを選んで結果を確認できます。過去の削除履歴が残っていない場合は `unmatched_path` になることがあるため、この結果だけで再発行を決めず、削除・競合の確認が必要です。照合は退避物、共有元、同期履歴を変更しません。退避物の自動採用は未実装です。iOS画面は[GitHub Actions](https://github.com/en-cerasus/p2p-file-sync/actions/runs/46227199714)でビルド済みです。iPhone 11での実機動作は未確認です。
 
 新たに履歴基準点から復旧する端末では、取得前に知っていた署名済み履歴位置を復旧ゲートへ記録し、退避物の `manifest.json` に `recovery_origin` として複製します。これは未送信ファイルの内容を記録した時刻の証明ではありません。従来の空の復旧ゲートから作った退避物にはこの情報がなく、再取り込みの因果判定には使えません。退避物は引き続き同期履歴へ自動採用されません。
 
-復旧前に同じファイルIDと旧版が存在した未送信の編集は、退避後に `p2p-send adopt-recovered-source-file <server.json> <state-dir> <archive-dir> <shared/path>` で1件ずつ再発行できます。Windows・iOS画面では退避物と現在の履歴を照合してから対象ファイルを選べます。退避物のSHA-256、復旧ゲートと出自情報、旧版の本体、共有パスを再確認します。遠隔の編集や削除が進んでいる場合は並行した署名付き版として記録し、どちらも自動採用・自動解決しません。複数ファイルを順に処理できます。共有元の実ファイルと退避物は変更せず、復旧ゲートも維持します。復旧前に履歴へ登録されていない新規ファイル、旧版と同じ内容、旧版が特定できないファイル、従来の空ゲートから作った退避物は対象外です。iOS画面のビルドと実機動作は未確認です。
+復旧前に同じファイルIDと旧版が存在した未送信の編集は、退避後に `p2p-send adopt-recovered-source-file <server.json> <state-dir> <archive-dir> <shared/path>` で1件ずつ再発行できます。Windows・iOS画面では退避物と現在の履歴を照合してから対象ファイルを選べます。退避物のSHA-256、復旧ゲートと出自情報、旧版の本体、共有パスを再確認します。遠隔の編集や削除が進んでいる場合は並行した署名付き版として記録し、どちらも自動採用・自動解決しません。複数ファイルを順に処理できます。共有元の実ファイルと退避物は変更せず、復旧ゲートも維持します。復旧前に履歴へ登録されていない新規ファイル、旧版と同じ内容、旧版が特定できないファイル、従来の空ゲートから作った退避物は対象外です。iOS画面は[GitHub Actions](https://github.com/en-cerasus/p2p-file-sync/actions/runs/46227199714)でビルド済みです。iPhone 11での実機動作は未確認です。
