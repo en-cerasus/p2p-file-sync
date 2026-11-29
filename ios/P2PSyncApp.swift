@@ -59,22 +59,30 @@ private enum BackgroundSync {
 }
 
 private final class BridgeReady: @unchecked Sendable {
-    let signal = DispatchSemaphore(value: 0)
     private let lock = NSLock()
-    private var connected = false
+    private var result: Bool?
 
     func finish(connected: Bool) {
         lock.lock()
-        self.connected = connected
+        if result == nil { result = connected }
         lock.unlock()
-        signal.signal()
     }
 
-    var isConnected: Bool {
+    var connectionResult: Bool? {
         lock.lock()
         defer { lock.unlock() }
-        return connected
+        return result
     }
+}
+
+private func waitForBridge(_ ready: BridgeReady,
+                           cancellation: SyncCore.Cancellation) async -> Bool {
+    for _ in 0..<80 {
+        if cancellation.isCancelled() || Task.isCancelled { return false }
+        if let connected = ready.connectionResult { return connected }
+        try? await Task.sleep(nanoseconds: 250_000_000)
+    }
+    return !cancellation.isCancelled() && !Task.isCancelled && ready.connectionResult == true
 }
 
 func rtcStatusText(_ status: String) -> String {
@@ -134,12 +142,7 @@ private actor SyncRunner {
                         }
                         ready.finish(connected: false)
                     }
-                    for _ in 0..<80 where !cancellation.isCancelled() {
-                        if ready.signal.wait(timeout: .now() + 0.25) == .success {
-                            break
-                        }
-                    }
-                    guard ready.isConnected && !cancellation.isCancelled() else {
+                    guard await waitForBridge(ready, cancellation: cancellation) else {
                         throw SyncCore.CoreError.rtcFailed(5)
                     }
                 }
@@ -184,10 +187,7 @@ private actor SyncRunner {
                         }
                         ready.finish(connected: false)
                     }
-                    for _ in 0..<80 where !cancellation.isCancelled() {
-                        if ready.signal.wait(timeout: .now() + 0.25) == .success { break }
-                    }
-                    guard ready.isConnected && !cancellation.isCancelled() else {
+                    guard await waitForBridge(ready, cancellation: cancellation) else {
                         throw SyncCore.CoreError.rtcFailed(5)
                     }
                 }
