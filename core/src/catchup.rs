@@ -14,6 +14,7 @@ pub enum CatchupError {
     Store(StoreError),
     Authentication(AuthError),
     InvalidFrontier,
+    BeforeBaseline,
     OversizedPage,
     UnsignedEvent(EventId),
 }
@@ -50,11 +51,18 @@ pub fn outgoing_page<'a>(
     remote: &VersionVector,
 ) -> Result<EventPage<'a>, CatchupError> {
     store.refresh()?;
-    if remote
-        .iter()
-        .any(|(peer, &sequence)| sequence == 0 || !store.membership().members.contains(peer))
-    {
+    let baseline = store.baseline_frontier();
+    if remote.iter().any(|(peer, &sequence)| {
+        sequence == 0
+            || (!store.membership().members.contains(peer)
+                && baseline.and_then(|floor| floor.get(peer)) != Some(&sequence))
+    }) {
         return Err(CatchupError::InvalidFrontier);
+    }
+    if baseline.is_some_and(|floor| {
+        floor.iter().any(|(peer, &sequence)| remote.get(peer).copied().unwrap_or(0) < sequence)
+    }) {
+        return Err(CatchupError::BeforeBaseline);
     }
 
     let mut events = Vec::new();

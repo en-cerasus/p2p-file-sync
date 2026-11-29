@@ -282,6 +282,10 @@ impl Store {
         &self.index.event_order
     }
 
+    pub(crate) fn baseline_frontier(&self) -> Option<&VersionVector> {
+        self.index.baseline.as_ref().map(|(frontier, _)| frontier)
+    }
+
     pub(crate) fn has_signed_content(&self, hash: ContentHash) -> bool {
         self.index.signed_events.keys().any(|&id| {
             self.index

@@ -240,6 +240,7 @@ fn archived_file_restoration_reuses_identity_and_rejects_a_stale_review() {
 #[test]
 fn migration_baseline_rejects_old_events_and_preserves_deleted_identity() {
     use p2p_sync_core::{
+        catchup::{outgoing_page, receive_page, CatchupError},
         generation::{BaselineError, GenerationBaseline, GenerationTransition},
         replica::{Apply, Change, Entry, EntryKind, Event, EventId, Reject},
     };
@@ -336,9 +337,28 @@ fn migration_baseline_rejects_old_events_and_preserves_deleted_identity() {
         Store::open(&database, current.membership().clone()),
         Err(p2p_sync_core::store::StoreError::WrongBaseline)
     ));
-    let migrated = Store::open_with_baseline(&database, load()).unwrap();
+    let mut migrated = Store::open_with_baseline(&database, load()).unwrap();
     assert_eq!(migrated.replica().get(event.id), Some(&event));
     assert_eq!(migrated.replica().heads(object).next().unwrap().id, deleted);
+    let inherited = event.context.clone();
+    let page = outgoing_page(&mut migrated, &inherited).unwrap();
+    assert_eq!(page.events, vec![signed.as_slice()]);
+    assert!(!page.has_more);
+    let mut other =
+        Store::open_with_baseline(folder.path().join("second-generation-peer.db"), load()).unwrap();
+    let received = receive_page(&mut other, &current, &page.events).unwrap();
+    assert_eq!(received.added, 1);
+    assert_eq!(other.replica().get(event.id), Some(&event));
+    assert!(matches!(
+        outgoing_page(&mut migrated, &Default::default()),
+        Err(CatchupError::BeforeBaseline)
+    ));
+    let mut invented = inherited;
+    invented.insert(old_peer, deleted.sequence + 1);
+    assert!(matches!(
+        outgoing_page(&mut migrated, &invented),
+        Err(CatchupError::InvalidFrontier)
+    ));
     assert_eq!(
         migrated
             .archives(std::time::SystemTime::now())
