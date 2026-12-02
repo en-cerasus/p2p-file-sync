@@ -4,15 +4,108 @@
 
 use std::collections::BTreeSet;
 
+use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::{
     auth::{AuthError, Roster},
     replica::{ContentHash, PeerId, VersionVector},
+    store::{Store, StoreError},
 };
 
 pub const ACK_VERSION: u8 = 1;
 pub const MAX_ACK_PEERS: usize = 1024;
+const CANDIDATE_DOMAIN: &[u8] = b"p2p-file-sync/history-candidate/v1\0";
+
+#[derive(Debug)]
+pub enum CandidateError {
+    Authentication(AuthError),
+    Store(StoreError),
+    WrongScope,
+    InheritedHistory,
+    PendingFileOperations,
+    UnsignedEvent,
+    InvalidSignedEvent,
+}
+
+impl From<AuthError> for CandidateError {
+    fn from(value: AuthError) -> Self {
+        Self::Authentication(value)
+    }
+}
+
+impl From<StoreError> for CandidateError {
+    fn from(value: StoreError) -> Self {
+        Self::Store(value)
+    }
+}
+
+/// Hash the complete signed history at one durable local frontier. Equal
+/// frontiers with different event bytes produce different candidates. This
+/// deliberately refuses inherited history until compact checkpoints have a
+/// canonical digest of their own. The caller must still reconcile local
+/// filesystem edits before signing the returned candidate.
+pub fn local_history_candidate(
+    roster: &Roster,
+    store: &mut Store,
+) -> Result<(VersionVector, ContentHash), CandidateError> {
+    if store.membership() != roster.membership() {
+        return Err(CandidateError::WrongScope);
+    }
+    store.refresh()?;
+    if store.baseline_frontier().is_some() {
+        return Err(CandidateError::InheritedHistory);
+    }
+    if !store
+        .pending_files()
+        .map_err(|_| CandidateError::PendingFileOperations)?
+        .is_empty()
+    {
+        return Err(CandidateError::PendingFileOperations);
+    }
+    let frontier = store.replica().clock().clone();
+    let mut ids = store.event_order().to_vec();
+    ids.sort_unstable();
+    let mut hash = Sha256::new();
+    hash.update(CANDIDATE_DOMAIN);
+    hash.update(roster.membership().share);
+    hash.update(roster.membership().generation.to_be_bytes());
+    hash.update((ids.len() as u64).to_be_bytes());
+    for id in ids {
+        let wire = store
+            .signed_event(id)
+            .ok_or(CandidateError::UnsignedEvent)?;
+        if roster.verify_event(wire).ok().as_ref() != store.replica().get(id) {
+            return Err(CandidateError::InvalidSignedEvent);
+        }
+        hash.update(id.peer);
+        hash.update(id.sequence.to_be_bytes());
+        hash.update((wire.len() as u64).to_be_bytes());
+        hash.update(wire);
+    }
+    Ok((frontier, hash.finalize().into()))
+}
+
+/// Issue an acknowledgement for the locally verified candidate. The host
+/// must first durably reconcile its source and target files; this function
+/// checks the event history and pending file intents, not external files.
+pub fn sign_local_history_ack(
+    roster: &Roster,
+    store: &mut Store,
+    key: &SigningKey,
+) -> Result<Vec<u8>, CandidateError> {
+    let (frontier, checkpoint) = local_history_candidate(roster, store)?;
+    let acknowledgement = HistoryAcknowledgement {
+        version: ACK_VERSION,
+        share: roster.membership().share,
+        generation: roster.membership().generation,
+        peer: key.verifying_key().to_bytes(),
+        frontier,
+        checkpoint,
+    };
+    Ok(roster.sign_history_ack(key, &acknowledgement)?)
+}
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct HistoryAcknowledgement {
@@ -57,7 +150,8 @@ pub fn verify_checkpoint_agreement<'a>(
 ) -> Result<(), AgreementError> {
     let mut confirmed = BTreeSet::new();
     for wire in wires {
-        let acknowledgement = roster.verify_history_ack(wire)
+        let acknowledgement = roster
+            .verify_history_ack(wire)
             .map_err(AgreementError::Authentication)?;
         if !acknowledgement.matches_candidate(frontier, checkpoint) {
             return Err(AgreementError::WrongCandidate);
@@ -76,6 +170,105 @@ pub fn verify_checkpoint_agreement<'a>(
 mod tests {
     use super::*;
     use crate::auth::{AuthError, PeerSigningKey, Role, Roster};
+    use crate::replica::{Apply, Change, Entry, EntryKind, Event, EventId};
+    use crate::store::Store;
+
+    #[test]
+    fn candidate_checks_signed_history_and_pending_operations() {
+        let key = PeerSigningKey::from_bytes(&[81; 32]);
+        let peer = key.verifying_key().to_bytes();
+        let roster = Roster::new([82; 16], 1, [(peer, Role::Writer)].into());
+        let directory = tempfile::tempdir().unwrap();
+        let mut first = Store::open(
+            directory.path().join("first.db"),
+            roster.membership().clone(),
+        )
+        .unwrap();
+        let mut second = Store::open(
+            directory.path().join("second.db"),
+            roster.membership().clone(),
+        )
+        .unwrap();
+        let make_event = |name: &str| Event {
+            id: EventId { peer, sequence: 1 },
+            context: VersionVector::new(),
+            object: [83; 16],
+            change: Change::Create(Entry {
+                parent: None,
+                name: name.into(),
+                kind: EntryKind::Directory,
+            }),
+        };
+        let first_event = make_event("first");
+        let second_event = make_event("second");
+        assert_eq!(
+            roster
+                .receive(&mut first, &roster.sign_event(&key, &first_event).unwrap())
+                .unwrap(),
+            Apply::Added
+        );
+        assert_eq!(
+            roster
+                .receive(
+                    &mut second,
+                    &roster.sign_event(&key, &second_event).unwrap()
+                )
+                .unwrap(),
+            Apply::Added
+        );
+        let (frontier, first_hash) = local_history_candidate(&roster, &mut first).unwrap();
+        let (second_frontier, second_hash) = local_history_candidate(&roster, &mut second).unwrap();
+        assert_eq!(frontier, second_frontier);
+        assert_ne!(first_hash, second_hash);
+        let signed = sign_local_history_ack(&roster, &mut first, &key).unwrap();
+        let signed_ack = roster.verify_history_ack(&signed).unwrap();
+        assert!(signed_ack.matches_candidate(&frontier, first_hash));
+        assert!(!signed_ack.matches_candidate(&second_frontier, second_hash));
+        let ack = HistoryAcknowledgement {
+            version: ACK_VERSION,
+            share: [82; 16],
+            generation: 1,
+            peer,
+            frontier,
+            checkpoint: first_hash,
+        };
+        assert!(ack.matches_candidate(
+            &local_history_candidate(&roster, &mut first).unwrap().0,
+            first_hash
+        ));
+        assert!(!ack.matches_candidate(&second_frontier, second_hash));
+
+        first
+            .connection
+            .execute(
+                "INSERT INTO file_intent (object, payload) VALUES (?1, ?2)",
+                rusqlite::params![[84_u8; 16].as_slice(), [0_u8].as_slice()],
+            )
+            .unwrap();
+        assert!(matches!(
+            local_history_candidate(&roster, &mut first),
+            Err(CandidateError::PendingFileOperations)
+        ));
+        assert!(matches!(
+            sign_local_history_ack(&roster, &mut first, &key),
+            Err(CandidateError::PendingFileOperations)
+        ));
+        first
+            .connection
+            .execute("DELETE FROM file_intent", [])
+            .unwrap();
+
+        let mut unsigned = Store::open(
+            directory.path().join("unsigned.db"),
+            roster.membership().clone(),
+        )
+        .unwrap();
+        assert_eq!(unsigned.apply_verified(first_event).unwrap(), Apply::Added);
+        assert!(matches!(
+            local_history_candidate(&roster, &mut unsigned),
+            Err(CandidateError::UnsignedEvent)
+        ));
+    }
 
     #[test]
     fn checkpoint_ack_binds_member_scope_frontier_and_digest() {
@@ -103,21 +296,39 @@ mod tests {
         let writer_wire = roster.sign_history_ack(&writer, &writer_ack).unwrap();
         assert_eq!(roster.verify_history_ack(&wire).unwrap(), acknowledgement);
         assert!(verify_checkpoint_agreement(
-            &roster, [wire.as_slice(), writer_wire.as_slice()],
-            &acknowledgement.frontier, acknowledgement.checkpoint,
-        ).is_ok());
-        assert!(matches!(verify_checkpoint_agreement(
-            &roster, [wire.as_slice()], &acknowledgement.frontier,
+            &roster,
+            [wire.as_slice(), writer_wire.as_slice()],
+            &acknowledgement.frontier,
             acknowledgement.checkpoint,
-        ), Err(AgreementError::MissingPeer)));
-        assert!(matches!(verify_checkpoint_agreement(
-            &roster, [wire.as_slice(), wire.as_slice()],
-            &acknowledgement.frontier, acknowledgement.checkpoint,
-        ), Err(AgreementError::DuplicatePeer)));
-        assert!(matches!(verify_checkpoint_agreement(
-            &roster, [wire.as_slice(), writer_wire.as_slice()],
-            &acknowledgement.frontier, [76; 32],
-        ), Err(AgreementError::WrongCandidate)));
+        )
+        .is_ok());
+        assert!(matches!(
+            verify_checkpoint_agreement(
+                &roster,
+                [wire.as_slice()],
+                &acknowledgement.frontier,
+                acknowledgement.checkpoint,
+            ),
+            Err(AgreementError::MissingPeer)
+        ));
+        assert!(matches!(
+            verify_checkpoint_agreement(
+                &roster,
+                [wire.as_slice(), wire.as_slice()],
+                &acknowledgement.frontier,
+                acknowledgement.checkpoint,
+            ),
+            Err(AgreementError::DuplicatePeer)
+        ));
+        assert!(matches!(
+            verify_checkpoint_agreement(
+                &roster,
+                [wire.as_slice(), writer_wire.as_slice()],
+                &acknowledgement.frontier,
+                [76; 32],
+            ),
+            Err(AgreementError::WrongCandidate)
+        ));
         assert!(acknowledgement.matches_candidate(&[(writer_id, 2)].into(), [75; 32]));
         assert!(!acknowledgement.matches_candidate(&[(writer_id, 1)].into(), [75; 32]));
         assert!(!acknowledgement.matches_candidate(&[(writer_id, 2)].into(), [76; 32]));
@@ -139,12 +350,18 @@ mod tests {
         ));
         let mut tampered = wire.clone();
         *tampered.last_mut().unwrap() ^= 1;
-        assert!(matches!(roster.verify_history_ack(&tampered), Err(AuthError::BadSignature)));
+        assert!(matches!(
+            roster.verify_history_ack(&tampered),
+            Err(AuthError::BadSignature)
+        ));
         let old = Roster::new(
             [74; 16],
             2,
             [(writer_id, Role::Writer), (reader_id, Role::Reader)].into(),
         );
-        assert!(matches!(old.verify_history_ack(&wire), Err(AuthError::WrongScope)));
+        assert!(matches!(
+            old.verify_history_ack(&wire),
+            Err(AuthError::WrongScope)
+        ));
     }
 }
