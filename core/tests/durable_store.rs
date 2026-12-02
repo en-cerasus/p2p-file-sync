@@ -348,6 +348,30 @@ fn concurrent_handles_refresh_and_failed_commit_does_not_advance_index() {
 }
 
 #[test]
+fn upgrades_version_six_without_losing_signed_history() {
+    let db = Database::new();
+    let mut store = Store::open(db.path(), membership()).unwrap();
+    assert_eq!(store.apply_verified(create()).unwrap(), Apply::Added);
+    drop(store);
+    let connection = Connection::open(db.path()).unwrap();
+    connection.execute_batch(
+        "DROP TABLE pending_blob_gc; PRAGMA user_version = 6;",
+    ).unwrap();
+    drop(connection);
+
+    let store = Store::open(db.path(), membership()).unwrap();
+    assert_eq!(store.replica().get(create().id), Some(&create()));
+    drop(store);
+    let connection = Connection::open(db.path()).unwrap();
+    let version: u32 = connection.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
+    assert_eq!(version, 7);
+    let pending: i64 = connection.query_row(
+        "SELECT COUNT(*) FROM pending_blob_gc", [], |row| row.get(0)
+    ).unwrap();
+    assert_eq!(pending, 0);
+}
+
+#[test]
 fn refuses_wrong_membership_and_corrupted_journal() {
     let db = Database::new();
     let mut store = Store::open(db.path(), membership()).unwrap();

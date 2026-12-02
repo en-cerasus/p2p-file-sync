@@ -437,10 +437,14 @@ impl Store {
         for id in ids {
             tx.execute("DELETE FROM file_archive WHERE id = ?1", [id])?;
         }
-        tx.commit()?;
-        for hash in possible_blobs.difference(&retained) {
-            blobs.remove_archived(*hash).map_err(StoreError::Io)?;
+        for hash in possible_blobs {
+            tx.execute(
+                "INSERT OR IGNORE INTO pending_blob_gc (hash) VALUES (?1)",
+                [hash.as_slice()],
+            )?;
         }
+        tx.commit()?;
+        self.collect_pending_blob_gc(blobs, &retained)?;
         Ok(selected.len())
     }
 
@@ -479,15 +483,40 @@ impl Store {
         }
         let tx = self.connection.transaction()?;
         for (hash, rows) in expired {
-            if retained.contains(&hash) {
-                continue;
-            }
-            blobs.remove_archived(hash).map_err(StoreError::Io)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO pending_blob_gc (hash) VALUES (?1)",
+                [hash.as_slice()],
+            )?;
             for id in rows {
                 tx.execute("DELETE FROM file_archive WHERE id = ?1", [id])?;
             }
         }
-        Ok(tx.commit()?)
+        tx.commit()?;
+
+        // The archive row and pending cleanup are committed together. A crash
+        // after removing the file leaves an idempotent retry for next sweep.
+        self.collect_pending_blob_gc(blobs, &retained)
+    }
+
+    fn collect_pending_blob_gc(
+        &mut self,
+        blobs: &BlobStore,
+        retained: &BTreeSet<ContentHash>,
+    ) -> Result<(), StoreError> {
+        let pending = {
+            let mut statement = self.connection.prepare("SELECT hash FROM pending_blob_gc")?;
+            let rows = statement.query_map([], |row| row.get::<_, Vec<u8>>(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        for bytes in pending {
+            let hash: ContentHash = bytes.try_into().map_err(|_| StoreError::InvalidRecord)?;
+            if retained.contains(&hash) {
+                continue;
+            }
+            blobs.remove_archived(hash).map_err(StoreError::Io)?;
+            self.connection.execute("DELETE FROM pending_blob_gc WHERE hash = ?1", [hash.as_slice()])?;
+        }
+        Ok(())
     }
 }
 
@@ -583,7 +612,8 @@ mod tests {
             1,
             [(writer, Role::Writer), (reader, Role::Reader)].into(),
         );
-        let mut store = Store::open(":memory:", roster.membership().clone()).unwrap();
+        let state = folder.path().join("state.db");
+        let mut store = Store::open(&state, roster.membership().clone()).unwrap();
         let blob = Blob {
             hash: sha256(b"original"),
             length: 8,
@@ -616,7 +646,15 @@ mod tests {
             .unwrap();
         assert_eq!(store.archives(SystemTime::now()).unwrap().len(), 1);
         store.sweep_sender_archives(&blobs, after_expiry()).unwrap();
+        assert_eq!(store.connection.query_row(
+            "SELECT COUNT(*) FROM file_archive", [], |row| row.get::<_, i64>(0)
+        ).unwrap(), 0);
+        assert_eq!(store.connection.query_row(
+            "SELECT COUNT(*) FROM pending_blob_gc", [], |row| row.get::<_, i64>(0)
+        ).unwrap(), 1);
         assert!(blobs.open_verified(blob).is_ok());
+        drop(store);
+        let mut store = Store::open(&state, roster.membership().clone()).unwrap();
         let object = store.replica().get(deleted).unwrap().object;
         store
             .confirm_verified(Confirmation {
@@ -648,8 +686,37 @@ mod tests {
             blobs.open_verified(blob).unwrap_err().kind(),
             io::ErrorKind::NotFound
         );
+        assert_eq!(store.connection.query_row(
+            "SELECT COUNT(*) FROM pending_blob_gc", [], |row| row.get::<_, i64>(0)
+        ).unwrap(), 0);
         assert!(store.replica().get(deleted).is_some());
         assert!(store.archives(SystemTime::now()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn pending_blob_cleanup_is_retried_after_restart() {
+        let folder = tempfile::tempdir().unwrap();
+        let blobs = BlobStore::open(folder.path().join("files")).unwrap();
+        let key = PeerSigningKey::from_bytes(&[25; 32]);
+        let peer = key.verifying_key().to_bytes();
+        let roster = Roster::new([26; 16], 1, [(peer, Role::Writer)].into());
+        let path = folder.path().join("state.db");
+        let store = Store::open(&path, roster.membership().clone()).unwrap();
+        let data = b"expired archive body";
+        let blob = Blob { hash: sha256(data), length: data.len() as u64 };
+        blobs.put(blob, data.as_slice()).unwrap();
+        store.connection.execute(
+            "INSERT INTO pending_blob_gc (hash) VALUES (?1)", [blob.hash.as_slice()]
+        ).unwrap();
+        drop(store);
+
+        let mut reopened = Store::open(&path, roster.membership().clone()).unwrap();
+        reopened.sweep_sender_archives(&blobs, SystemTime::now()).unwrap();
+        assert_eq!(blobs.open_candidate(blob.hash).unwrap_err().kind(), io::ErrorKind::NotFound);
+        let pending: i64 = reopened.connection.query_row(
+            "SELECT COUNT(*) FROM pending_blob_gc", [], |row| row.get(0)
+        ).unwrap();
+        assert_eq!(pending, 0);
     }
 
     #[test]

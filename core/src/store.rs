@@ -21,7 +21,7 @@ use crate::{
     retention::{Confirmation, Protection},
 };
 
-const SCHEMA_VERSION: u32 = 6;
+const SCHEMA_VERSION: u32 = 7;
 const MAX_RECORD_BYTES: usize = 2 * 1024 * 1024 + 256;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -184,6 +184,12 @@ impl Store {
                     PRIMARY KEY (peer, object, successor_peer, successor_sequence)
                 );",
             )?;
+            tx.pragma_update(None, "user_version", 6)?;
+        }
+        if version < 7 {
+            tx.execute_batch(
+                "CREATE TABLE pending_blob_gc (hash BLOB PRIMARY KEY NOT NULL);",
+            )?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
 
@@ -207,7 +213,8 @@ impl Store {
                         "SELECT EXISTS (SELECT 1 FROM journal)
                              OR EXISTS (SELECT 1 FROM file_intent)
                              OR EXISTS (SELECT 1 FROM applied_file)
-                             OR EXISTS (SELECT 1 FROM file_archive)",
+                             OR EXISTS (SELECT 1 FROM file_archive)
+                             OR EXISTS (SELECT 1 FROM pending_blob_gc)",
                         [],
                         |row| row.get(0),
                     )?;
