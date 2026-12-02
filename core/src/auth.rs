@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 
 use crate::{
+    compaction::HistoryAcknowledgement,
     replica::{Apply, Event, PeerId},
     retention::Confirmation,
     store::{decode, encode, Membership, Store, StoreError},
@@ -13,6 +14,7 @@ const CONFIRMATION_DOMAIN: &[u8] = b"p2p-file-sync/confirmation/v1\0";
 const RECOVERY_DOMAIN: &[u8] = b"p2p-file-sync/recovery-anchor/v1\0";
 const RECOVERY_RESPONSE_DOMAIN: &[u8] = b"p2p-file-sync/recovery-response/v1\0";
 const MEMBER_RESPONSE_DOMAIN: &[u8] = b"p2p-file-sync/member-response/v1\0";
+const HISTORY_ACK_DOMAIN: &[u8] = b"p2p-file-sync/history-ack/v1\0";
 const HEADER_BYTES: usize = 16 + 8 + 32;
 const SIGNATURE_BYTES: usize = 64;
 const MAX_PAYLOAD_BYTES: usize = 1024 * 1024;
@@ -38,6 +40,7 @@ pub enum AuthError {
     BadSignature,
     InvalidEvent,
     InvalidConfirmation,
+    InvalidHistoryAck,
     UnknownPeer,
     Store(StoreError),
 }
@@ -130,6 +133,36 @@ impl Roster {
         }
         let confirmation = self.verify_confirmation(wire)?;
         Ok(store.confirm_verified_signed(confirmation, wire)?)
+    }
+
+    /// The caller must first verify the proposed snapshot and reconcile
+    /// local changes. This signature alone does not prove those steps ran.
+    pub fn sign_history_ack(
+        &self,
+        key: &SigningKey,
+        acknowledgement: &HistoryAcknowledgement,
+    ) -> Result<Vec<u8>, AuthError> {
+        let author = key.verifying_key().to_bytes();
+        self.check_member(&author)?;
+        if !acknowledgement.valid_for(self.membership.share, self.membership.generation, author) {
+            return Err(AuthError::InvalidHistoryAck);
+        }
+        Ok(self.sign_payload(HISTORY_ACK_DOMAIN, key, &author, &encode(acknowledgement)?))
+    }
+
+    pub fn verify_history_ack(
+        &self,
+        wire: &[u8],
+    ) -> Result<HistoryAcknowledgement, AuthError> {
+        let (author, payload) = self.verify_payload(HISTORY_ACK_DOMAIN, wire, 48 * 1024)?;
+        let acknowledgement: HistoryAcknowledgement =
+            decode(payload).map_err(|_| AuthError::InvalidHistoryAck)?;
+        if !acknowledgement.valid_for(self.membership.share, self.membership.generation, *author)
+            || encode(&acknowledgement)? != payload
+        {
+            return Err(AuthError::InvalidHistoryAck);
+        }
+        Ok(acknowledgement)
     }
 
     pub fn receive(&self, store: &mut Store, wire: &[u8]) -> Result<Apply, AuthError> {

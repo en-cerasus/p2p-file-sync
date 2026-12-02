@@ -1,6 +1,7 @@
 # 実装ロードマップ
 
 キー入力による参加と旧キー失効の実装ゲートは [JOIN_DESIGN.md](JOIN_DESIGN.md) に記録する。
+変更イベントの圧縮と古い端末の復帰条件は [HISTORY_COMPACTION.md](HISTORY_COMPACTION.md) に記録する。
 
 別回線のWindowsとiPhone 11でWebRTCの直接接続とファイル同期を確認した。詳細は[NAT_POC.md](NAT_POC.md)。Cloudflare Realtime TURNの実サービス試験とiOSのバックグラウンド動作は未検証。課金が生じ得るTURNサービスは明示的承認まで有効化しない。次の実装対象は、削除済みデータの復活防止である。共有キー入力UIと参加手順の完成は引き続き保留する。
 
