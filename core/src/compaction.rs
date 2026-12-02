@@ -135,9 +135,48 @@ impl HistoryAcknowledgement {
 #[derive(Debug)]
 pub enum AgreementError {
     Authentication(AuthError),
+    Candidate(CandidateError),
+    Store(StoreError),
     WrongCandidate,
     DuplicatePeer,
     MissingPeer,
+}
+
+/// Accept a peer's signed confirmation only when the local signed history is
+/// exactly the same candidate. This stores proof, not permission to prune.
+pub fn receive_history_ack(
+    roster: &Roster,
+    store: &mut Store,
+    wire: &[u8],
+) -> Result<(), AgreementError> {
+    let acknowledgement = roster
+        .verify_history_ack(wire)
+        .map_err(AgreementError::Authentication)?;
+    let (frontier, checkpoint) =
+        local_history_candidate(roster, store).map_err(AgreementError::Candidate)?;
+    if !acknowledgement.matches_candidate(&frontier, checkpoint) {
+        return Err(AgreementError::WrongCandidate);
+    }
+    store
+        .persist_history_ack(acknowledgement.peer, &frontier, wire)
+        .map_err(AgreementError::Store)
+}
+
+/// Recheck every stored proof against the current local history and roster.
+/// A missing peer or a newer local event makes the agreement incomplete.
+pub fn verify_stored_history_agreement(
+    roster: &Roster,
+    store: &mut Store,
+) -> Result<(), AgreementError> {
+    let (frontier, checkpoint) =
+        local_history_candidate(roster, store).map_err(AgreementError::Candidate)?;
+    let wires = store.stored_history_acks().map_err(AgreementError::Store)?;
+    verify_checkpoint_agreement(
+        roster,
+        wires.iter().map(Vec::as_slice),
+        &frontier,
+        checkpoint,
+    )
 }
 
 /// Require one matching signature from every member in the current roster.
@@ -224,6 +263,22 @@ mod tests {
         let signed_ack = roster.verify_history_ack(&signed).unwrap();
         assert!(signed_ack.matches_candidate(&frontier, first_hash));
         assert!(!signed_ack.matches_candidate(&second_frontier, second_hash));
+        assert!(matches!(
+            receive_history_ack(&roster, &mut second, &signed),
+            Err(AgreementError::WrongCandidate)
+        ));
+        assert!(matches!(
+            verify_stored_history_agreement(&roster, &mut first),
+            Err(AgreementError::MissingPeer)
+        ));
+        receive_history_ack(&roster, &mut first, &signed).unwrap();
+        verify_stored_history_agreement(&roster, &mut first).unwrap();
+        let mut reopened = Store::open(
+            directory.path().join("first.db"),
+            roster.membership().clone(),
+        )
+        .unwrap();
+        verify_stored_history_agreement(&roster, &mut reopened).unwrap();
         let ack = HistoryAcknowledgement {
             version: ACK_VERSION,
             share: [82; 16],
@@ -257,6 +312,24 @@ mod tests {
             .connection
             .execute("DELETE FROM file_intent", [])
             .unwrap();
+
+        let later = Event {
+            id: EventId { peer, sequence: 2 },
+            context: [(peer, 1)].into(),
+            object: [85; 16],
+            change: Change::Create(Entry {
+                parent: None,
+                name: "later".into(),
+                kind: EntryKind::Directory,
+            }),
+        };
+        roster
+            .receive(&mut first, &roster.sign_event(&key, &later).unwrap())
+            .unwrap();
+        assert!(matches!(
+            verify_stored_history_agreement(&roster, &mut first),
+            Err(AgreementError::WrongCandidate)
+        ));
 
         let mut unsigned = Store::open(
             directory.path().join("unsigned.db"),

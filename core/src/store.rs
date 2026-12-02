@@ -21,7 +21,7 @@ use crate::{
     retention::{Confirmation, Protection},
 };
 
-const SCHEMA_VERSION: u32 = 7;
+const SCHEMA_VERSION: u32 = 8;
 const MAX_RECORD_BYTES: usize = 2 * 1024 * 1024 + 256;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -41,6 +41,7 @@ pub enum StoreError {
     WrongBaseline,
     NonMember,
     InvalidConfirmation,
+    InvalidHistoryAck,
     InvalidRecord,
     RollbackDetected,
     OversizedRecord,
@@ -187,9 +188,17 @@ impl Store {
             tx.pragma_update(None, "user_version", 6)?;
         }
         if version < 7 {
+            tx.execute_batch("CREATE TABLE pending_blob_gc (hash BLOB PRIMARY KEY NOT NULL);")?;
+        }
+        if version < 8 {
             tx.execute_batch(
-                "CREATE TABLE pending_blob_gc (hash BLOB PRIMARY KEY NOT NULL);",
+                "CREATE TABLE history_ack (
+                    peer BLOB PRIMARY KEY NOT NULL,
+                    wire BLOB NOT NULL
+                );",
             )?;
+        }
+        if version < SCHEMA_VERSION {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
 
@@ -265,11 +274,15 @@ impl Store {
         for entry in fs::read_dir(&path).map_err(StoreError::Io)? {
             let entry = entry.map_err(StoreError::Io)?;
             let name = entry.file_name();
-            let Some(name) = name.to_str() else { return Err(StoreError::RollbackDetected) };
+            let Some(name) = name.to_str() else {
+                return Err(StoreError::RollbackDetected);
+            };
             if !name.ends_with(".witness") {
                 continue;
             }
-            let Some(wire) = expected.get(name) else { return Err(StoreError::RollbackDetected) };
+            let Some(wire) = expected.get(name) else {
+                return Err(StoreError::RollbackDetected);
+            };
             if read_witness(&entry.path())?.as_slice() != wire.as_slice() {
                 return Err(StoreError::RollbackDetected);
             }
@@ -423,7 +436,10 @@ impl Store {
         previous: Option<AppliedFile>,
     ) -> Result<Apply, StoreError> {
         let _witness_lock = if wire.is_some() {
-            self.event_witness.as_ref().map(|path| lock_witness(path)).transpose()?
+            self.event_witness
+                .as_ref()
+                .map(|path| lock_witness(path))
+                .transpose()?
         } else {
             None
         };
@@ -507,6 +523,46 @@ impl Store {
         let rows = query.query_map(params![after, limit.min(128) as i64], |row| {
             Ok((row.get(0)?, row.get(1)?))
         })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// Save an authenticated acknowledgement only while this database is at
+    /// the candidate frontier and has no pending file operation. A later
+    /// event leaves the old wire stored but agreement checks reject it.
+    pub(crate) fn persist_history_ack(
+        &mut self,
+        peer: PeerId,
+        frontier: &VersionVector,
+        wire: &[u8],
+    ) -> Result<(), StoreError> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        self.index.refresh(&tx, &self.membership)?;
+        let pending: bool =
+            tx.query_row("SELECT EXISTS (SELECT 1 FROM file_intent)", [], |row| {
+                row.get(0)
+            })?;
+        if !self.membership.members.contains(&peer)
+            || self.index.replica.clock() != frontier
+            || pending
+        {
+            return Err(StoreError::InvalidHistoryAck);
+        }
+        tx.execute(
+            "INSERT INTO history_ack (peer, wire) VALUES (?1, ?2)
+             ON CONFLICT(peer) DO UPDATE SET wire = excluded.wire",
+            params![peer.as_slice(), wire],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn stored_history_acks(&self) -> Result<Vec<Vec<u8>>, StoreError> {
+        let mut query = self
+            .connection
+            .prepare("SELECT wire FROM history_ack ORDER BY peer")?;
+        let rows = query.query_map([], |row| row.get(0))?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
@@ -820,7 +876,9 @@ fn write_witness(directory: &Path, name: &str, wire: &[u8]) -> Result<(), StoreE
     file.write_all(wire).map_err(StoreError::Io)?;
     file.sync_all().map_err(StoreError::Io)?;
     #[cfg(unix)]
-    File::open(directory).and_then(|dir| dir.sync_all()).map_err(StoreError::Io)?;
+    File::open(directory)
+        .and_then(|dir| dir.sync_all())
+        .map_err(StoreError::Io)?;
     Ok(())
 }
 
