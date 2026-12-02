@@ -123,6 +123,8 @@ cargo run --locked --release -p p2p-sync-core --bin p2p-send -- serve .\trial-se
 
 新世代の配信・受信設定には `migration` を追加し、`previous_server`、`administrator_public_key`、`bundle` にそれぞれ旧世代のピア構成、信頼済みの管理公開鍵、検証済みの移行データのパスを指定します。パスは各設定ファイルからの相対パスを使えます。移行データは配信元・同期先・アプリのキャッシュ外に置き、再起動後も保持します。新世代へ移った端末同士は同じ署名済み移行データを使います。同じローカル保存領域では、有効化後の新しい配信・受信操作に新世代が必要になります。別の保存領域や、移行をまだ適用していない端末の旧世代セッションには影響しません。
 
+移行チェックポイントより古い履歴位置からの取得要求には、配信側が専用の応答を返します。Windows・iOSの受信画面は再初期同期が必要と表示します。再初期同期の自動処理は未実装です。
+
 ピアを登録解除する場合は、新世代の `members` から署名公開鍵を外し、各配信設定の `client_pin` または `client_pins` と `client_identities` から同ピアの証明書・対応付けも外します。現段階では手動で更新します。第2世代以降は証明書ピンの確認後、接続相手に毎回異なる値への署名を求め、対応表にある端末IDと一致するまで同期データを提供しません。読み取り専用端末の `direct.json` には `event_key` が必要です。旧世代の資格を持つ端末同士の通信や取得済みデータは取り消せません。
 
 旧世代でオフライン中に行った編集は、アプリを閉じてから `p2p-send archive-isolated-generation <old-server.json> <old-state-dir> <next-server.json> <administrator-public-key> <bundle-dir> <new-output-dir>` で退避できます。退避先には旧DBの一貫した複製、チェックポイント後の署名済みイベント、検証済みのファイル本体、`report.json` を作成します。本体が既に欠けていればレポートに記録します。旧DBと共有元ファイルは変更しません。後から `p2p-send verify-isolated-archive <old-server.json> <next-server.json> <administrator-public-key> <bundle-dir> <archive-dir>` で署名・DB・本体・レポートを読み取り専用で再検証できます。新世代の `server.json` に `migration` が設定されていれば、WindowsとiOSの共有画面で退避フォルダーを選び、検証済みの編集一覧と欠落本体を表示できます。退避先には共有内容が含まれるため、公開フォルダーやGitに追加しないでください。編集の採用と新世代での再発行は自動化していません。

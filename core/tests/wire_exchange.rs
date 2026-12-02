@@ -209,6 +209,14 @@ fn rejects_oversized_and_truncated_frames_without_applying_any_event() {
         matches!(pull_page(&mut truncated, &mut store, &roster), Err(WireError::Io(error)) if error.kind() == io::ErrorKind::UnexpectedEof)
     );
     assert!(store.replica().clock().is_empty());
+    let mut old_baseline = Scripted(Cursor::new(
+        [b"P2P1".as_slice(), &[18], &0_u32.to_be_bytes()].concat(),
+    ));
+    assert!(matches!(
+        pull_page(&mut old_baseline, &mut store, &roster),
+        Err(WireError::BeforeBaseline)
+    ));
+    assert!(store.replica().clock().is_empty());
 }
 
 #[test]

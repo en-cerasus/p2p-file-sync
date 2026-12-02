@@ -30,6 +30,7 @@ const GET_RECOVERY_ANCHOR: u8 = 14;
 const RECOVERY_ANCHOR: u8 = 15;
 const MEMBER_CHALLENGE: u8 = 16;
 const MEMBER_RESPONSE: u8 = 17;
+const BASELINE_REQUIRED: u8 = 18;
 const MAX_RECOVERY_ANCHOR_FRAME: usize = 1024 * 1024 + 512;
 const MAX_CONFIRMATION_FRAME: usize = 320;
 const CONFIRMATION_PAGE: usize = 128;
@@ -49,6 +50,7 @@ pub enum WireError {
     InvalidFrame,
     NoProgress,
     UnavailableContent,
+    BeforeBaseline,
 }
 
 impl From<io::Error> for WireError {
@@ -99,7 +101,11 @@ pub fn serve_pull(stream: &mut (impl Read + Write), store: &mut Store) -> Result
 
 fn write_page(stream: &mut impl Write, store: &mut Store, request: &[u8]) -> Result<(), WireError> {
     let remote = decode_frontier(request)?;
-    let page = outgoing_page(store, &remote)?;
+    let page = match outgoing_page(store, &remote) {
+        Ok(page) => page,
+        Err(CatchupError::BeforeBaseline) => return write_frame(stream, BASELINE_REQUIRED, &[]),
+        Err(error) => return Err(error.into()),
+    };
     let mut response = Vec::new();
     response.push(u8::from(page.has_more));
     for event in page.events {
@@ -128,7 +134,12 @@ pub fn pull_page(
     }
     write_frame(stream, PULL, &request)?;
 
-    let response = read_frame(stream, PAGE, MAX_PAGE_FRAME)?;
+    let (kind, length) = read_header(stream)?;
+    let response = match (kind, length) {
+        (PAGE, length) => read_body(stream, length, MAX_PAGE_FRAME)?,
+        (BASELINE_REQUIRED, 0) => return Err(WireError::BeforeBaseline),
+        _ => return Err(WireError::InvalidFrame),
+    };
     let (events, has_more) = decode_page(&response)?;
     let report = receive_page(store, roster, &events)?;
     if has_more && report.added == 0 {

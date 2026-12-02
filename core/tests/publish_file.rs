@@ -243,6 +243,7 @@ fn migration_baseline_rejects_old_events_and_preserves_deleted_identity() {
         catchup::{outgoing_page, receive_page, CatchupError},
         generation::{BaselineError, GenerationBaseline, GenerationTransition},
         replica::{Apply, Change, Entry, EntryKind, Event, EventId, Reject},
+        wire::serve_pull,
     };
     let folder = tempfile::tempdir().unwrap();
     let source = folder.path().join("song.tja");
@@ -353,6 +354,13 @@ fn migration_baseline_rejects_old_events_and_preserves_deleted_identity() {
         outgoing_page(&mut migrated, &Default::default()),
         Err(CatchupError::BeforeBaseline)
     ));
+    let request = [b"P2P1".as_slice(), &[1], &0_u32.to_be_bytes()].concat();
+    let mut stream = std::io::Cursor::new(request.clone());
+    serve_pull(&mut stream, &mut migrated).unwrap();
+    assert_eq!(
+        &stream.into_inner()[request.len()..],
+        [b"P2P1".as_slice(), &[18], &0_u32.to_be_bytes()].concat()
+    );
     let mut invented = inherited;
     invented.insert(old_peer, deleted.sequence + 1);
     assert!(matches!(

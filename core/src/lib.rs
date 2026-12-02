@@ -115,6 +115,14 @@ mod tests {
         assert_eq!(too_short, INVALID_ARGUMENT);
         assert_eq!(output, unchanged);
     }
+
+    #[test]
+    fn ffi_distinguishes_a_peer_behind_the_history_baseline() {
+        let error = host::HostError::Direct(direct::DirectError::Sync(
+            sync::SyncError::Wire(wire::WireError::BeforeBaseline),
+        ));
+        assert_eq!(host_error_code(error), 10);
+    }
 }
 
 /// Pull once using an explicitly selected local configuration.
@@ -1484,6 +1492,9 @@ fn host_error_code(error: host::HostError) -> i32 {
         host::HostError::Io(_) | host::HostError::Store(_) => 3,
         host::HostError::Tls(_) => 4,
         host::HostError::Direct(direct::DirectError::Cancelled) => 7,
+        host::HostError::Direct(direct::DirectError::Sync(
+            sync::SyncError::Wire(wire::WireError::BeforeBaseline),
+        )) => 10,
         _ => 5,
     }
 }
