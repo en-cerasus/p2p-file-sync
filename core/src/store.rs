@@ -839,9 +839,10 @@ impl Store {
                     ..=(confirmation.object, confirmation.successor, LAST_EVENT),
             )
             .all(|(_, protection)| {
-                protection
-                    .confirmed_through(confirmation.peer)
-                    .is_some_and(|through| through >= confirmation.sent_through)
+                !protection.is_active(&self.index.replica)
+                    || protection
+                        .confirmed_through(confirmation.peer)
+                        .is_some_and(|through| through >= confirmation.sent_through)
             });
         if let Some(wire) = wire {
             tx.execute(
@@ -1099,7 +1100,11 @@ impl Index {
                         ..=(ack.object, ack.successor, LAST_EVENT),
                 ) {
                     debug_assert_eq!(*successor, ack.successor);
-                    protection.confirm(ack);
+                    // Once every peer has applied the replacement, a later
+                    // acknowledgement cannot make the old blob necessary again.
+                    if protection.is_active(&self.replica) {
+                        protection.confirm(ack);
+                    }
                 }
             }
         }
@@ -1114,7 +1119,7 @@ impl Index {
         if ack.generation != membership.generation
             || !membership.members.contains(&ack.peer)
             || (ack.peer == ack.successor.peer && ack.sent_through < ack.successor.sequence)
-            || self
+            || (self
                 .protections
                 .range(
                     (ack.object, ack.successor, FIRST_EVENT)
@@ -1122,6 +1127,10 @@ impl Index {
                 )
                 .next()
                 .is_none()
+                && !self.baseline.as_ref().is_some_and(|(frontier, _)| {
+                    frontier.get(&ack.successor.peer).copied().unwrap_or(0)
+                        >= ack.successor.sequence
+                }))
         {
             return Err(StoreError::InvalidConfirmation);
         }
@@ -1258,4 +1267,36 @@ pub(crate) fn decode_column(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::
         return Err(rusqlite::Error::InvalidQuery);
     }
     Ok(value.to_vec())
+}
+
+#[cfg(test)]
+mod compact_confirmation_tests {
+    use super::*;
+    use crate::auth::{PeerSigningKey, Role};
+
+    #[test]
+    fn compacted_protection_accepts_only_older_confirmations() {
+        let key = PeerSigningKey::from_bytes(&[191; 32]);
+        let peer = key.verifying_key().to_bytes();
+        let roster = Roster::new([192; 16], 1, [(peer, Role::Writer)].into());
+        let index = Index {
+            baseline: Some(([(peer, 2)].into(), roster.clone())),
+            ..Index::default()
+        };
+        let acknowledgement = Confirmation {
+            generation: 1,
+            peer,
+            object: [193; 16],
+            successor: EventId { peer, sequence: 2 },
+            sent_through: 2,
+        };
+        assert!(index.validate_confirmation(acknowledgement, roster.membership()).is_ok());
+        assert!(matches!(
+            index.validate_confirmation(Confirmation {
+                successor: EventId { peer, sequence: 3 },
+                ..acknowledgement
+            }, roster.membership()),
+            Err(StoreError::InvalidConfirmation)
+        ));
+    }
 }

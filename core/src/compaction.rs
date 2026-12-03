@@ -694,6 +694,32 @@ mod tests {
             .load_local_history_snapshot(&roster)
             .unwrap()
             .is_some());
+        reopened.confirm_verified(Confirmation {
+            generation: 1,
+            peer: reader.verifying_key().to_bytes(),
+            object: created.object,
+            successor: later.id,
+            sent_through: 0,
+        }).unwrap();
+        assert!(reopened.protections().all(|protection| !protection.is_active(reopened.replica())));
+        reopened.save_local_history_snapshot(&roster).unwrap();
+        let tip_before: i64 = reopened.connection.query_row(
+            "SELECT max(position) FROM journal", [], |row| row.get(0),
+        ).unwrap();
+        reopened.confirm_verified(Confirmation {
+            generation: 1,
+            peer,
+            object: created.object,
+            successor: later.id,
+            sent_through: 3,
+        }).unwrap();
+        let tip_after: i64 = reopened.connection.query_row(
+            "SELECT max(position) FROM journal", [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(tip_after, tip_before);
+        assert!(reopened.protections().all(|protection| !protection.is_active(reopened.replica())));
+        assert!(reopened.load_local_history_snapshot(&roster).unwrap().is_some());
+        reopened.preview_compact_replay(&roster).unwrap();
         let mut forged = reopened.local_history_snapshot(&roster).unwrap();
         for event in forged.replica.heads.iter_mut().chain(forged.replica.anchors.iter_mut()) {
             if event.id == later.id {
