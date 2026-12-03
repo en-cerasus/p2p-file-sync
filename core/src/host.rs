@@ -956,6 +956,58 @@ impl Sender {
             .map_err(HostError::HistoryAgreement)
     }
 
+    /// Explicitly exchange previously issued proofs with a configured peer.
+    /// This is separate from the regular sync session for older app versions.
+    pub fn exchange_history_acknowledgements(
+        &mut self,
+        configuration: &Path,
+    ) -> Result<(), HostError> {
+        let config: Config = serde_json::from_slice(&read_bounded(configuration, MAX_CONFIG_BYTES)?)
+            .map_err(|_| HostError::Configuration)?;
+        let peers = config.endpoints()?;
+        let scope = build_roster(&config.share, config.generation, config.members)?;
+        if scope.membership() != self.roster.membership() {
+            return Err(HostError::Configuration);
+        }
+        let (roots, credentials) = read_credentials(
+            configuration,
+            &config.ca_der,
+            &config.certificate_der,
+            &config.private_key_der,
+        )?;
+        let client = Client::with_baseline(
+            roots,
+            credentials,
+            self.roster.membership().share,
+            self.roster.membership().generation,
+            self.baseline_digest,
+        )
+        .map_err(HostError::Tls)?;
+        let _lock = self.lock_state()?;
+        let mut first_error = None;
+        let mut succeeded = false;
+        for peer in &peers {
+            match direct::exchange_history_acknowledgements(
+                &client,
+                peer,
+                Duration::from_secs(15),
+                &mut self.store,
+                &self.roster,
+                &self.signer,
+            ) {
+                Ok(()) => succeeded = true,
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        if succeeded {
+            Ok(())
+        } else {
+            Err(first_error.map_or(HostError::Configuration, HostError::Direct))
+        }
+    }
+
     /// List locally issued, single-headed shared files whose exact source
     /// name is absent. A missing parent or inaccessible directory is not
     /// evidence of a deletion. The caller must still review each candidate.

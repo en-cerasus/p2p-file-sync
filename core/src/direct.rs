@@ -20,7 +20,7 @@ use crate::{
     sync::{sync_cancellable, sync_serving_cache, Destination, FileResult, SyncError, SyncReport},
     tls::{CertificatePin, Client, Server, TlsError},
     wire::{
-        exchange_confirmations, finish_session, pull_recovery_anchor, send_confirmation,
+        exchange_confirmations, exchange_history_acks, finish_session, pull_recovery_anchor, send_confirmation,
         challenge_member, prove_member, SessionProgress, ShareSession,
         WireError,
     },
@@ -250,6 +250,31 @@ fn connect(
     client
         .connect(socket, peer.server_name.clone(), peer.certificate)
         .map_err(DirectError::Tls)
+}
+
+/// Exchange already signed history proofs on a separate authenticated
+/// connection. Callers opt in so older peers never receive unknown frames
+/// during ordinary file synchronization.
+pub fn exchange_history_acknowledgements(
+    client: &Client,
+    peer: &PeerEndpoint,
+    timeout: Duration,
+    store: &mut Store,
+    roster: &Roster,
+    signer: &PeerSigningKey,
+) -> Result<(), DirectError> {
+    let mut connection = connect(client, peer, timeout)?;
+    if roster.membership().generation > 1 {
+        prove_member(&mut connection, roster, signer).map_err(DirectError::Wire)?;
+    }
+    if let Some(author) = peer.event_peer {
+        let wire = pull_recovery_anchor(&mut connection, roster, author)
+            .map_err(DirectError::Wire)?;
+        recovery::verify_remote_author(roster, store, &wire, author)
+            .map_err(DirectError::Recovery)?;
+    }
+    exchange_history_acks(&mut connection, store, roster).map_err(DirectError::Wire)?;
+    finish_session(&mut connection).map_err(DirectError::Wire)
 }
 
 /// Fetch an authenticated recovery anchor without changing the local store.

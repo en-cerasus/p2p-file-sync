@@ -59,6 +59,7 @@ fn run() -> Result<(), String> {
                 | "publish-tree"
                 | "refresh-tree"
                 | "acknowledge-history"
+                | "exchange-history-acks"
                 | "update"
                 | "delete"
                 | "move"
@@ -95,6 +96,7 @@ fn run() -> Result<(), String> {
         )
     ) || (mode == Some("publish") && args.len() < 4)
         || (matches!(mode, Some("publish-tree" | "refresh-tree" | "acknowledge-history")) && args.len() != 4)
+        || (mode == Some("exchange-history-acks") && args.len() != 4)
         || (matches!(mode, Some("update" | "move")) && args.len() != 5)
         || (mode == Some("delete") && args.len() != 4)
         || (mode == Some("serve-tree") && args.len() != 5)
@@ -132,6 +134,10 @@ fn run() -> Result<(), String> {
                 .replace(
                     "p2p-send refresh-tree <server.json> <state-dir> <folder>",
                     "p2p-send refresh-tree <server.json> <state-dir> <folder>\n       p2p-send acknowledge-history <server.json> <state-dir> <folder>",
+                )
+                .replace(
+                    "p2p-send catch-up <server.json> <state-dir> <direct.json>",
+                    "p2p-send catch-up <server.json> <state-dir> <direct.json>\n       p2p-send exchange-history-acks <server.json> <state-dir> <direct.json>",
                 ),
         );
     }
@@ -391,6 +397,12 @@ fn run() -> Result<(), String> {
         sender.acknowledge_history(Path::new(&args[3]))
             .map_err(|error| format!("Could not acknowledge history: {error:?}"))?;
         println!("Verified source and stored this writer's history acknowledgement.");
+        return Ok(());
+    }
+    if mode == Some("exchange-history-acks") {
+        sender.exchange_history_acknowledgements(Path::new(&args[3]))
+            .map_err(|error| format!("Could not exchange history acknowledgements: {error:?}"))?;
+        println!("Exchanged available signed history acknowledgements.");
         return Ok(());
     }
     if matches!(mode, Some("publish-tree" | "refresh-tree")) {
