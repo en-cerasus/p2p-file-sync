@@ -81,8 +81,8 @@ pub(crate) fn pull_with_reader(
     if cancelled() {
         return Err(DirectError::Cancelled);
     }
-    let stream = connect(client, peer, timeout)?;
-    pull_authenticated_stream(stream, store, roster, destination, reader, reader, peer.event_peer, cancelled)
+    let (stream, history_capable) = connect(client, peer, timeout)?;
+    pull_authenticated_stream(stream, store, roster, destination, reader, reader, peer.event_peer, history_capable, cancelled)
 }
 
 fn pull_authenticated_stream(
@@ -93,6 +93,7 @@ fn pull_authenticated_stream(
     reader: Option<&PeerSigningKey>,
     identity: Option<&PeerSigningKey>,
     remote_author: Option<PeerId>,
+    history_capable: bool,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<SyncReport, DirectError> {
     if cancelled() {
@@ -120,6 +121,9 @@ fn pull_authenticated_stream(
         if let Some(reader) = reader {
             confirm_applied(&mut connection, store, roster, reader, root, &report)?;
         }
+        if history_capable {
+            exchange_history_acks(&mut connection, store, roster).map_err(DirectError::Wire)?;
+        }
         finish_session(&mut connection).map_err(DirectError::Wire)?;
         Ok(report)
     })();
@@ -140,9 +144,9 @@ pub fn pull_over_stream(
     roster: &Roster,
     destination: Destination<'_>,
 ) -> Result<SyncReport, DirectError> {
-    let authenticated = client.connect(stream, peer.server_name.clone(), peer.certificate)
+    let (authenticated, history_capable) = client.connect_capable(stream, peer.server_name.clone(), peer.certificate)
         .map_err(DirectError::Tls)?;
-    pull_authenticated_stream(authenticated, store, roster, destination, None, None, peer.event_peer, &|| false)
+    pull_authenticated_stream(authenticated, store, roster, destination, None, None, peer.event_peer, history_capable, &|| false)
 }
 
 /// Stream transport variant for a registered writer or reader identity.
@@ -157,9 +161,9 @@ pub fn pull_over_stream_with_identity(
     destination: Destination<'_>,
     identity: &PeerSigningKey,
 ) -> Result<SyncReport, DirectError> {
-    let authenticated = client.connect(stream, peer.server_name.clone(), peer.certificate)
+    let (authenticated, history_capable) = client.connect_capable(stream, peer.server_name.clone(), peer.certificate)
         .map_err(DirectError::Tls)?;
-    pull_authenticated_stream(authenticated, store, roster, destination, None, Some(identity), peer.event_peer, &|| false)
+    pull_authenticated_stream(authenticated, store, roster, destination, None, Some(identity), peer.event_peer, history_capable, &|| false)
 }
 
 struct CancellableStream<'a, S> {
@@ -213,8 +217,9 @@ pub(crate) fn pull_serving_cache_cancellable(
         return Err(DirectError::Cancelled);
     }
     let result = (|| {
+        let (stream, history_capable) = connect(client, peer, timeout)?;
         let mut connection = CancellableStream {
-            inner: connect(client, peer, timeout)?,
+            inner: stream,
             cancelled,
         };
         if roster.membership().generation > 1 {
@@ -229,6 +234,9 @@ pub(crate) fn pull_serving_cache_cancellable(
         let added = sync_serving_cache(&mut connection, store, roster, chunks, completed)
             .map_err(DirectError::Sync)?;
         exchange_confirmations(&mut connection, store, roster).map_err(DirectError::Wire)?;
+        if history_capable {
+            exchange_history_acks(&mut connection, store, roster).map_err(DirectError::Wire)?;
+        }
         finish_session(&mut connection).map_err(DirectError::Wire)?;
         Ok(added)
     })();
@@ -243,12 +251,12 @@ fn connect(
     client: &Client,
     peer: &PeerEndpoint,
     timeout: Duration,
-) -> Result<impl io::Read + io::Write + use<>, DirectError> {
+) -> Result<(impl io::Read + io::Write + use<>, bool), DirectError> {
     let socket = TcpStream::connect_timeout(&peer.address, peer.connect_timeout.unwrap_or(timeout))
         .map_err(DirectError::Socket)?;
     configure(&socket, timeout).map_err(DirectError::Socket)?;
     client
-        .connect(socket, peer.server_name.clone(), peer.certificate)
+        .connect_capable(socket, peer.server_name.clone(), peer.certificate)
         .map_err(DirectError::Tls)
 }
 
@@ -263,7 +271,10 @@ pub fn exchange_history_acknowledgements(
     roster: &Roster,
     signer: &PeerSigningKey,
 ) -> Result<(), DirectError> {
-    let mut connection = connect(client, peer, timeout)?;
+    let (mut connection, history_capable) = connect(client, peer, timeout)?;
+    if !history_capable {
+        return Err(DirectError::Wire(WireError::InvalidFrame));
+    }
     if roster.membership().generation > 1 {
         prove_member(&mut connection, roster, signer).map_err(DirectError::Wire)?;
     }
@@ -286,7 +297,7 @@ pub fn fetch_recovery_anchor(
     trusted_peer: PeerId,
     signer: &PeerSigningKey,
 ) -> Result<Vec<u8>, DirectError> {
-    let mut connection = connect(client, peer, timeout)?;
+    let (mut connection, _) = connect(client, peer, timeout)?;
     if roster.membership().generation > 1 {
         prove_member(&mut connection, roster, signer).map_err(DirectError::Wire)?;
     }

@@ -45,7 +45,7 @@ fn writer_stores_history_proof_only_for_reconciled_source() {
 }
 
 #[test]
-fn two_writers_exchange_issued_proofs_on_separate_tls_session() {
+fn two_writers_exchange_issued_proofs_during_sync_and_separate_tls_session() {
     let root = tempfile::tempdir().unwrap();
     let setup = root.path().join("setup");
     create_setup(&setup, "2");
@@ -68,7 +68,12 @@ fn two_writers_exchange_issued_proofs_on_separate_tls_session() {
     settings["address"] = address.to_string().into();
     std::fs::write(&direct, settings.to_string()).unwrap();
     std::thread::scope(|threads| {
-        let server = threads.spawn(|| first.serve(listener.accept().unwrap().0).unwrap());
+        let server = threads.spawn(|| {
+            for _ in 0..2 {
+                first.serve(listener.accept().unwrap().0).unwrap();
+            }
+        });
+        second.catch_up(&direct).unwrap();
         second.exchange_history_acknowledgements(&direct).unwrap();
         server.join().unwrap();
     });

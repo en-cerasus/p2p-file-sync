@@ -13,13 +13,18 @@ use rustls::{
 };
 
 const ALPN: &[u8] = b"p2p-file-sync/2";
+const HISTORY_ALPN: &[u8] = b"p2p-file-sync/3";
 
 fn scoped_protocol(share: [u8; 16], generation: u64, baseline: Option<[u8; 32]>) -> Vec<u8> {
+    scoped_protocol_version(ALPN, share, generation, baseline)
+}
+
+fn scoped_protocol_version(version: &[u8], share: [u8; 16], generation: u64, baseline: Option<[u8; 32]>) -> Vec<u8> {
     let baseline = baseline
         .as_ref()
         .map_or(&[][..], |digest| digest.as_slice());
-    let scope = [ALPN, &share, &generation.to_be_bytes(), baseline].concat();
-    [ALPN, &crate::sha256(&scope)].concat()
+    let scope = [version, &share, &generation.to_be_bytes(), baseline].concat();
+    [version, &crate::sha256(&scope)].concat()
 }
 
 pub type CertificatePin = [u8; 32];
@@ -74,7 +79,10 @@ impl Client {
             .with_protocol_versions(&[&TLS13])?
             .with_root_certificates(roots)
             .with_client_auth_cert(credentials.chain, credentials.key)?;
-        config.alpn_protocols = vec![scoped_protocol(share, generation, baseline)];
+        config.alpn_protocols = vec![
+            scoped_protocol_version(HISTORY_ALPN, share, generation, baseline),
+            scoped_protocol(share, generation, baseline),
+        ];
         config.resumption = Resumption::disabled();
         Ok(Self {
             config: Arc::new(config),
@@ -85,23 +93,33 @@ impl Client {
     /// configuration. A verified CA chain alone is insufficient.
     pub fn connect(
         &self,
-        mut stream: impl Read + Write,
+        stream: impl Read + Write,
         name: ServerName<'static>,
         peer: CertificatePin,
     ) -> Result<impl Read + Write, TlsError> {
+        self.connect_capable(stream, name, peer).map(|(stream, _)| stream)
+    }
+
+    /// Whether both peers selected the history-ack capable protocol.
+    pub fn connect_capable(
+        &self,
+        mut stream: impl Read + Write,
+        name: ServerName<'static>,
+        peer: CertificatePin,
+    ) -> Result<(impl Read + Write, bool), TlsError> {
         let mut connection = ClientConnection::new(self.config.clone(), name)?;
         while connection.is_handshaking() {
             connection
                 .complete_io(&mut stream)
                 .map_err(TlsError::Handshake)?;
         }
-        verify_peer(
-            &self.config.alpn_protocols[0],
+        let negotiated = verify_peer(
+            &self.config.alpn_protocols,
             connection.alpn_protocol(),
             connection.peer_certificates(),
             &[peer],
         )?;
-        Ok(StreamOwned::new(connection, stream))
+        Ok((StreamOwned::new(connection, stream), negotiated == 0))
     }
 }
 
@@ -135,7 +153,10 @@ impl Server {
             .with_protocol_versions(&[&TLS13])?
             .with_client_cert_verifier(verifier)
             .with_single_cert(credentials.chain, credentials.key)?;
-        config.alpn_protocols = vec![scoped_protocol(share, generation, baseline)];
+        config.alpn_protocols = vec![
+            scoped_protocol_version(HISTORY_ALPN, share, generation, baseline),
+            scoped_protocol(share, generation, baseline),
+        ];
         config.send_tls13_tickets = 0;
         Ok(Self {
             config: Arc::new(config),
@@ -170,7 +191,7 @@ impl Server {
                 .map_err(TlsError::Handshake)?;
         }
         verify_peer(
-            &self.config.alpn_protocols[0],
+            &self.config.alpn_protocols,
             connection.alpn_protocol(),
             connection.peer_certificates(),
             peers,
@@ -184,19 +205,18 @@ impl Server {
 }
 
 fn verify_peer(
-    expected: &[u8],
+    expected: &[Vec<u8>],
     alpn: Option<&[u8]>,
     chain: Option<&[CertificateDer<'_>]>,
     pins: &[CertificatePin],
-) -> Result<(), TlsError> {
-    if alpn != Some(expected) {
-        return Err(TlsError::UnexpectedProtocol);
-    }
+) -> Result<usize, TlsError> {
+    let selected = expected.iter().position(|candidate| Some(candidate.as_slice()) == alpn)
+        .ok_or(TlsError::UnexpectedProtocol)?;
     let leaf = chain
         .and_then(|chain| chain.first())
         .ok_or(TlsError::MissingPeerCertificate)?;
     if !pins.contains(&certificate_pin(leaf)) {
         return Err(TlsError::UnexpectedCertificate);
     }
-    Ok(())
+    Ok(selected)
 }

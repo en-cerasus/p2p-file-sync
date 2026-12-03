@@ -19,9 +19,101 @@ use rcgen::{
     KeyUsagePurpose,
 };
 use rustls::{
+    crypto::ring::default_provider,
     pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName},
-    RootCertStore,
+    server::WebPkiClientVerifier,
+    version::TLS13,
+    ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection, StreamOwned,
 };
+
+fn legacy_protocol(share: [u8; 16], generation: u64) -> Vec<u8> {
+    let version = b"p2p-file-sync/2";
+    let scope = [version.as_slice(), &share, &generation.to_be_bytes()].concat();
+    [version.as_slice(), &sha256(&scope)].concat()
+}
+
+#[test]
+fn new_tls_peers_keep_old_protocol_available_without_history_frames() {
+    use std::{io::Write, sync::Arc};
+
+    let share = [131; 16];
+    let legacy = legacy_protocol(share, 1);
+    let (roots, _, server_credentials, client_credentials) = identities();
+    let server_pin = certificate_pin(&server_credentials.chain[0]);
+    let new_client = Client::new(roots.clone(), client_credentials, share, 1).unwrap();
+    let provider = Arc::new(default_provider());
+    let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone())
+        .build()
+        .unwrap();
+    let mut old_config = ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&TLS13])
+        .unwrap()
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(server_credentials.chain, server_credentials.key)
+        .unwrap();
+    old_config.alpn_protocols = vec![legacy.clone()];
+    let old_config = Arc::new(old_config);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    std::thread::scope(|threads| {
+        let server = threads.spawn(|| {
+            let (mut socket, _) = listener.accept().unwrap();
+            configure(&socket);
+            let mut connection = ServerConnection::new(old_config).unwrap();
+            while connection.is_handshaking() {
+                connection.complete_io(&mut socket).unwrap();
+            }
+            assert_eq!(connection.alpn_protocol(), Some(legacy.as_slice()));
+            let mut stream = StreamOwned::new(connection, socket);
+            let mut byte = [0];
+            std::io::Read::read_exact(&mut stream, &mut byte).unwrap();
+            assert_eq!(byte, [42]);
+        });
+        let socket = TcpStream::connect(address).unwrap();
+        configure(&socket);
+        let (mut stream, history_capable) = new_client
+            .connect_capable(socket, ServerName::try_from("localhost").unwrap(), server_pin)
+            .unwrap();
+        assert!(!history_capable);
+        stream.write_all(&[42]).unwrap();
+        server.join().unwrap();
+    });
+
+    let (roots, _, server_credentials, client_credentials) = identities();
+    let client_pin = certificate_pin(&client_credentials.chain[0]);
+    let new_server = Server::new(roots.clone(), server_credentials, share, 1).unwrap();
+    let mut old_config = ClientConfig::builder_with_provider(Arc::new(default_provider()))
+        .with_protocol_versions(&[&TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_client_auth_cert(client_credentials.chain, client_credentials.key)
+        .unwrap();
+    old_config.alpn_protocols = vec![legacy.clone()];
+    let old_config = Arc::new(old_config);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    std::thread::scope(|threads| {
+        let server = threads.spawn(|| {
+            let (socket, _) = listener.accept().unwrap();
+            configure(&socket);
+            let mut stream = new_server.accept(socket, client_pin).unwrap();
+            let mut byte = [0];
+            std::io::Read::read_exact(&mut stream, &mut byte).unwrap();
+            assert_eq!(byte, [43]);
+        });
+        let mut socket = TcpStream::connect(address).unwrap();
+        configure(&socket);
+        let mut connection =
+            ClientConnection::new(old_config, ServerName::try_from("localhost").unwrap()).unwrap();
+        while connection.is_handshaking() {
+            connection.complete_io(&mut socket).unwrap();
+        }
+        assert_eq!(connection.alpn_protocol(), Some(legacy.as_slice()));
+        let mut stream = StreamOwned::new(connection, socket);
+        stream.write_all(&[43]).unwrap();
+        server.join().unwrap();
+    });
+}
 
 fn identities() -> (
     RootCertStore,
