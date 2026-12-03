@@ -267,6 +267,113 @@ mod tests {
     use crate::store::Store;
 
     #[test]
+    fn saved_snapshot_survives_restart_and_rejects_stale_or_corrupt_draft() {
+        let key = PeerSigningKey::from_bytes(&[101; 32]);
+        let peer = key.verifying_key().to_bytes();
+        let roster = Roster::new([102; 16], 1, [(peer, Role::Writer)].into());
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("sync.db");
+        let mut store = Store::open(&path, roster.membership().clone()).unwrap();
+        assert!(store
+            .load_local_history_snapshot(&roster)
+            .unwrap()
+            .is_none());
+        let created = Event {
+            id: EventId { peer, sequence: 1 },
+            context: VersionVector::new(),
+            object: [103; 16],
+            change: Change::Create(Entry {
+                parent: None,
+                name: "song.tja".into(),
+                kind: EntryKind::File([104; 32]),
+            }),
+        };
+        roster
+            .receive(&mut store, &roster.sign_event(&key, &created).unwrap())
+            .unwrap();
+        let expected = store.local_history_snapshot(&roster).unwrap();
+        let digest = store.save_local_history_snapshot(&roster).unwrap();
+        assert_eq!(
+            store.load_local_history_snapshot(&roster).unwrap(),
+            Some(expected.clone())
+        );
+        drop(store);
+
+        let mut reopened = Store::open(&path, roster.membership().clone()).unwrap();
+        assert_eq!(
+            reopened.load_local_history_snapshot(&roster).unwrap(),
+            Some(expected)
+        );
+        let saved_digest: Vec<u8> = reopened
+            .connection
+            .query_row(
+                "SELECT digest FROM history_snapshot WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(saved_digest, digest);
+        let later = Event {
+            id: EventId { peer, sequence: 2 },
+            context: [(peer, 1)].into(),
+            object: [105; 16],
+            change: Change::Create(Entry {
+                parent: None,
+                name: "later.tja".into(),
+                kind: EntryKind::File([106; 32]),
+            }),
+        };
+        roster
+            .receive(&mut reopened, &roster.sign_event(&key, &later).unwrap())
+            .unwrap();
+        assert!(matches!(
+            reopened.load_local_history_snapshot(&roster),
+            Err(StoreError::StaleHistorySnapshot)
+        ));
+        reopened
+            .connection
+            .execute_batch(
+                "CREATE TRIGGER reject_snapshot_update BEFORE UPDATE ON history_snapshot
+             BEGIN SELECT RAISE(ABORT, 'simulated interruption'); END;",
+            )
+            .unwrap();
+        assert!(matches!(
+            reopened.save_local_history_snapshot(&roster),
+            Err(StoreError::Sql(_))
+        ));
+        let after_failed_save: Vec<u8> = reopened
+            .connection
+            .query_row(
+                "SELECT digest FROM history_snapshot WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(after_failed_save, digest);
+        reopened
+            .connection
+            .execute_batch("DROP TRIGGER reject_snapshot_update")
+            .unwrap();
+        reopened.save_local_history_snapshot(&roster).unwrap();
+        assert!(reopened
+            .load_local_history_snapshot(&roster)
+            .unwrap()
+            .is_some());
+        reopened
+            .connection
+            .execute(
+                "UPDATE history_snapshot SET payload = X'FF' WHERE id = 1",
+                [],
+            )
+            .unwrap();
+        assert!(matches!(
+            reopened.load_local_history_snapshot(&roster),
+            Err(StoreError::InvalidHistorySnapshot)
+        ));
+        assert_eq!(reopened.replica().get(later.id), Some(&later));
+    }
+
+    #[test]
     fn local_snapshot_retains_protection_and_sql_references() {
         let writer = PeerSigningKey::from_bytes(&[91; 32]);
         let reader = PeerSigningKey::from_bytes(&[92; 32]);
