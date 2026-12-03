@@ -13,7 +13,7 @@ use crate::{
     blob::{Blob, BlobStore},
     projection::Projection,
     recovery::{self, RecoveryError},
-    replica::{ContentHash, PeerId, Replica, ReplicaSnapshot, SnapshotError, VersionVector},
+    replica::{ContentHash, EventId, PeerId, Replica, ReplicaSnapshot, SnapshotError, VersionVector},
     retention::Protection,
     source_review,
     store::{encode, Store, StoreError},
@@ -137,6 +137,25 @@ pub struct CompactionPlan {
 pub struct RejoinBundle {
     pub plan: CompactionPlan,
     pub snapshot: LocalHistorySnapshot,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct RejoinPreview {
+    pub local_frontier: VersionVector,
+    pub baseline_frontier: VersionVector,
+    pub local_events_after_baseline: Vec<EventId>,
+    pub differing_paths: Vec<Vec<String>>,
+    pub local_prefix_verified: bool,
+}
+
+#[derive(Debug)]
+pub enum RejoinError {
+    Proof(CompactionReadinessError),
+    Store(StoreError),
+    Recovery(RecoveryError),
+    Files(io::Error),
+    WrongScope,
+    UnsafeArchiveDestination,
 }
 
 impl CompactionPlan {
@@ -364,6 +383,74 @@ pub fn verify_rejoin_bundle(
     )?;
     bundle.snapshot.restore_replica(roster)
         .map_err(|_| CompactionReadinessError::ChangedDuringReview)
+}
+
+/// Inspect a lagging peer before changing its database or files. Every local
+/// event beyond the signed baseline and every physical difference is reported
+/// for later isolation; a partial old history is never treated as agreement.
+pub fn preview_rejoin(
+    roster: &Roster,
+    store: &mut Store,
+    root: &Path,
+    bundle: &RejoinBundle,
+    expected_owner: PeerId,
+    external_anchor_wire: &[u8],
+) -> Result<RejoinPreview, RejoinError> {
+    if store.membership() != roster.membership() {
+        return Err(RejoinError::WrongScope);
+    }
+    let incoming = verify_rejoin_bundle(roster, bundle, expected_owner, external_anchor_wire)
+        .map_err(RejoinError::Proof)?;
+    store.refresh().map_err(RejoinError::Store)?;
+    let local_frontier = store.replica().clock().clone();
+    let baseline_frontier = bundle.plan.frontier.clone();
+    let local_prefix_verified = baseline_frontier.iter().all(|(peer, sequence)| {
+        local_frontier.get(peer).copied().unwrap_or(0) >= *sequence
+    });
+    if local_prefix_verified {
+        recovery::verify_anchor(roster, store, external_anchor_wire, bundle.plan.anchor_peer)
+            .map_err(RejoinError::Recovery)?;
+    }
+    let local_events_after_baseline = store.event_order().iter().copied()
+        .filter(|id| id.sequence > baseline_frontier.get(&id.peer).copied().unwrap_or(0))
+        .collect();
+    let differing_paths = source_review::candidates(root, &incoming).map_err(RejoinError::Files)?;
+    Ok(RejoinPreview {
+        local_frontier, baseline_frontier, local_events_after_baseline,
+        differing_paths, local_prefix_verified,
+    })
+}
+
+/// Copy physical differences against the verified incoming baseline to a
+/// new archive. The old database, source folder, and signed events stay in
+/// place. The host must hold its state lock and prevent concurrent edits.
+pub(crate) fn archive_rejoin_source_differences(
+    roster: &Roster,
+    store: &mut Store,
+    root: &Path,
+    output: &Path,
+    bundle: &RejoinBundle,
+    expected_owner: PeerId,
+    external_anchor_wire: &[u8],
+) -> Result<source_review::SourceArchiveReport, RejoinError> {
+    let preview = preview_rejoin(
+        roster, store, root, bundle, expected_owner, external_anchor_wire,
+    )?;
+    let root = std::fs::canonicalize(root).map_err(RejoinError::Files)?;
+    let parent = output.parent().ok_or(RejoinError::UnsafeArchiveDestination)?;
+    let parent = std::fs::canonicalize(parent).map_err(RejoinError::Files)?;
+    let name = output.file_name().ok_or(RejoinError::UnsafeArchiveDestination)?;
+    let output = parent.join(name);
+    if output.starts_with(&root) || output.exists() {
+        return Err(RejoinError::UnsafeArchiveDestination);
+    }
+    let incoming = bundle.snapshot.restore_replica(roster)
+        .map_err(|_| RejoinError::Proof(CompactionReadinessError::ChangedDuringReview))?;
+    let origin = source_review::RecoveryOrigin::from_clock(&preview.local_frontier)
+        .map_err(RejoinError::Files)?;
+    source_review::archive(&root, &incoming, &output, Some(origin))
+        .map_err(RejoinError::Files)?;
+    source_review::verify_archive(&output).map_err(RejoinError::Files)
 }
 
 /// Read-only preflight for a future compact journal activation. Even a ready
@@ -927,6 +1014,55 @@ mod tests {
         let bundle = pruned.export_rejoin_bundle().unwrap();
         let restored = verify_rejoin_bundle(&roster, &bundle, writer_id, &current_anchor).unwrap();
         assert_eq!(ReplicaSnapshot::capture(&restored), ReplicaSnapshot::capture(first.replica()));
+        let ready_preview = preview_rejoin(
+            &roster, &mut second, &root, &bundle, writer_id, &current_anchor,
+        ).unwrap();
+        assert!(ready_preview.local_prefix_verified);
+        assert!(ready_preview.local_events_after_baseline.is_empty());
+        assert!(ready_preview.differing_paths.is_empty());
+        let mut empty_peer = Store::open(
+            folder.path().join("empty-peer.db"), roster.membership().clone(),
+        ).unwrap();
+        let behind_preview = preview_rejoin(
+            &roster, &mut empty_peer, &root, &bundle, writer_id, &current_anchor,
+        ).unwrap();
+        assert!(!behind_preview.local_prefix_verified);
+        std::fs::write(root.join("offline.tja"), b"local unsent edit").unwrap();
+        let changed_preview = preview_rejoin(
+            &roster, &mut second, &root, &bundle, writer_id, &current_anchor,
+        ).unwrap();
+        assert_eq!(changed_preview.differing_paths, vec![vec!["offline.tja".to_string()]]);
+        assert!(matches!(
+            archive_rejoin_source_differences(
+                &roster, &mut second, &root, &root.join("inside-archive"),
+                &bundle, writer_id, &current_anchor,
+            ),
+            Err(RejoinError::UnsafeArchiveDestination)
+        ));
+        let archive_path = folder.path().join("rejoin-source-archive");
+        let archive = archive_rejoin_source_differences(
+            &roster, &mut second, &root, &archive_path,
+            &bundle, writer_id, &current_anchor,
+        ).unwrap();
+        assert_eq!(archive.files.len(), 1);
+        assert_eq!(archive.files[0].path, vec!["offline.tja".to_string()]);
+        assert_eq!(std::fs::read(archive_path.join("source/offline.tja")).unwrap(), b"local unsent edit");
+        assert!(archive_rejoin_source_differences(
+            &roster, &mut second, &root, &archive_path,
+            &bundle, writer_id, &current_anchor,
+        ).is_err());
+        std::fs::remove_file(root.join("offline.tja")).unwrap();
+        assert_eq!(std::fs::read(archive_path.join("source/offline.tja")).unwrap(), b"local unsent edit");
+        let mut diverged_prefix = Store::open(
+            folder.path().join("diverged-prefix.db"), roster.membership().clone(),
+        ).unwrap();
+        let mut changed_first = event.clone();
+        changed_first.object = [141; 16];
+        roster.receive(&mut diverged_prefix, &roster.sign_event(&writer, &changed_first).unwrap()).unwrap();
+        assert!(matches!(
+            preview_rejoin(&roster, &mut diverged_prefix, &root, &bundle, writer_id, &current_anchor),
+            Err(RejoinError::Recovery(RecoveryError::Diverged(_)))
+        ));
         let request = [b"P2P1".as_slice(), &[23], &0_u32.to_be_bytes()].concat();
         let mut server_stream = SplitStream { input: Cursor::new(request.clone()), output: Vec::new() };
         assert_eq!(
@@ -1023,6 +1159,10 @@ mod tests {
         let received = receive_page(&mut second, &roster, &page.events).unwrap();
         assert_eq!(received.added, 1);
         assert_eq!(received.deferred, 0);
+        let ahead_preview = preview_rejoin(
+            &roster, &mut second, &root, &bundle, writer_id, &current_anchor,
+        ).unwrap();
+        assert_eq!(ahead_preview.local_events_after_baseline, vec![tail.id]);
         let next_anchor = recovery::sign_anchor(&roster, &mut second, &reader).unwrap();
         assert_eq!(
             recovery::sign_anchor(&roster, &mut pruned, &reader).unwrap(), next_anchor,
