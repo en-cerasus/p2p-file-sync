@@ -755,10 +755,53 @@ mod tests {
         assert!(Store::open_pruned_verified(
             &pruned_path, &roster, reader_id, &current_anchor,
         ).is_err());
-        let pruned = Store::open_pruned_verified(
+        let mut pruned = Store::open_pruned_verified(
             &pruned_path, &roster, writer_id, &current_anchor,
         ).unwrap();
         assert_eq!(ReplicaSnapshot::capture(pruned.replica()), ReplicaSnapshot::capture(first.replica()));
+        let pruned_witnesses = folder.path().join("pruned-witnesses");
+        std::fs::create_dir(&pruned_witnesses).unwrap();
+        for entry in std::fs::read_dir(&witnesses).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|extension| extension == "witness") {
+                std::fs::copy(&path, pruned_witnesses.join(path.file_name().unwrap())).unwrap();
+            }
+        }
+        pruned.enable_event_witness(&pruned_witnesses).unwrap();
+        pruned.verify_event_witness().unwrap();
+        std::fs::write(pruned_witnesses.join("unexpected.witness"), b"invalid").unwrap();
+        assert!(matches!(pruned.verify_event_witness(), Err(StoreError::RollbackDetected)));
+        std::fs::remove_file(pruned_witnesses.join("unexpected.witness")).unwrap();
+        pruned.verify_event_witness().unwrap();
+        let tail = Event {
+            id: EventId { peer: writer_id, sequence: 2 },
+            context: [(writer_id, 1)].into(),
+            object: [137; 16],
+            change: Change::Create(Entry {
+                parent: None,
+                name: "tail.tja".into(),
+                kind: EntryKind::File([138; 32]),
+            }),
+        };
+        let tail_wire = roster.sign_event(&writer, &tail).unwrap();
+        roster.receive(&mut pruned, &tail_wire).unwrap();
+        pruned.verify_event_witness().unwrap();
+        let tail_name = format!(
+            "{}.witness",
+            crate::sha256(&tail_wire).iter().map(|byte| format!("{byte:02x}"))
+                .collect::<String>(),
+        );
+        std::fs::remove_file(pruned_witnesses.join(&tail_name)).unwrap();
+        assert!(matches!(pruned.verify_event_witness(), Err(StoreError::RollbackDetected)));
+        pruned.enable_event_witness(&pruned_witnesses).unwrap();
+        pruned.verify_event_witness().unwrap();
+        drop(pruned);
+        let mut pruned = Store::open_pruned_verified(
+            &pruned_path, &roster, writer_id, &current_anchor,
+        ).unwrap();
+        pruned.enable_event_witness(&pruned_witnesses).unwrap();
+        pruned.verify_event_witness().unwrap();
+        assert_eq!(pruned.replica().get(tail.id), Some(&tail));
         drop(pruned);
         let forged_path = folder.path().join("forged-pruned.db");
         std::fs::copy(&pruned_path, &forged_path).unwrap();

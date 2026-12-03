@@ -88,6 +88,7 @@ pub struct Store {
     membership: Membership,
     index: Index,
     event_witness: Option<PathBuf>,
+    pruned: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -407,6 +408,7 @@ impl Store {
             membership,
             index,
             event_witness: None,
+            pruned: pruned_trial,
         })
     }
 
@@ -434,10 +436,15 @@ impl Store {
             if !name.ends_with(".witness") {
                 continue;
             }
-            let Some(wire) = expected.get(name) else {
+            if !entry.file_type().map_err(StoreError::Io)?.is_file() {
                 return Err(StoreError::RollbackDetected);
-            };
-            if read_witness(&entry.path())?.as_slice() != wire.as_slice() {
+            }
+            let actual = read_witness(&entry.path())?;
+            if let Some(wire) = expected.get(name) {
+                if actual.as_slice() != wire.as_slice() {
+                    return Err(StoreError::RollbackDetected);
+                }
+            } else if !self.is_pruned_prefix_witness(name, &actual) {
                 return Err(StoreError::RollbackDetected);
             }
         }
@@ -466,12 +473,15 @@ impl Store {
             if !name.ends_with(".witness") {
                 continue;
             }
-            let Some(wire) = expected.remove(name) else {
+            if !entry.file_type().map_err(StoreError::Io)?.is_file() {
                 return Err(StoreError::RollbackDetected);
-            };
-            if !entry.file_type().map_err(StoreError::Io)?.is_file()
-                || read_witness(&entry.path())?.as_slice() != wire.as_slice()
-            {
+            }
+            let actual = read_witness(&entry.path())?;
+            if let Some(wire) = expected.remove(name) {
+                if actual.as_slice() != wire.as_slice() {
+                    return Err(StoreError::RollbackDetected);
+                }
+            } else if !self.is_pruned_prefix_witness(name, &actual) {
                 return Err(StoreError::RollbackDetected);
             }
         }
@@ -479,6 +489,19 @@ impl Store {
             return Err(StoreError::RollbackDetected);
         }
         Ok(())
+    }
+
+    fn is_pruned_prefix_witness(&self, name: &str, wire: &[u8]) -> bool {
+        if !self.pruned || event_witness_name(wire) != name {
+            return false;
+        }
+        let Some((frontier, roster)) = self.index.baseline.as_ref() else {
+            return false;
+        };
+        roster.verify_event(wire).ok().is_some_and(|event| {
+            event.id.sequence > 0
+                && event.id.sequence <= frontier.get(&event.id.peer).copied().unwrap_or(0)
+        })
     }
 
     pub(crate) fn membership(&self) -> &Membership {
