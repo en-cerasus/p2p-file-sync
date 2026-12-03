@@ -7,8 +7,9 @@ use crate::{
         outgoing_page, receive_page, CatchupError, ReceiveReport, MAX_PAGE_BYTES, MAX_PAGE_EVENTS,
     },
     chunks::{Manifest, CHUNK_BYTES, MAX_CHUNKS},
-    replica::{ContentHash, EntryKind, EventId, PeerId, VersionVector},
+    compaction::{self, AgreementError, CandidateError},
     recovery::{self, RecoveryError},
+    replica::{ContentHash, EntryKind, EventId, PeerId, VersionVector},
     store::Store,
 };
 
@@ -31,10 +32,15 @@ const RECOVERY_ANCHOR: u8 = 15;
 const MEMBER_CHALLENGE: u8 = 16;
 const MEMBER_RESPONSE: u8 = 17;
 const BASELINE_REQUIRED: u8 = 18;
+const GET_HISTORY_ACK: u8 = 19;
+const HISTORY_ACK: u8 = 20;
+const SUBMIT_HISTORY_ACK: u8 = 21;
+const HISTORY_ACKED: u8 = 22;
 const MAX_RECOVERY_ANCHOR_FRAME: usize = 1024 * 1024 + 512;
 const MAX_CONFIRMATION_FRAME: usize = 320;
 const CONFIRMATION_PAGE: usize = 128;
 const MAX_CONFIRMATIONS_FRAME: usize = 8 + CONFIRMATION_PAGE * (4 + MAX_CONFIRMATION_FRAME);
+const MAX_HISTORY_ACK_FRAME: usize = 48 * 1024 + 128;
 const MAX_MANIFEST_BYTES: usize = 8 + MAX_CHUNKS * 32;
 const MAX_FRONTIER_PEERS: usize = 1024;
 const FRONTIER_ENTRY_BYTES: usize = 40;
@@ -46,6 +52,7 @@ pub enum WireError {
     Catchup(CatchupError),
     Recovery(RecoveryError),
     Authentication(AuthError),
+    Agreement(AgreementError),
     Random(getrandom::Error),
     InvalidFrame,
     NoProgress,
@@ -76,7 +83,8 @@ pub(crate) fn challenge_member(
     getrandom::fill(&mut challenge).map_err(WireError::Random)?;
     write_frame(stream, MEMBER_CHALLENGE, &challenge)?;
     let response = read_frame(stream, MEMBER_RESPONSE, 256)?;
-    roster.verify_member_response(&response, &challenge, expected)
+    roster
+        .verify_member_response(&response, &challenge, expected)
         .map_err(WireError::Authentication)
 }
 
@@ -86,8 +94,10 @@ pub(crate) fn prove_member(
     signer: &PeerSigningKey,
 ) -> Result<(), WireError> {
     let challenge: [u8; 32] = read_frame(stream, MEMBER_CHALLENGE, 32)?
-        .try_into().map_err(|_| WireError::InvalidFrame)?;
-    let response = roster.sign_member_response(signer, &challenge)
+        .try_into()
+        .map_err(|_| WireError::InvalidFrame)?;
+    let response = roster
+        .sign_member_response(signer, &challenge)
         .map_err(WireError::Authentication)?;
     write_frame(stream, MEMBER_RESPONSE, &response)
 }
@@ -320,11 +330,13 @@ impl ShareSession {
         match kind {
             GET_RECOVERY_ANCHOR if length == 32 => {
                 let challenge: [u8; 32] = read_body(stream, length, 32)?
-                    .try_into().map_err(|_| WireError::InvalidFrame)?;
+                    .try_into()
+                    .map_err(|_| WireError::InvalidFrame)?;
                 let signer = signer.ok_or(WireError::InvalidFrame)?;
-                let wire = recovery::sign_anchor(roster, store, signer)
-                    .map_err(WireError::Recovery)?;
-                let response = roster.sign_recovery_response(signer, &challenge, &wire)
+                let wire =
+                    recovery::sign_anchor(roster, store, signer).map_err(WireError::Recovery)?;
+                let response = roster
+                    .sign_recovery_response(signer, &challenge, &wire)
                     .map_err(|error| WireError::Recovery(RecoveryError::Auth(error)))?;
                 if response.len() > MAX_RECOVERY_ANCHOR_FRAME {
                     return Err(WireError::InvalidFrame);
@@ -411,6 +423,40 @@ impl ShareSession {
                     response.extend_from_slice(&wire);
                 }
                 write_frame(stream, CONFIRMATIONS, &response)?;
+            }
+            GET_HISTORY_ACK => {
+                let body = read_body(stream, length, 32)?;
+                let peer: PeerId = body.try_into().map_err(|_| WireError::InvalidFrame)?;
+                if !roster.membership().members.contains(&peer) {
+                    return Err(WireError::InvalidFrame);
+                }
+                let mut wire = store
+                    .stored_history_ack(peer)
+                    .map_err(CatchupError::Store)?
+                    .unwrap_or_default();
+                if !wire.is_empty()
+                    && (wire.len() > MAX_HISTORY_ACK_FRAME
+                        || !roster
+                            .verify_history_ack(&wire)
+                            .is_ok_and(|ack| ack.peer == peer))
+                {
+                    wire.clear();
+                }
+                write_frame(stream, HISTORY_ACK, &wire)?;
+            }
+            SUBMIT_HISTORY_ACK => {
+                let wire = read_body(stream, length, MAX_HISTORY_ACK_FRAME)?;
+                if wire.is_empty() {
+                    return Err(WireError::InvalidFrame);
+                }
+                let accepted = match compaction::receive_history_ack(roster, store, &wire) {
+                    Ok(()) => true,
+                    Err(AgreementError::WrongCandidate)
+                    | Err(AgreementError::Candidate(CandidateError::PendingFileOperations))
+                    | Err(AgreementError::Candidate(CandidateError::InheritedHistory)) => false,
+                    Err(error) => return Err(WireError::Agreement(error)),
+                };
+                write_frame(stream, HISTORY_ACKED, &[u8::from(accepted)])?;
             }
             FINISH if length == 0 => {
                 write_frame(stream, FINISHED, &[])?;
@@ -501,6 +547,53 @@ pub fn exchange_confirmations(
     }
     if !complete {
         return Err(WireError::InvalidFrame);
+    }
+    Ok(())
+}
+
+/// Exchange already issued history confirmations. A candidate that is not
+/// ready locally or on the remote side is deferred without affecting file
+/// synchronization. This routine never issues a new acknowledgement.
+pub fn exchange_history_acks(
+    stream: &mut (impl Read + Write),
+    store: &mut Store,
+    roster: &Roster,
+) -> Result<(), WireError> {
+    let (frontier, checkpoint) = match compaction::local_history_candidate(roster, store) {
+        Ok(candidate) => candidate,
+        Err(CandidateError::PendingFileOperations | CandidateError::InheritedHistory) => {
+            return Ok(())
+        }
+        Err(error) => return Err(WireError::Agreement(AgreementError::Candidate(error))),
+    };
+    for &peer in &roster.membership().members {
+        write_frame(stream, GET_HISTORY_ACK, &peer)?;
+        let wire = read_frame(stream, HISTORY_ACK, MAX_HISTORY_ACK_FRAME)?;
+        if wire.is_empty() {
+            continue;
+        }
+        let ack = roster
+            .verify_history_ack(&wire)
+            .map_err(WireError::Authentication)?;
+        if ack.peer != peer {
+            return Err(WireError::InvalidFrame);
+        }
+        if ack.matches_candidate(&frontier, checkpoint) {
+            compaction::receive_history_ack(roster, store, &wire).map_err(WireError::Agreement)?;
+        }
+    }
+    for wire in store.stored_history_acks().map_err(CatchupError::Store)? {
+        let Ok(ack) = roster.verify_history_ack(&wire) else {
+            continue;
+        };
+        if !ack.matches_candidate(&frontier, checkpoint) {
+            continue;
+        }
+        write_frame(stream, SUBMIT_HISTORY_ACK, &wire)?;
+        let result = read_frame(stream, HISTORY_ACKED, 1)?;
+        if !matches!(result.as_slice(), [0] | [1]) {
+            return Err(WireError::InvalidFrame);
+        }
     }
     Ok(())
 }

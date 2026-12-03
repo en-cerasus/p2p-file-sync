@@ -671,6 +671,17 @@ impl Store {
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
+    pub(crate) fn stored_history_ack(&self, peer: PeerId) -> Result<Option<Vec<u8>>, StoreError> {
+        self.connection
+            .query_row(
+                "SELECT wire FROM history_ack WHERE peer = ?1",
+                [peer.as_slice()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
     fn confirm_verified_inner(
         &mut self,
         confirmation: Confirmation,

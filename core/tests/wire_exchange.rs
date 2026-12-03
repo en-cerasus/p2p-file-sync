@@ -7,6 +7,122 @@ use std::{
 use p2p_sync_core::{auth::*, replica::*, store::Store, wire::*};
 
 #[test]
+fn signed_history_acks_exchange_only_for_matching_event_history() {
+    use p2p_sync_core::{
+        blob::BlobStore,
+        compaction::{
+            receive_history_ack, sign_local_history_ack, verify_stored_history_agreement,
+            AgreementError,
+        },
+    };
+    let writer = PeerSigningKey::from_bytes(&[110; 32]);
+    let reader = PeerSigningKey::from_bytes(&[111; 32]);
+    let writer_id = writer.verifying_key().to_bytes();
+    let reader_id = reader.verifying_key().to_bytes();
+    let roster = Roster::new(
+        [112; 16],
+        1,
+        [(writer_id, Role::Writer), (reader_id, Role::Reader)].into(),
+    );
+    let event = Event {
+        id: EventId {
+            peer: writer_id,
+            sequence: 1,
+        },
+        context: VersionVector::new(),
+        object: [113; 16],
+        change: Change::Create(Entry {
+            parent: None,
+            name: "test.tja".into(),
+            kind: EntryKind::File([114; 32]),
+        }),
+    };
+    let mut source = Store::open(":memory:", roster.membership().clone()).unwrap();
+    let mut receiver = Store::open(":memory:", roster.membership().clone()).unwrap();
+    for store in [&mut source, &mut receiver] {
+        roster
+            .receive(store, &roster.sign_event(&writer, &event).unwrap())
+            .unwrap();
+    }
+    let writer_ack = sign_local_history_ack(&roster, &mut source, &writer).unwrap();
+    receive_history_ack(&roster, &mut source, &writer_ack).unwrap();
+    let reader_ack = sign_local_history_ack(&roster, &mut receiver, &reader).unwrap();
+    receive_history_ack(&roster, &mut receiver, &reader_ack).unwrap();
+
+    let folder = tempfile::tempdir().unwrap();
+    let completed = BlobStore::open(folder.path().join("files")).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    std::thread::scope(|threads| {
+        let server = threads.spawn(|| {
+            let (mut stream, _) = listener.accept().unwrap();
+            configure(&stream);
+            let mut session = ShareSession::default();
+            while session
+                .serve_next(&mut stream, &mut source, &completed, &roster)
+                .unwrap()
+                == SessionProgress::Continue
+            {}
+        });
+        let mut stream = TcpStream::connect(address).unwrap();
+        configure(&stream);
+        exchange_history_acks(&mut stream, &mut receiver, &roster).unwrap();
+        finish_session(&mut stream).unwrap();
+        server.join().unwrap();
+    });
+    verify_stored_history_agreement(&roster, &mut source).unwrap();
+    verify_stored_history_agreement(&roster, &mut receiver).unwrap();
+
+    let mut behind = Store::open(":memory:", roster.membership().clone()).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    std::thread::scope(|threads| {
+        let server = threads.spawn(|| {
+            let (mut stream, _) = listener.accept().unwrap();
+            configure(&stream);
+            let mut session = ShareSession::default();
+            while session
+                .serve_next(&mut stream, &mut source, &completed, &roster)
+                .unwrap()
+                == SessionProgress::Continue
+            {}
+        });
+        let mut stream = TcpStream::connect(address).unwrap();
+        configure(&stream);
+        exchange_history_acks(&mut stream, &mut behind, &roster).unwrap();
+        finish_session(&mut stream).unwrap();
+        server.join().unwrap();
+    });
+    assert!(matches!(
+        verify_stored_history_agreement(&roster, &mut behind),
+        Err(AgreementError::MissingPeer)
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    std::thread::scope(|threads| {
+        let server = threads.spawn(|| {
+            let (mut stream, _) = listener.accept().unwrap();
+            configure(&stream);
+            let mut session = ShareSession::default();
+            while session
+                .serve_next(&mut stream, &mut behind, &completed, &roster)
+                .unwrap()
+                == SessionProgress::Continue
+            {}
+        });
+        let mut stream = TcpStream::connect(address).unwrap();
+        configure(&stream);
+        exchange_history_acks(&mut stream, &mut source, &roster).unwrap();
+        finish_session(&mut stream).unwrap();
+        server.join().unwrap();
+    });
+    assert!(matches!(
+        verify_stored_history_agreement(&roster, &mut behind),
+        Err(AgreementError::MissingPeer)
+    ));
+}
+
+#[test]
 fn signed_reader_confirmation_reaches_original_peer_through_a_relay() {
     use p2p_sync_core::{
         blob::BlobStore,
