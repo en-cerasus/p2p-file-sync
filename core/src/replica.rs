@@ -74,6 +74,191 @@ pub enum Reject {
     EventIdReuse,
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ReplicaSnapshot {
+    pub version: u8,
+    pub frontier: VersionVector,
+    /// Current branches, including deletion heads. These seed future path and
+    /// conflict resolution without replaying superseded events.
+    pub heads: Vec<Event>,
+    /// Each author's last event supplies the context needed to validate the
+    /// first event following this frontier.
+    pub anchors: Vec<Event>,
+    /// The last named entries behind a deletion head preserve old paths even
+    /// if the events carrying those names are removed from the journal.
+    pub deleted_names: Vec<DeletedName>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+pub struct DeletedName {
+    pub tombstone: EventId,
+    pub entry: Entry,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum SnapshotError {
+    Invalid,
+}
+
+impl ReplicaSnapshot {
+    pub const VERSION: u8 = 1;
+
+    pub fn capture(replica: &Replica) -> Self {
+        let mut heads: Vec<_> = replica
+            .objects()
+            .flat_map(|object| replica.heads(object).cloned())
+            .collect();
+        heads.sort_unstable_by_key(|event| event.id);
+        let anchors = replica
+            .clock
+            .iter()
+            .map(|(&peer, &sequence)| replica.events[&EventId { peer, sequence }].clone())
+            .collect();
+        let head_ids: BTreeSet<_> = heads.iter().map(|event| event.id).collect();
+        let mut deleted_names: BTreeSet<_> = replica
+            .deleted_names
+            .iter()
+            .filter(|name| head_ids.contains(&name.tombstone))
+            .cloned()
+            .collect();
+        for head in &heads {
+            if head.change.entry().is_none() {
+                collect_deleted_names(replica, head.id, &head.change, &mut deleted_names);
+            }
+        }
+        Self {
+            version: Self::VERSION,
+            frontier: replica.clock.clone(),
+            heads,
+            anchors,
+            deleted_names: deleted_names.into_iter().collect(),
+        }
+    }
+
+    /// Restore the causal state at this floor. Authentication of the snapshot
+    /// and proof that it matches the old signed history are caller duties.
+    pub fn restore(&self) -> Result<Replica, SnapshotError> {
+        if self.version != Self::VERSION
+            || self.frontier.values().any(|&sequence| sequence == 0)
+            || self.anchors.len() != self.frontier.len()
+        {
+            return Err(SnapshotError::Invalid);
+        }
+        let mut events = BTreeMap::<EventId, Event>::new();
+        let mut previous = None;
+        for anchor in &self.anchors {
+            if previous.is_some_and(|peer| peer >= anchor.id.peer)
+                || self.frontier.get(&anchor.id.peer) != Some(&anchor.id.sequence)
+                || !event_within_frontier(anchor, &self.frontier)
+            {
+                return Err(SnapshotError::Invalid);
+            }
+            previous = Some(anchor.id.peer);
+            events.insert(anchor.id, anchor.clone());
+        }
+        let mut heads = BTreeMap::<ObjectId, BTreeSet<EventId>>::new();
+        let mut history = BTreeMap::<ObjectId, Vec<EventId>>::new();
+        let mut previous = None;
+        for head in &self.heads {
+            if previous.is_some_and(|id| id >= head.id)
+                || !event_within_frontier(head, &self.frontier)
+                || events
+                    .get(&head.id)
+                    .is_some_and(|existing| existing != head)
+            {
+                return Err(SnapshotError::Invalid);
+            }
+            previous = Some(head.id);
+            events.insert(head.id, head.clone());
+            heads.entry(head.object).or_default().insert(head.id);
+            history.entry(head.object).or_default().push(head.id);
+        }
+        for ids in heads.values() {
+            for id in ids {
+                if ids
+                    .iter()
+                    .any(|other| other != id && covers(&events[id].context, *other))
+                {
+                    return Err(SnapshotError::Invalid);
+                }
+            }
+        }
+        let mut previous = None;
+        for name in &self.deleted_names {
+            if previous.is_some_and(|last| last >= name)
+                || events.get(&name.tombstone).is_none_or(|event| {
+                    event.change.entry().is_some()
+                        || !heads
+                            .get(&event.object)
+                            .is_some_and(|ids| ids.contains(&name.tombstone))
+                })
+                || crate::names::validate_component(&name.entry.name).is_err()
+            {
+                return Err(SnapshotError::Invalid);
+            }
+            previous = Some(name);
+        }
+        Ok(Replica {
+            clock: self.frontier.clone(),
+            events,
+            history,
+            heads,
+            deleted_names: self.deleted_names.iter().cloned().collect(),
+            snapshot_floor: Some(self.frontier.clone()),
+        })
+    }
+}
+
+fn event_within_frontier(event: &Event, frontier: &VersionVector) -> bool {
+    event.id.sequence != 0
+        && frontier
+            .get(&event.id.peer)
+            .is_some_and(|&sequence| sequence >= event.id.sequence)
+        && event
+            .context
+            .get(&event.id.peer)
+            .copied()
+            .unwrap_or(0)
+            .checked_add(1)
+            == Some(event.id.sequence)
+        && event.context.iter().all(|(&peer, &sequence)| {
+            sequence != 0 && frontier.get(&peer).is_some_and(|&end| sequence <= end)
+        })
+}
+
+fn collect_deleted_names(
+    replica: &Replica,
+    tombstone: EventId,
+    change: &Change,
+    names: &mut BTreeSet<DeletedName>,
+) {
+    let mut pending: Vec<_> = match change {
+        Change::Create(_) => Vec::new(),
+        Change::Revise { base, .. } => vec![*base],
+        Change::Resolve { bases, .. } => bases.iter().copied().collect(),
+    };
+    let mut seen = BTreeSet::new();
+    while let Some(base) = pending.pop() {
+        if !seen.insert(base) {
+            continue;
+        }
+        if let Some(event) = replica.get(base) {
+            if let Some(entry) = event.change.entry() {
+                names.insert(DeletedName {
+                    tombstone,
+                    entry: entry.clone(),
+                });
+            } else {
+                match &event.change {
+                    Change::Create(_) => {}
+                    Change::Revise { base, .. } => pending.push(*base),
+                    Change::Resolve { bases, .. } => pending.extend(bases.iter().copied()),
+                }
+            }
+        }
+    }
+}
+
 /// In-memory causal index. The event log retains superseded versions for
 /// reconstruction and conflict recovery.
 #[derive(Default)]
@@ -82,6 +267,8 @@ pub struct Replica {
     events: BTreeMap<EventId, Event>,
     history: BTreeMap<ObjectId, Vec<EventId>>,
     heads: BTreeMap<ObjectId, BTreeSet<EventId>>,
+    deleted_names: BTreeSet<DeletedName>,
+    snapshot_floor: Option<VersionVector>,
 }
 
 impl Replica {
@@ -132,6 +319,18 @@ impl Replica {
             } else {
                 Err(Reject::EventIdReuse)
             };
+        }
+
+        if let Some(floor) = &self.snapshot_floor {
+            if event.id.sequence <= clock_at(floor, event.id.peer) {
+                return Err(Reject::InvalidSequence);
+            }
+            if floor
+                .iter()
+                .any(|(&peer, &sequence)| clock_at(&event.context, peer) < sequence)
+            {
+                return Err(Reject::InvalidContext);
+            }
         }
 
         if let Some(entry) = event.change.entry() {
@@ -195,6 +394,13 @@ impl Replica {
     }
 
     pub(crate) fn heads_at(&self, object: ObjectId, context: &VersionVector) -> BTreeSet<EventId> {
+        if self.snapshot_floor.as_ref().is_some_and(|floor| {
+            floor
+                .iter()
+                .any(|(&peer, &sequence)| clock_at(context, peer) < sequence)
+        }) {
+            return BTreeSet::new();
+        }
         let mut heads = BTreeSet::new();
         if let Some(history) = self.history.get(&object) {
             // History is applied in causal order, including when different

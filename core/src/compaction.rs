@@ -10,11 +10,11 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     auth::{AuthError, Roster},
-    replica::{ContentHash, PeerId, VersionVector},
-    store::{Store, StoreError},
+    replica::{ContentHash, PeerId, ReplicaSnapshot, VersionVector},
+    store::{encode, Store, StoreError},
 };
 
-pub const ACK_VERSION: u8 = 1;
+pub const ACK_VERSION: u8 = 2;
 pub const MAX_ACK_PEERS: usize = 1024;
 const CANDIDATE_DOMAIN: &[u8] = b"p2p-file-sync/history-candidate/v1\0";
 
@@ -84,6 +84,10 @@ pub fn local_history_candidate(
         hash.update((wire.len() as u64).to_be_bytes());
         hash.update(wire);
     }
+    let snapshot = ReplicaSnapshot::capture(store.replica());
+    let snapshot_bytes = encode(&snapshot)?;
+    hash.update((snapshot_bytes.len() as u64).to_be_bytes());
+    hash.update(&snapshot_bytes);
     Ok((frontier, hash.finalize().into()))
 }
 
