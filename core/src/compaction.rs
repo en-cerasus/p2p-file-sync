@@ -424,6 +424,58 @@ mod tests {
     use crate::store::Store;
 
     #[test]
+    fn compact_trial_restarts_and_applies_new_signed_events_without_pruning() {
+        let writer = PeerSigningKey::from_bytes(&[201; 32]);
+        let peer = writer.verifying_key().to_bytes();
+        let roster = Roster::new([202; 16], 1, [(peer, Role::Writer)].into());
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("sync.db");
+        let first = Event {
+            id: EventId { peer, sequence: 1 },
+            context: VersionVector::new(),
+            object: [203; 16],
+            change: Change::Create(Entry {
+                parent: None,
+                name: "song.tja".into(),
+                kind: EntryKind::File([204; 32]),
+            }),
+        };
+        {
+            let mut store = Store::open(&path, roster.membership().clone()).unwrap();
+            roster.receive(&mut store, &roster.sign_event(&writer, &first).unwrap()).unwrap();
+            store.save_local_history_snapshot(&roster).unwrap();
+        }
+        let mut trial = Store::open_compact_trial(&path, &roster).unwrap();
+        assert_eq!(trial.baseline_frontier().cloned(), Some([(peer, 1)].into()));
+        assert!(trial.signed_event(first.id).is_none());
+        let second = Event {
+            id: EventId { peer, sequence: 2 },
+            context: [(peer, 1)].into(),
+            object: first.object,
+            change: Change::Revise {
+                base: first.id,
+                entry: Some(Entry {
+                    parent: None,
+                    name: "renamed.tja".into(),
+                    kind: EntryKind::File([205; 32]),
+                }),
+            },
+        };
+        roster.receive(&mut trial, &roster.sign_event(&writer, &second).unwrap()).unwrap();
+        assert_eq!(
+            crate::projection::Projection::new(trial.replica()).path(first.object).unwrap(),
+            vec!["renamed.tja"]
+        );
+        drop(trial);
+        let full = Store::open(&path, roster.membership().clone()).unwrap();
+        assert!(full.signed_event(first.id).is_some());
+        assert_eq!(full.replica().get(second.id), Some(&second));
+        let trial = Store::open_compact_trial(&path, &roster).unwrap();
+        assert_eq!(ReplicaSnapshot::capture(trial.replica()), ReplicaSnapshot::capture(full.replica()));
+        assert_eq!(trial.protections().collect::<Vec<_>>(), full.protections().collect::<Vec<_>>());
+    }
+
+    #[test]
     fn compaction_preflight_requires_snapshot_every_peer_and_current_external_anchor() {
         let writer = PeerSigningKey::from_bytes(&[131; 32]);
         let reader = PeerSigningKey::from_bytes(&[132; 32]);

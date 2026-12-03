@@ -100,6 +100,19 @@ impl Store {
         Self::open_internal(path.as_ref(), membership, None)
     }
 
+    /// Exercise compact-baseline startup without changing the on-disk journal.
+    /// The saved snapshot is checked against complete history before the live
+    /// index is replaced. A later ordinary `open` still replays all records.
+    pub fn open_compact_trial(
+        path: impl AsRef<Path>,
+        roster: &Roster,
+    ) -> Result<Self, StoreError> {
+        let mut store = Self::open(path, roster.membership().clone())?;
+        let (_, compact) = store.compact_replay_on(roster)?;
+        store.index = compact;
+        Ok(store)
+    }
+
     /// Bind this database to a verified baseline. Supply the same verified
     /// bundle on restart to reconstruct inherited history before replay.
     pub fn open_with_baseline(
@@ -545,6 +558,13 @@ impl Store {
         &mut self,
         roster: &Roster,
     ) -> Result<CompactReplayPreview, StoreError> {
+        self.compact_replay_on(roster).map(|(preview, _)| preview)
+    }
+
+    fn compact_replay_on(
+        &mut self,
+        roster: &Roster,
+    ) -> Result<(CompactReplayPreview, Index), StoreError> {
         if roster.membership() != &self.membership || self.index.baseline.is_some() {
             return Err(StoreError::WrongMembership);
         }
@@ -634,7 +654,7 @@ impl Store {
             tail_events: compact.event_order.len(),
         };
         tx.commit()?;
-        Ok(preview)
+        Ok((preview, compact))
     }
 
     pub(crate) fn begin_indexed_write(
