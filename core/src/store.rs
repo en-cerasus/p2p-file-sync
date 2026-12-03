@@ -515,6 +515,26 @@ impl Store {
         self.pruned_plan.as_ref()
     }
 
+    pub(crate) fn database_path(&self) -> Option<&Path> {
+        self.connection.path().map(Path::new)
+    }
+
+    pub(crate) fn event_witness_path(&self) -> Option<&Path> {
+        self.event_witness.as_deref()
+    }
+
+    /// SQLite creates a consistent copy, including any pending WAL contents.
+    /// The caller must hold the host state lock and supply a new output path.
+    pub(crate) fn snapshot_database(&mut self, output: &Path) -> Result<(), StoreError> {
+        self.refresh()?;
+        if output.try_exists().map_err(StoreError::Io)? {
+            return Err(StoreError::InvalidRecord);
+        }
+        let path = output.to_str().ok_or(StoreError::InvalidRecord)?;
+        self.connection.execute("VACUUM INTO ?1", [path])?;
+        Ok(())
+    }
+
     /// Export only a baseline that this Store opened with a verified plan and
     /// external anchor. The receiver must independently verify the bundle and
     /// keep its own filesystem and recovery state untouched until rejoin review.

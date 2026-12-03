@@ -1047,6 +1047,57 @@ mod tests {
         assert_eq!(archive.files.len(), 1);
         assert_eq!(archive.files[0].path, vec!["offline.tja".to_string()]);
         assert_eq!(std::fs::read(archive_path.join("source/offline.tja")).unwrap(), b"local unsent edit");
+        let outside = tempfile::tempdir().unwrap();
+        let state_archive_path = outside.path().join("old-state");
+        let unsafe_state_archive = folder.path().join("inside-state");
+        assert!(matches!(
+            crate::rejoin::archive_old_state(
+                &roster, &mut first, &root, folder.path(), &folder.path().join("files"),
+                &unsafe_state_archive, &bundle, writer_id, &current_anchor,
+            ),
+            Err(crate::rejoin::RejoinStateArchiveError::UnsafeDestination)
+        ));
+        assert!(!unsafe_state_archive.exists());
+        let original_db = std::fs::read(folder.path().join("first.db")).unwrap();
+        let state_archive = crate::rejoin::archive_old_state(
+            &roster, &mut first, &root, folder.path(), &folder.path().join("files"),
+            &state_archive_path, &bundle, writer_id, &current_anchor,
+        ).unwrap();
+        assert_eq!(state_archive.blobs.len(), 1);
+        assert!(!state_archive.witnesses.is_empty());
+        assert_eq!(state_archive.local_frontier.len(), bundle.plan.frontier.len());
+        assert_eq!(std::fs::read(folder.path().join("first.db")).unwrap(), original_db);
+        assert!(contents.open_verified(Blob {
+            hash: crate::sha256(bytes), length: bytes.len() as u64,
+        }).is_ok());
+        assert_eq!(std::fs::read(state_archive_path.join("source-differences/source/offline.tja")).unwrap(), b"local unsent edit");
+        assert_eq!(
+            crate::rejoin::verify_old_state_archive(
+                &roster, &state_archive_path, writer_id, &current_anchor,
+            ).unwrap(), state_archive,
+        );
+        let saved_blob = std::fs::read_dir(state_archive_path.join("files"))
+            .unwrap().next().unwrap().unwrap().path();
+        let original_saved_blob = std::fs::read(&saved_blob).unwrap();
+        std::fs::write(&saved_blob, b"corrupted blob").unwrap();
+        assert!(crate::rejoin::verify_old_state_archive(
+            &roster, &state_archive_path, writer_id, &current_anchor,
+        ).is_err());
+        std::fs::write(&saved_blob, original_saved_blob).unwrap();
+        let saved_db = std::fs::read(state_archive_path.join("old-sync.db")).unwrap();
+        std::fs::write(state_archive_path.join("old-sync.db"), b"corrupted database").unwrap();
+        assert!(crate::rejoin::verify_old_state_archive(
+            &roster, &state_archive_path, writer_id, &current_anchor,
+        ).is_err());
+        std::fs::write(state_archive_path.join("old-sync.db"), saved_db).unwrap();
+        let saved_witness = std::fs::read_dir(state_archive_path.join("witness"))
+            .unwrap().filter_map(|entry| entry.ok())
+            .find(|entry| entry.path().extension().is_some_and(|extension| extension == "witness"))
+            .unwrap().path();
+        std::fs::write(&saved_witness, b"corrupted witness").unwrap();
+        assert!(crate::rejoin::verify_old_state_archive(
+            &roster, &state_archive_path, writer_id, &current_anchor,
+        ).is_err());
         assert!(archive_rejoin_source_differences(
             &roster, &mut second, &root, &archive_path,
             &bundle, writer_id, &current_anchor,

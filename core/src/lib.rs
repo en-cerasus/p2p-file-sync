@@ -16,6 +16,7 @@ pub mod names;
 pub mod projection;
 pub mod publish;
 pub mod recovery;
+pub mod rejoin;
 pub mod replica;
 pub mod retention;
 pub mod rtc;
