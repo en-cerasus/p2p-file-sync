@@ -956,6 +956,32 @@ impl Sender {
             .map_err(HostError::HistoryAgreement)
     }
 
+    /// Check all local preconditions for a future journal compaction without
+    /// deleting history or changing the active baseline.
+    pub fn compaction_readiness(
+        &mut self,
+        root: &Path,
+    ) -> Result<compaction::CompactionReadiness, HostError> {
+        let _lock = self.lock_state()?;
+        self.ensure_source_review_complete()?;
+        let root = self.validate_source_root(root)?;
+        let (path, peer) = self.recovery_anchor.as_ref()
+            .ok_or(HostError::CompactionReadiness(
+                compaction::CompactionReadinessError::MissingExternalAnchor,
+            ))?;
+        let wire = read_bounded(path, MAX_RECOVERY_ANCHOR_BYTES)?;
+        compaction::verify_compaction_readiness(
+            &self.roster,
+            &mut self.store,
+            &self.signer,
+            &root,
+            &self.completed,
+            &wire,
+            *peer,
+        )
+        .map_err(HostError::CompactionReadiness)
+    }
+
     /// Explicitly exchange previously issued proofs with a configured peer.
     /// This is separate from the regular sync session for older app versions.
     pub fn exchange_history_acknowledgements(
@@ -1608,6 +1634,7 @@ pub enum HostError {
     Baseline(BaselineError),
     HistoryReadiness(ReadinessError),
     HistoryAgreement(AgreementError),
+    CompactionReadiness(compaction::CompactionReadinessError),
     InactiveGeneration,
     RecoveryReviewRequired,
     #[cfg(target_os = "ios")]

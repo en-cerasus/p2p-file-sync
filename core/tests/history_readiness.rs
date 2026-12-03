@@ -26,6 +26,12 @@ fn writer_stores_history_proof_only_for_reconciled_source() {
     let mut sender = Sender::open(&config, &state).unwrap();
     sender.refresh_tree(&source).unwrap();
     sender.acknowledge_history(&source).unwrap();
+    assert!(matches!(
+        sender.compaction_readiness(&source),
+        Err(HostError::CompactionReadiness(
+            p2p_sync_core::compaction::CompactionReadinessError::MissingExternalAnchor
+        ))
+    ));
 
     let settings: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();

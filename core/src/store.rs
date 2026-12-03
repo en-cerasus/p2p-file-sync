@@ -310,6 +310,39 @@ impl Store {
         Ok(())
     }
 
+    /// Recheck every event witness without repairing missing files. This is
+    /// required before a future destructive journal transition.
+    pub fn verify_event_witness(&mut self) -> Result<(), StoreError> {
+        let path = self.event_witness.as_ref().ok_or(StoreError::RollbackDetected)?.clone();
+        let _lock = lock_witness(&path)?;
+        self.refresh()?;
+        let mut expected = BTreeMap::new();
+        for &id in &self.index.event_order {
+            let wire = self.index.signed_events.get(&id).ok_or(StoreError::InvalidRecord)?;
+            expected.insert(event_witness_name(wire), wire);
+        }
+        for entry in fs::read_dir(&path).map_err(StoreError::Io)? {
+            let entry = entry.map_err(StoreError::Io)?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { return Err(StoreError::RollbackDetected) };
+            if !name.ends_with(".witness") {
+                continue;
+            }
+            let Some(wire) = expected.remove(name) else {
+                return Err(StoreError::RollbackDetected);
+            };
+            if !entry.file_type().map_err(StoreError::Io)?.is_file()
+                || read_witness(&entry.path())?.as_slice() != wire.as_slice()
+            {
+                return Err(StoreError::RollbackDetected);
+            }
+        }
+        if !expected.is_empty() {
+            return Err(StoreError::RollbackDetected);
+        }
+        Ok(())
+    }
+
     pub(crate) fn membership(&self) -> &Membership {
         &self.membership
     }

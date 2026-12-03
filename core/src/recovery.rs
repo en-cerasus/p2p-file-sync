@@ -39,6 +39,7 @@ pub enum RecoveryError {
     RemoteBehind(EventId),
     StaleAnchor(EventId),
     Diverged(EventId),
+    AnchorNotAtFrontier,
 }
 
 impl From<AuthError> for RecoveryError {
@@ -110,6 +111,27 @@ pub fn verify_anchor(
         if prefix_digest(store, roster, prefix.peer, prefix.sequence)? != prefix.digest {
             return Err(RecoveryError::Diverged(id));
         }
+    }
+    Ok(())
+}
+
+/// A compaction witness must cover the complete current frontier, not merely
+/// an older valid prefix. It must be signed by another trusted member.
+pub fn verify_anchor_at_frontier(
+    roster: &Roster,
+    store: &mut Store,
+    wire: &[u8],
+    trusted_peer: PeerId,
+) -> Result<(), RecoveryError> {
+    verify_anchor(roster, store, wire, trusted_peer)?;
+    let anchor = parse_signed_anchor(roster, wire, trusted_peer)?;
+    let frontier = store.replica().clock();
+    if anchor.prefixes.len() != frontier.len()
+        || anchor.prefixes.iter().any(|prefix| {
+            frontier.get(&prefix.peer) != Some(&prefix.sequence)
+        })
+    {
+        return Err(RecoveryError::AnchorNotAtFrontier);
     }
     Ok(())
 }

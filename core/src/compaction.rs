@@ -12,6 +12,7 @@ use crate::{
     auth::{AuthError, Roster},
     blob::{Blob, BlobStore},
     projection::Projection,
+    recovery::{self, RecoveryError},
     replica::{ContentHash, PeerId, Replica, ReplicaSnapshot, SnapshotError, VersionVector},
     retention::Protection,
     source_review,
@@ -100,6 +101,73 @@ pub enum ReadinessError {
     MissingContent(ContentHash, io::Error),
     ChangedDuringReview,
     Authentication(AuthError),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CompactionReadiness {
+    pub frontier: VersionVector,
+    pub checkpoint: ContentHash,
+    pub snapshot_digest: ContentHash,
+    pub event_count: usize,
+}
+
+#[derive(Debug)]
+pub enum CompactionReadinessError {
+    Files(ReadinessError),
+    Store(StoreError),
+    Agreement(AgreementError),
+    Recovery(RecoveryError),
+    MissingSnapshot,
+    MissingExternalAnchor,
+    AnchorIsLocalPeer,
+    ChangedDuringReview,
+}
+
+/// Read-only preflight for a future compact journal activation. Even a ready
+/// result does not remove events or activate a compact baseline. The host must
+/// serialize local state and physical root edits throughout this call.
+pub fn verify_compaction_readiness(
+    roster: &Roster,
+    store: &mut Store,
+    key: &SigningKey,
+    root: &Path,
+    contents: &BlobStore,
+    anchor_wire: &[u8],
+    anchor_peer: PeerId,
+) -> Result<CompactionReadiness, CompactionReadinessError> {
+    if anchor_peer == key.verifying_key().to_bytes() {
+        return Err(CompactionReadinessError::AnchorIsLocalPeer);
+    }
+    store.verify_event_witness().map_err(CompactionReadinessError::Store)?;
+    let local_wire = sign_reconciled_history_ack(roster, store, key, root, contents)
+        .map_err(CompactionReadinessError::Files)?;
+    let local = roster.verify_history_ack(&local_wire)
+        .map_err(|error| CompactionReadinessError::Files(ReadinessError::Authentication(error)))?;
+    let snapshot = store.load_local_history_snapshot(roster)
+        .map_err(CompactionReadinessError::Store)?
+        .ok_or(CompactionReadinessError::MissingSnapshot)?;
+    if snapshot.restore_replica(roster)
+        .map_err(|_| CompactionReadinessError::ChangedDuringReview)?
+        .clock() != &local.frontier
+    {
+        return Err(CompactionReadinessError::ChangedDuringReview);
+    }
+    verify_stored_history_agreement(roster, store)
+        .map_err(CompactionReadinessError::Agreement)?;
+    recovery::verify_anchor_at_frontier(roster, store, anchor_wire, anchor_peer)
+        .map_err(CompactionReadinessError::Recovery)?;
+    if sign_reconciled_history_ack(roster, store, key, root, contents)
+        .map_err(CompactionReadinessError::Files)? != local_wire
+    {
+        return Err(CompactionReadinessError::ChangedDuringReview);
+    }
+    let snapshot_digest = crate::sha256(&encode(&snapshot).map_err(CompactionReadinessError::Store)?);
+    Ok(CompactionReadiness {
+        frontier: local.frontier,
+        checkpoint: local.checkpoint,
+        snapshot_digest,
+        event_count: store.event_order().len(),
+    })
 }
 
 /// Sign only after the physical root matches every unambiguous shared head
@@ -352,6 +420,89 @@ mod tests {
     use crate::replica::{Apply, Change, Entry, EntryKind, Event, EventId};
     use crate::retention::Confirmation;
     use crate::store::Store;
+
+    #[test]
+    fn compaction_preflight_requires_snapshot_every_peer_and_current_external_anchor() {
+        let writer = PeerSigningKey::from_bytes(&[131; 32]);
+        let reader = PeerSigningKey::from_bytes(&[132; 32]);
+        let writer_id = writer.verifying_key().to_bytes();
+        let reader_id = reader.verifying_key().to_bytes();
+        let roster = Roster::new(
+            [133; 16],
+            1,
+            [(writer_id, Role::Writer), (reader_id, Role::Reader)].into(),
+        );
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path().join("source");
+        std::fs::create_dir(&root).unwrap();
+        let bytes = b"verified chart";
+        std::fs::write(root.join("song.tja"), bytes).unwrap();
+        let contents = BlobStore::open(folder.path().join("files")).unwrap();
+        contents.put(Blob { hash: crate::sha256(bytes), length: bytes.len() as u64 }, &bytes[..])
+            .unwrap();
+        let mut first = Store::open(folder.path().join("first.db"), roster.membership().clone()).unwrap();
+        let mut second = Store::open(folder.path().join("second.db"), roster.membership().clone()).unwrap();
+        let stale_anchor = recovery::sign_anchor(&roster, &mut second, &reader).unwrap();
+        let event = Event {
+            id: EventId { peer: writer_id, sequence: 1 },
+            context: VersionVector::new(),
+            object: [134; 16],
+            change: Change::Create(Entry {
+                parent: None,
+                name: "song.tja".into(),
+                kind: EntryKind::File(crate::sha256(bytes)),
+            }),
+        };
+        let wire = roster.sign_event(&writer, &event).unwrap();
+        for store in [&mut first, &mut second] {
+            roster.receive(store, &wire).unwrap();
+        }
+        let witnesses = folder.path().join("witnesses");
+        first.enable_event_witness(&witnesses).unwrap();
+        let current_anchor = recovery::sign_anchor(&roster, &mut second, &reader).unwrap();
+        let writer_ack = sign_reconciled_history_ack(&roster, &mut first, &writer, &root, &contents).unwrap();
+        receive_history_ack(&roster, &mut first, &writer_ack).unwrap();
+        let reader_ack = sign_reconciled_history_ack(&roster, &mut second, &reader, &root, &contents).unwrap();
+
+        assert!(matches!(
+            verify_compaction_readiness(&roster, &mut first, &writer, &root, &contents, &current_anchor, reader_id),
+            Err(CompactionReadinessError::MissingSnapshot)
+        ));
+        first.save_local_history_snapshot(&roster).unwrap();
+        assert!(matches!(
+            verify_compaction_readiness(&roster, &mut first, &writer, &root, &contents, &current_anchor, reader_id),
+            Err(CompactionReadinessError::Agreement(AgreementError::MissingPeer))
+        ));
+        receive_history_ack(&roster, &mut first, &reader_ack).unwrap();
+        assert!(matches!(
+            verify_compaction_readiness(&roster, &mut first, &writer, &root, &contents, &stale_anchor, reader_id),
+            Err(CompactionReadinessError::Recovery(RecoveryError::AnchorNotAtFrontier))
+        ));
+        assert!(matches!(
+            verify_compaction_readiness(&roster, &mut first, &writer, &root, &contents, &current_anchor, writer_id),
+            Err(CompactionReadinessError::AnchorIsLocalPeer)
+        ));
+        let ready = verify_compaction_readiness(
+            &roster, &mut first, &writer, &root, &contents, &current_anchor, reader_id,
+        ).unwrap();
+        assert_eq!(ready.frontier[&writer_id], 1);
+        assert_eq!(ready.event_count, 1);
+        let witness = std::fs::read_dir(&witnesses).unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|extension| extension == "witness"))
+            .unwrap();
+        std::fs::remove_file(&witness).unwrap();
+        assert!(matches!(
+            verify_compaction_readiness(&roster, &mut first, &writer, &root, &contents, &current_anchor, reader_id),
+            Err(CompactionReadinessError::Store(StoreError::RollbackDetected))
+        ));
+        first.enable_event_witness(&witnesses).unwrap();
+        std::fs::write(root.join("song.tja"), b"local change").unwrap();
+        assert!(matches!(
+            verify_compaction_readiness(&roster, &mut first, &writer, &root, &contents, &current_anchor, reader_id),
+            Err(CompactionReadinessError::Files(ReadinessError::RootDifferences(_)))
+        ));
+    }
 
     #[test]
     fn history_ack_requires_reconciled_root_and_verified_content() {
