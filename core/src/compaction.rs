@@ -118,6 +118,7 @@ pub struct CompactionPlan {
     pub version: u8,
     pub share: [u8; 16],
     pub generation: u64,
+    pub owner: PeerId,
     pub frontier: VersionVector,
     pub checkpoint: ContentHash,
     pub snapshot_digest: ContentHash,
@@ -125,14 +126,40 @@ pub struct CompactionPlan {
     pub acknowledgements: Vec<Vec<u8>>,
     pub anchor_wire: Vec<u8>,
     pub anchor_peer: PeerId,
+    pub seal_wire: Vec<u8>,
 }
 
 impl CompactionPlan {
-    pub const VERSION: u8 = 1;
+    pub const VERSION: u8 = 2;
+
+    fn unsigned_digest(&self) -> Result<ContentHash, StoreError> {
+        let mut unsigned = self.clone();
+        unsigned.seal_wire.clear();
+        Ok(crate::sha256(&encode(&unsigned)?))
+    }
+
+    fn verify_seal(
+        &self,
+        roster: &Roster,
+        local_peer: PeerId,
+    ) -> Result<(), CompactionReadinessError> {
+        if self.owner != local_peer || self.version != Self::VERSION {
+            return Err(CompactionReadinessError::ChangedDuringReview);
+        }
+        let (author, digest) = roster.verify_compaction_plan_digest(&self.seal_wire)
+            .map_err(CompactionReadinessError::Authentication)?;
+        if author != self.owner
+            || digest != self.unsigned_digest().map_err(CompactionReadinessError::Store)?
+        {
+            return Err(CompactionReadinessError::ChangedDuringReview);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug)]
 pub enum CompactionReadinessError {
+    Authentication(AuthError),
     Files(ReadinessError),
     Store(StoreError),
     Agreement(AgreementError),
@@ -168,6 +195,7 @@ pub fn seal_compaction_plan(
         version: CompactionPlan::VERSION,
         share: roster.membership().share,
         generation: roster.membership().generation,
+        owner: key.verifying_key().to_bytes(),
         frontier: ready.frontier,
         checkpoint: ready.checkpoint,
         snapshot_digest: ready.snapshot_digest,
@@ -175,7 +203,12 @@ pub fn seal_compaction_plan(
         acknowledgements,
         anchor_wire: anchor_wire.to_vec(),
         anchor_peer,
+        seal_wire: Vec::new(),
     };
+    let mut plan = plan;
+    plan.seal_wire = roster.sign_compaction_plan_digest(
+        key, &plan.unsigned_digest().map_err(CompactionReadinessError::Store)?,
+    ).map_err(CompactionReadinessError::Authentication)?;
     store.persist_compaction_plan(&plan)
         .map_err(CompactionReadinessError::Store)?;
     Ok(plan)
@@ -190,8 +223,8 @@ pub fn verify_sealed_compaction_plan(
 ) -> Result<Option<CompactionPlan>, CompactionReadinessError> {
     let Some(plan) = store.stored_compaction_plan()
         .map_err(CompactionReadinessError::Store)? else { return Ok(None) };
-    if plan.version != CompactionPlan::VERSION
-        || plan.share != roster.membership().share
+    plan.verify_seal(roster, local_peer)?;
+    if plan.share != roster.membership().share
         || plan.generation != roster.membership().generation
         || plan.journal_tip != store.journal_tip().map_err(CompactionReadinessError::Store)?
     {
@@ -229,6 +262,39 @@ pub fn verify_sealed_compaction_plan(
         roster, store, &plan.anchor_wire, plan.anchor_peer,
     ).map_err(CompactionReadinessError::Recovery)?;
     Ok(Some(plan))
+}
+
+/// Validate the cryptographic materials retained after a journal prefix is
+/// gone. The complete prefix and anchor digests must have matched before
+/// pruning; this check cannot reconstruct those deleted bytes.
+pub fn verify_pruned_compaction_proof(
+    roster: &Roster,
+    plan: &CompactionPlan,
+    snapshot: &LocalHistorySnapshot,
+    local_peer: PeerId,
+    external_anchor_wire: &[u8],
+) -> Result<(), CompactionReadinessError> {
+    plan.verify_seal(roster, local_peer)?;
+    if plan.share != roster.membership().share
+        || plan.generation != roster.membership().generation
+        || plan.journal_tip < 0
+        || plan.anchor_peer == local_peer
+        || plan.anchor_wire != external_anchor_wire
+        || snapshot.replica.frontier != plan.frontier
+        || snapshot.restore_replica(roster).is_err()
+        || crate::sha256(&encode(snapshot).map_err(CompactionReadinessError::Store)?)
+            != plan.snapshot_digest
+    {
+        return Err(CompactionReadinessError::ChangedDuringReview);
+    }
+    verify_checkpoint_agreement(
+        roster, plan.acknowledgements.iter().map(Vec::as_slice),
+        &plan.frontier, plan.checkpoint,
+    ).map_err(CompactionReadinessError::Agreement)?;
+    recovery::verify_anchor_frontier_signature(
+        roster, external_anchor_wire, plan.anchor_peer, &plan.frontier,
+    ).map_err(CompactionReadinessError::Recovery)?;
+    Ok(())
 }
 
 /// Read-only preflight for a future compact journal activation. Even a ready
@@ -678,6 +744,41 @@ mod tests {
             &roster, &mut first, &writer, &root, &contents, &current_anchor, reader_id,
         ).unwrap();
         assert_eq!(plan.acknowledgements.len(), 2);
+        let pruned_path = folder.path().join("pruned-with-proof.db");
+        std::fs::copy(folder.path().join("first.db"), &pruned_path).unwrap();
+        rusqlite::Connection::open(&pruned_path).unwrap().execute(
+            "DELETE FROM journal WHERE position <= ?1", [plan.journal_tip],
+        ).unwrap();
+        assert!(Store::open_pruned_verified(
+            &pruned_path, &roster, writer_id, &stale_anchor,
+        ).is_err());
+        assert!(Store::open_pruned_verified(
+            &pruned_path, &roster, reader_id, &current_anchor,
+        ).is_err());
+        let pruned = Store::open_pruned_verified(
+            &pruned_path, &roster, writer_id, &current_anchor,
+        ).unwrap();
+        assert_eq!(ReplicaSnapshot::capture(pruned.replica()), ReplicaSnapshot::capture(first.replica()));
+        drop(pruned);
+        let forged_path = folder.path().join("forged-pruned.db");
+        std::fs::copy(&pruned_path, &forged_path).unwrap();
+        let mut forged = first.local_history_snapshot(&roster).unwrap();
+        for event in forged.replica.heads.iter_mut().chain(forged.replica.anchors.iter_mut()) {
+            if let Change::Create(entry) = &mut event.change {
+                entry.name = "forged.tja".into();
+            }
+        }
+        forged.restore_replica(&roster).unwrap();
+        let forged_payload = encode(&forged).unwrap();
+        let forged_digest = crate::sha256(&forged_payload);
+        rusqlite::Connection::open(&forged_path).unwrap().execute(
+            "UPDATE history_snapshot SET digest = ?1, payload = ?2 WHERE id = 1",
+            rusqlite::params![forged_digest.as_slice(), forged_payload],
+        ).unwrap();
+        assert!(matches!(
+            Store::open_pruned_verified(&forged_path, &roster, writer_id, &current_anchor),
+            Err(StoreError::InvalidCompactionPlan)
+        ));
         let mut reopened = Store::open(folder.path().join("first.db"), roster.membership().clone()).unwrap();
         assert_eq!(verify_sealed_compaction_plan(&roster, &mut reopened, writer_id).unwrap(), Some(plan.clone()));
         reopened.connection.execute(
@@ -693,10 +794,21 @@ mod tests {
         reopened.persist_compaction_plan(&wrong_anchor).unwrap();
         assert!(matches!(
             verify_sealed_compaction_plan(&roster, &mut reopened, writer_id),
+            Err(CompactionReadinessError::ChangedDuringReview)
+        ));
+        wrong_anchor.seal_wire = roster.sign_compaction_plan_digest(
+            &writer, &wrong_anchor.unsigned_digest().unwrap(),
+        ).unwrap();
+        reopened.persist_compaction_plan(&wrong_anchor).unwrap();
+        assert!(matches!(
+            verify_sealed_compaction_plan(&roster, &mut reopened, writer_id),
             Err(CompactionReadinessError::Recovery(RecoveryError::AnchorNotAtFrontier))
         ));
         wrong_anchor.anchor_wire = recovery::sign_anchor(&roster, &mut reopened, &writer).unwrap();
         wrong_anchor.anchor_peer = writer_id;
+        wrong_anchor.seal_wire = roster.sign_compaction_plan_digest(
+            &writer, &wrong_anchor.unsigned_digest().unwrap(),
+        ).unwrap();
         reopened.persist_compaction_plan(&wrong_anchor).unwrap();
         assert!(matches!(
             verify_sealed_compaction_plan(&roster, &mut reopened, writer_id),

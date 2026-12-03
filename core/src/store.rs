@@ -6,13 +6,13 @@ use std::{
     time::SystemTime,
 };
 
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
 use crate::{
     archive::{archives_on, record_archive},
     auth::Roster,
-    compaction::{CompactionPlan, LocalHistorySnapshot},
+    compaction::{self, CompactionPlan, LocalHistorySnapshot},
     generation::{CheckpointProtection, GenerationBaseline, GenerationCheckpoint},
     materialize::AppliedFile,
     replica::{
@@ -114,6 +114,47 @@ impl Store {
             path.as_ref(), roster.membership().clone(), None,
             Some((roster.clone(), expected_digest, expected_frontier)),
         )
+    }
+
+    /// Open a pruned database only when the saved plan, local snapshot, all
+    /// peer signatures, and a separately supplied anchor agree. The caller
+    /// must obtain the anchor from the trusted external location.
+    pub fn open_pruned_verified(
+        path: impl AsRef<Path>,
+        roster: &Roster,
+        local_peer: PeerId,
+        external_anchor_wire: &[u8],
+    ) -> Result<Self, StoreError> {
+        let connection = Connection::open_with_flags(
+            path.as_ref(), OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        let plan = read_compaction_plan_on(&connection)?
+            .ok_or(StoreError::InvalidCompactionPlan)?;
+        let (tip, digest, payload): (i64, Vec<u8>, Vec<u8>) = connection.query_row(
+            "SELECT journal_tip, digest, payload FROM history_snapshot WHERE id = 1",
+            [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).optional()?.ok_or(StoreError::InvalidHistorySnapshot)?;
+        if tip != plan.journal_tip || payload.len() > MAX_SNAPSHOT_BYTES
+            || digest.as_slice() != crate::sha256(&payload)
+        {
+            return Err(StoreError::InvalidHistorySnapshot);
+        }
+        let snapshot: LocalHistorySnapshot =
+            decode(&payload).map_err(|_| StoreError::InvalidHistorySnapshot)?;
+        if encode(&snapshot)? != payload {
+            return Err(StoreError::InvalidHistorySnapshot);
+        }
+        compaction::verify_pruned_compaction_proof(
+            roster, &plan, &snapshot, local_peer, external_anchor_wire,
+        ).map_err(|_| StoreError::InvalidCompactionPlan)?;
+        drop(connection);
+        let store = Self::open_pruned_trial(
+            path, roster, plan.snapshot_digest, plan.frontier.clone(),
+        )?;
+        if store.stored_compaction_plan()?.as_ref() != Some(&plan) {
+            return Err(StoreError::InvalidCompactionPlan);
+        }
+        Ok(store)
     }
 
     /// Exercise compact-baseline startup without changing the on-disk journal.
@@ -522,19 +563,7 @@ impl Store {
     }
 
     pub(crate) fn stored_compaction_plan(&self) -> Result<Option<CompactionPlan>, StoreError> {
-        let saved: Option<(Vec<u8>, Vec<u8>)> = self.connection.query_row(
-            "SELECT digest, payload FROM compaction_plan WHERE id = 1",
-            [], |row| Ok((row.get(0)?, row.get(1)?)),
-        ).optional()?;
-        let Some((digest, payload)) = saved else { return Ok(None) };
-        if payload.len() > MAX_RECORD_BYTES || digest.as_slice() != crate::sha256(&payload) {
-            return Err(StoreError::InvalidCompactionPlan);
-        }
-        let plan: CompactionPlan = decode(&payload).map_err(|_| StoreError::InvalidCompactionPlan)?;
-        if encode(&plan)? != payload {
-            return Err(StoreError::InvalidCompactionPlan);
-        }
-        Ok(Some(plan))
+        read_compaction_plan_on(&self.connection)
     }
 
     pub fn generation_checkpoint(
@@ -1403,6 +1432,22 @@ fn append(connection: &Connection, record: &Record) -> Result<i64, StoreError> {
         params![position, encode(record)?],
     )?;
     Ok(position)
+}
+
+fn read_compaction_plan_on(connection: &Connection) -> Result<Option<CompactionPlan>, StoreError> {
+    let saved: Option<(Vec<u8>, Vec<u8>)> = connection.query_row(
+        "SELECT digest, payload FROM compaction_plan WHERE id = 1",
+        [], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional()?;
+    let Some((digest, payload)) = saved else { return Ok(None) };
+    if payload.len() > MAX_RECORD_BYTES || digest.as_slice() != crate::sha256(&payload) {
+        return Err(StoreError::InvalidCompactionPlan);
+    }
+    let plan: CompactionPlan = decode(&payload).map_err(|_| StoreError::InvalidCompactionPlan)?;
+    if encode(&plan)? != payload {
+        return Err(StoreError::InvalidCompactionPlan);
+    }
+    Ok(Some(plan))
 }
 
 pub(crate) fn encode(value: &impl Serialize) -> Result<Vec<u8>, StoreError> {

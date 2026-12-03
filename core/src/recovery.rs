@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     auth::{AuthError, Roster},
-    replica::{EventId, PeerId},
+    replica::{EventId, PeerId, VersionVector},
     store::{decode, encode, Store, StoreError},
 };
 
@@ -144,6 +144,25 @@ pub fn authenticate_anchor(
     trusted_peer: PeerId,
 ) -> Result<(), RecoveryError> {
     parse_signed_anchor(roster, wire, trusted_peer).map(|_| ())
+}
+
+/// Verify a signed anchor's exact frontier after old events are unavailable.
+/// Its prefix digests must have been checked against full history before pruning.
+pub fn verify_anchor_frontier_signature(
+    roster: &Roster,
+    wire: &[u8],
+    trusted_peer: PeerId,
+    frontier: &VersionVector,
+) -> Result<(), RecoveryError> {
+    let anchor = parse_signed_anchor(roster, wire, trusted_peer)?;
+    if anchor.prefixes.len() != frontier.len()
+        || anchor.prefixes.iter().any(|prefix| {
+            frontier.get(&prefix.peer) != Some(&prefix.sequence)
+        })
+    {
+        return Err(RecoveryError::AnchorNotAtFrontier);
+    }
+    Ok(())
 }
 
 /// A peer must retain every event it authored. Compare its signed current

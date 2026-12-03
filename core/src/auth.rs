@@ -15,6 +15,7 @@ const RECOVERY_DOMAIN: &[u8] = b"p2p-file-sync/recovery-anchor/v1\0";
 const RECOVERY_RESPONSE_DOMAIN: &[u8] = b"p2p-file-sync/recovery-response/v1\0";
 const MEMBER_RESPONSE_DOMAIN: &[u8] = b"p2p-file-sync/member-response/v1\0";
 const HISTORY_ACK_DOMAIN: &[u8] = b"p2p-file-sync/history-ack/v1\0";
+const COMPACTION_PLAN_DOMAIN: &[u8] = b"p2p-file-sync/compaction-plan/v1\0";
 const HEADER_BYTES: usize = 16 + 8 + 32;
 const SIGNATURE_BYTES: usize = 64;
 const MAX_PAYLOAD_BYTES: usize = 1024 * 1024;
@@ -164,6 +165,25 @@ impl Roster {
             return Err(AuthError::InvalidHistoryAck);
         }
         Ok(acknowledgement)
+    }
+
+    pub(crate) fn sign_compaction_plan_digest(
+        &self,
+        key: &SigningKey,
+        digest: &[u8; 32],
+    ) -> Result<Vec<u8>, AuthError> {
+        let author = key.verifying_key().to_bytes();
+        self.check_member(&author)?;
+        Ok(self.sign_payload(COMPACTION_PLAN_DOMAIN, key, &author, digest))
+    }
+
+    pub(crate) fn verify_compaction_plan_digest(
+        &self,
+        wire: &[u8],
+    ) -> Result<(PeerId, [u8; 32]), AuthError> {
+        let (author, payload) = self.verify_payload(COMPACTION_PLAN_DOMAIN, wire, 32)?;
+        let digest = payload.try_into().map_err(|_| AuthError::InvalidFrame)?;
+        Ok((*author, digest))
     }
 
     pub fn receive(&self, store: &mut Store, wire: &[u8]) -> Result<Apply, AuthError> {
