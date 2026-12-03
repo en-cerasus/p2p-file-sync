@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     archive::{archives_on, record_archive},
     auth::Roster,
-    compaction::LocalHistorySnapshot,
+    compaction::{CompactionPlan, LocalHistorySnapshot},
     generation::{CheckpointProtection, GenerationBaseline, GenerationCheckpoint},
     materialize::AppliedFile,
     replica::{
@@ -22,7 +22,7 @@ use crate::{
     retention::{Confirmation, Protection},
 };
 
-const SCHEMA_VERSION: u32 = 9;
+const SCHEMA_VERSION: u32 = 10;
 const MAX_RECORD_BYTES: usize = 2 * 1024 * 1024 + 256;
 const MAX_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
 
@@ -47,6 +47,7 @@ pub enum StoreError {
     PendingFileOperations,
     InvalidHistorySnapshot,
     StaleHistorySnapshot,
+    InvalidCompactionPlan,
     InvalidRecord,
     RollbackDetected,
     OversizedRecord,
@@ -250,6 +251,15 @@ impl Store {
                 );",
             )?;
         }
+        if version < 10 {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS compaction_plan (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    digest BLOB NOT NULL,
+                    payload BLOB NOT NULL
+                );",
+            )?;
+        }
         if version < SCHEMA_VERSION {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
@@ -276,7 +286,8 @@ impl Store {
                              OR EXISTS (SELECT 1 FROM applied_file)
                              OR EXISTS (SELECT 1 FROM file_archive)
                              OR EXISTS (SELECT 1 FROM pending_blob_gc)
-                             OR EXISTS (SELECT 1 FROM history_snapshot)",
+                             OR EXISTS (SELECT 1 FROM history_snapshot)
+                             OR EXISTS (SELECT 1 FROM compaction_plan)",
                         [],
                         |row| row.get(0),
                     )?;
@@ -467,6 +478,63 @@ impl Store {
     /// Read commits made by another handle before querying this handle's index.
     pub fn refresh(&mut self) -> Result<(), StoreError> {
         self.index.refresh(&self.connection, &self.membership)
+    }
+
+    pub(crate) fn journal_tip(&mut self) -> Result<i64, StoreError> {
+        self.refresh()?;
+        Ok(self.index.offset)
+    }
+
+    pub(crate) fn persist_compaction_plan(
+        &mut self,
+        plan: &CompactionPlan,
+    ) -> Result<(), StoreError> {
+        let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        self.index.refresh(&tx, &self.membership)?;
+        let snapshot: Option<(i64, Vec<u8>)> = tx.query_row(
+            "SELECT journal_tip, digest FROM history_snapshot WHERE id = 1",
+            [], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional()?;
+        let mut query = tx.prepare("SELECT wire FROM history_ack ORDER BY peer")?;
+        let acknowledgements = query.query_map([], |row| row.get(0))?
+            .collect::<Result<Vec<Vec<u8>>, _>>()?;
+        drop(query);
+        if plan.share != self.membership.share
+            || plan.generation != self.membership.generation
+            || &plan.frontier != self.index.replica.clock()
+            || plan.journal_tip != self.index.offset
+            || snapshot.as_ref().is_none_or(|(tip, digest)| {
+                *tip != plan.journal_tip || digest.as_slice() != plan.snapshot_digest
+            })
+            || acknowledgements != plan.acknowledgements
+        {
+            return Err(StoreError::InvalidCompactionPlan);
+        }
+        let payload = encode(plan)?;
+        let digest = crate::sha256(&payload);
+        tx.execute(
+            "INSERT INTO compaction_plan (id, digest, payload) VALUES (1, ?1, ?2)
+             ON CONFLICT(id) DO UPDATE SET digest = excluded.digest, payload = excluded.payload",
+            params![digest.as_slice(), payload],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn stored_compaction_plan(&self) -> Result<Option<CompactionPlan>, StoreError> {
+        let saved: Option<(Vec<u8>, Vec<u8>)> = self.connection.query_row(
+            "SELECT digest, payload FROM compaction_plan WHERE id = 1",
+            [], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional()?;
+        let Some((digest, payload)) = saved else { return Ok(None) };
+        if payload.len() > MAX_RECORD_BYTES || digest.as_slice() != crate::sha256(&payload) {
+            return Err(StoreError::InvalidCompactionPlan);
+        }
+        let plan: CompactionPlan = decode(&payload).map_err(|_| StoreError::InvalidCompactionPlan)?;
+        if encode(&plan)? != payload {
+            return Err(StoreError::InvalidCompactionPlan);
+        }
+        Ok(Some(plan))
     }
 
     pub fn generation_checkpoint(

@@ -982,6 +982,62 @@ impl Sender {
         .map_err(HostError::CompactionReadiness)
     }
 
+    /// Persist the exact proofs from a fresh compaction preflight. No journal
+    /// rows are removed and the active startup path is unchanged.
+    pub fn seal_compaction_plan(
+        &mut self,
+        root: &Path,
+    ) -> Result<compaction::CompactionPlan, HostError> {
+        let _lock = self.lock_state()?;
+        self.ensure_source_review_complete()?;
+        let root = self.validate_source_root(root)?;
+        let (path, peer) = self.recovery_anchor.as_ref()
+            .ok_or(HostError::CompactionReadiness(
+                compaction::CompactionReadinessError::MissingExternalAnchor,
+            ))?;
+        let wire = read_bounded(path, MAX_RECOVERY_ANCHOR_BYTES)?;
+        compaction::seal_compaction_plan(
+            &self.roster, &mut self.store, &self.signer, &root,
+            &self.completed, &wire, *peer,
+        ).map_err(HostError::CompactionReadiness)
+    }
+
+    /// Revalidate the saved plan against current files, journal, witnesses,
+    /// signed peer proofs, and the independently stored anchor file.
+    pub fn verify_compaction_plan(
+        &mut self,
+        root: &Path,
+    ) -> Result<compaction::CompactionPlan, HostError> {
+        let _lock = self.lock_state()?;
+        self.ensure_source_review_complete()?;
+        let root = self.validate_source_root(root)?;
+        let (path, peer) = self.recovery_anchor.as_ref()
+            .ok_or(HostError::CompactionReadiness(
+                compaction::CompactionReadinessError::MissingExternalAnchor,
+            ))?;
+        let wire = read_bounded(path, MAX_RECOVERY_ANCHOR_BYTES)?;
+        let ready = compaction::verify_compaction_readiness(
+            &self.roster, &mut self.store, &self.signer, &root,
+            &self.completed, &wire, *peer,
+        ).map_err(HostError::CompactionReadiness)?;
+        let plan = compaction::verify_sealed_compaction_plan(
+            &self.roster, &mut self.store, self.signer.verifying_key().to_bytes(),
+        ).map_err(HostError::CompactionReadiness)?
+            .ok_or(HostError::CompactionReadiness(
+                compaction::CompactionReadinessError::MissingPlan,
+            ))?;
+        if plan.anchor_wire != wire || plan.anchor_peer != *peer
+            || plan.frontier != ready.frontier
+            || plan.checkpoint != ready.checkpoint
+            || plan.snapshot_digest != ready.snapshot_digest
+        {
+            return Err(HostError::CompactionReadiness(
+                compaction::CompactionReadinessError::ChangedDuringReview,
+            ));
+        }
+        Ok(plan)
+    }
+
     /// Explicitly exchange previously issued proofs with a configured peer.
     /// This is separate from the regular sync session for older app versions.
     pub fn exchange_history_acknowledgements(

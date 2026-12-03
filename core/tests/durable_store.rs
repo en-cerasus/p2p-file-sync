@@ -355,7 +355,7 @@ fn upgrades_version_six_without_losing_signed_history() {
     drop(store);
     let connection = Connection::open(db.path()).unwrap();
     connection.execute_batch(
-        "DROP TABLE history_snapshot; DROP TABLE history_ack; DROP TABLE pending_blob_gc; PRAGMA user_version = 6;",
+        "DROP TABLE compaction_plan; DROP TABLE history_snapshot; DROP TABLE history_ack; DROP TABLE pending_blob_gc; PRAGMA user_version = 6;",
     ).unwrap();
     drop(connection);
 
@@ -364,7 +364,7 @@ fn upgrades_version_six_without_losing_signed_history() {
     drop(store);
     let connection = Connection::open(db.path()).unwrap();
     let version: u32 = connection.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
-    assert_eq!(version, 9);
+    assert_eq!(version, 10);
     let pending: i64 = connection.query_row(
         "SELECT COUNT(*) FROM pending_blob_gc", [], |row| row.get(0)
     ).unwrap();
@@ -382,7 +382,7 @@ fn upgrades_version_seven_without_losing_history() {
     assert_eq!(store.apply_verified(create()).unwrap(), Apply::Added);
     drop(store);
     let connection = Connection::open(db.path()).unwrap();
-    connection.execute_batch("DROP TABLE history_snapshot; DROP TABLE history_ack; PRAGMA user_version = 7;").unwrap();
+    connection.execute_batch("DROP TABLE compaction_plan; DROP TABLE history_snapshot; DROP TABLE history_ack; PRAGMA user_version = 7;").unwrap();
     drop(connection);
 
     let store = Store::open(db.path(), membership()).unwrap();
@@ -390,7 +390,7 @@ fn upgrades_version_seven_without_losing_history() {
     drop(store);
     let connection = Connection::open(db.path()).unwrap();
     let version: u32 = connection.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
-    assert_eq!(version, 9);
+    assert_eq!(version, 10);
     let acks: i64 = connection.query_row("SELECT COUNT(*) FROM history_ack", [], |row| row.get(0)).unwrap();
     assert_eq!(acks, 0);
 }
@@ -402,7 +402,7 @@ fn upgrades_version_eight_without_losing_history() {
     assert_eq!(store.apply_verified(create()).unwrap(), Apply::Added);
     drop(store);
     let connection = Connection::open(db.path()).unwrap();
-    connection.execute_batch("DROP TABLE history_snapshot; PRAGMA user_version = 8;").unwrap();
+    connection.execute_batch("DROP TABLE compaction_plan; DROP TABLE history_snapshot; PRAGMA user_version = 8;").unwrap();
     drop(connection);
 
     let store = Store::open(db.path(), membership()).unwrap();
@@ -410,9 +410,29 @@ fn upgrades_version_eight_without_losing_history() {
     drop(store);
     let connection = Connection::open(db.path()).unwrap();
     let version: u32 = connection.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
-    assert_eq!(version, 9);
+    assert_eq!(version, 10);
     let snapshots: i64 = connection.query_row("SELECT COUNT(*) FROM history_snapshot", [], |row| row.get(0)).unwrap();
     assert_eq!(snapshots, 0);
+}
+
+#[test]
+fn upgrades_version_nine_without_losing_history() {
+    let db = Database::new();
+    let mut store = Store::open(db.path(), membership()).unwrap();
+    assert_eq!(store.apply_verified(create()).unwrap(), Apply::Added);
+    drop(store);
+    let connection = Connection::open(db.path()).unwrap();
+    connection.execute_batch("DROP TABLE compaction_plan; PRAGMA user_version = 9;").unwrap();
+    drop(connection);
+
+    let store = Store::open(db.path(), membership()).unwrap();
+    assert_eq!(store.replica().get(create().id), Some(&create()));
+    drop(store);
+    let connection = Connection::open(db.path()).unwrap();
+    let version: u32 = connection.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
+    assert_eq!(version, 10);
+    let plans: i64 = connection.query_row("SELECT COUNT(*) FROM compaction_plan", [], |row| row.get(0)).unwrap();
+    assert_eq!(plans, 0);
 }
 
 #[test]

@@ -111,6 +111,26 @@ pub struct CompactionReadiness {
     pub event_count: usize,
 }
 
+/// Durable evidence for one proposed pruning boundary. Keeping this record
+/// does not activate the snapshot or remove any journal entries.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct CompactionPlan {
+    pub version: u8,
+    pub share: [u8; 16],
+    pub generation: u64,
+    pub frontier: VersionVector,
+    pub checkpoint: ContentHash,
+    pub snapshot_digest: ContentHash,
+    pub journal_tip: i64,
+    pub acknowledgements: Vec<Vec<u8>>,
+    pub anchor_wire: Vec<u8>,
+    pub anchor_peer: PeerId,
+}
+
+impl CompactionPlan {
+    pub const VERSION: u8 = 1;
+}
+
 #[derive(Debug)]
 pub enum CompactionReadinessError {
     Files(ReadinessError),
@@ -118,9 +138,97 @@ pub enum CompactionReadinessError {
     Agreement(AgreementError),
     Recovery(RecoveryError),
     MissingSnapshot,
+    MissingPlan,
     MissingExternalAnchor,
     AnchorIsLocalPeer,
     ChangedDuringReview,
+}
+
+/// Save the exact proofs accepted by a full physical and cryptographic
+/// preflight. The host must hold its state lock through this call.
+pub fn seal_compaction_plan(
+    roster: &Roster,
+    store: &mut Store,
+    key: &SigningKey,
+    root: &Path,
+    contents: &BlobStore,
+    anchor_wire: &[u8],
+    anchor_peer: PeerId,
+) -> Result<CompactionPlan, CompactionReadinessError> {
+    let ready = verify_compaction_readiness(
+        roster, store, key, root, contents, anchor_wire, anchor_peer,
+    )?;
+    let acknowledgements = store.stored_history_acks()
+        .map_err(CompactionReadinessError::Store)?;
+    verify_checkpoint_agreement(
+        roster, acknowledgements.iter().map(Vec::as_slice),
+        &ready.frontier, ready.checkpoint,
+    ).map_err(CompactionReadinessError::Agreement)?;
+    let plan = CompactionPlan {
+        version: CompactionPlan::VERSION,
+        share: roster.membership().share,
+        generation: roster.membership().generation,
+        frontier: ready.frontier,
+        checkpoint: ready.checkpoint,
+        snapshot_digest: ready.snapshot_digest,
+        journal_tip: store.journal_tip().map_err(CompactionReadinessError::Store)?,
+        acknowledgements,
+        anchor_wire: anchor_wire.to_vec(),
+        anchor_peer,
+    };
+    store.persist_compaction_plan(&plan)
+        .map_err(CompactionReadinessError::Store)?;
+    Ok(plan)
+}
+
+/// Verify a saved proposal against all currently retained history. A changed
+/// journal, snapshot, roster, peer proof, or anchor invalidates the proposal.
+pub fn verify_sealed_compaction_plan(
+    roster: &Roster,
+    store: &mut Store,
+    local_peer: PeerId,
+) -> Result<Option<CompactionPlan>, CompactionReadinessError> {
+    let Some(plan) = store.stored_compaction_plan()
+        .map_err(CompactionReadinessError::Store)? else { return Ok(None) };
+    if plan.version != CompactionPlan::VERSION
+        || plan.share != roster.membership().share
+        || plan.generation != roster.membership().generation
+        || plan.journal_tip != store.journal_tip().map_err(CompactionReadinessError::Store)?
+    {
+        return Err(CompactionReadinessError::ChangedDuringReview);
+    }
+    if plan.anchor_peer == local_peer {
+        return Err(CompactionReadinessError::AnchorIsLocalPeer);
+    }
+    let snapshot = store.load_local_history_snapshot(roster)
+        .map_err(CompactionReadinessError::Store)?
+        .ok_or(CompactionReadinessError::MissingSnapshot)?;
+    if crate::sha256(&encode(&snapshot).map_err(CompactionReadinessError::Store)?)
+        != plan.snapshot_digest
+        || snapshot.replica.frontier != plan.frontier
+    {
+        return Err(CompactionReadinessError::ChangedDuringReview);
+    }
+    store.preview_compact_replay(roster)
+        .map_err(CompactionReadinessError::Store)?;
+    let (frontier, checkpoint) = local_history_candidate(roster, store)
+        .map_err(|error| CompactionReadinessError::Agreement(AgreementError::Candidate(error)))?;
+    if frontier != plan.frontier || checkpoint != plan.checkpoint {
+        return Err(CompactionReadinessError::ChangedDuringReview);
+    }
+    verify_checkpoint_agreement(
+        roster, plan.acknowledgements.iter().map(Vec::as_slice),
+        &plan.frontier, plan.checkpoint,
+    ).map_err(CompactionReadinessError::Agreement)?;
+    if store.stored_history_acks().map_err(CompactionReadinessError::Store)?
+        != plan.acknowledgements
+    {
+        return Err(CompactionReadinessError::ChangedDuringReview);
+    }
+    recovery::verify_anchor_at_frontier(
+        roster, store, &plan.anchor_wire, plan.anchor_peer,
+    ).map_err(CompactionReadinessError::Recovery)?;
+    Ok(Some(plan))
 }
 
 /// Read-only preflight for a future compact journal activation. Even a ready
@@ -565,6 +673,45 @@ mod tests {
         ).unwrap();
         assert_eq!(ready.frontier[&writer_id], 1);
         assert_eq!(ready.event_count, 1);
+        assert!(verify_sealed_compaction_plan(&roster, &mut first, writer_id).unwrap().is_none());
+        let plan = seal_compaction_plan(
+            &roster, &mut first, &writer, &root, &contents, &current_anchor, reader_id,
+        ).unwrap();
+        assert_eq!(plan.acknowledgements.len(), 2);
+        let mut reopened = Store::open(folder.path().join("first.db"), roster.membership().clone()).unwrap();
+        assert_eq!(verify_sealed_compaction_plan(&roster, &mut reopened, writer_id).unwrap(), Some(plan.clone()));
+        reopened.connection.execute(
+            "UPDATE compaction_plan SET payload = X'FF' WHERE id = 1", [],
+        ).unwrap();
+        assert!(matches!(
+            verify_sealed_compaction_plan(&roster, &mut reopened, writer_id),
+            Err(CompactionReadinessError::Store(StoreError::InvalidCompactionPlan))
+        ));
+        reopened.persist_compaction_plan(&plan).unwrap();
+        let mut wrong_anchor = plan.clone();
+        wrong_anchor.anchor_wire = stale_anchor.clone();
+        reopened.persist_compaction_plan(&wrong_anchor).unwrap();
+        assert!(matches!(
+            verify_sealed_compaction_plan(&roster, &mut reopened, writer_id),
+            Err(CompactionReadinessError::Recovery(RecoveryError::AnchorNotAtFrontier))
+        ));
+        wrong_anchor.anchor_wire = recovery::sign_anchor(&roster, &mut reopened, &writer).unwrap();
+        wrong_anchor.anchor_peer = writer_id;
+        reopened.persist_compaction_plan(&wrong_anchor).unwrap();
+        assert!(matches!(
+            verify_sealed_compaction_plan(&roster, &mut reopened, writer_id),
+            Err(CompactionReadinessError::AnchorIsLocalPeer)
+        ));
+        reopened.persist_compaction_plan(&plan).unwrap();
+        assert_eq!(verify_sealed_compaction_plan(&roster, &mut reopened, writer_id).unwrap(), Some(plan));
+        reopened.connection.execute_batch(
+            "CREATE TRIGGER reject_plan_update BEFORE UPDATE ON compaction_plan
+             BEGIN SELECT RAISE(ABORT, 'simulated interrupted write'); END;",
+        ).unwrap();
+        let intact = reopened.stored_compaction_plan().unwrap().unwrap();
+        assert!(matches!(reopened.persist_compaction_plan(&intact), Err(StoreError::Sql(_))));
+        assert_eq!(reopened.stored_compaction_plan().unwrap(), Some(intact));
+        reopened.connection.execute_batch("DROP TRIGGER reject_plan_update").unwrap();
         let witness = std::fs::read_dir(&witnesses).unwrap()
             .map(|entry| entry.unwrap().path())
             .find(|path| path.extension().is_some_and(|extension| extension == "witness"))
@@ -579,6 +726,21 @@ mod tests {
         assert!(matches!(
             verify_compaction_readiness(&roster, &mut first, &writer, &root, &contents, &current_anchor, reader_id),
             Err(CompactionReadinessError::Files(ReadinessError::RootDifferences(_)))
+        ));
+        let later = Event {
+            id: EventId { peer: writer_id, sequence: 2 },
+            context: [(writer_id, 1)].into(),
+            object: [135; 16],
+            change: Change::Create(Entry {
+                parent: None,
+                name: "later.tja".into(),
+                kind: EntryKind::File([136; 32]),
+            }),
+        };
+        roster.receive(&mut reopened, &roster.sign_event(&writer, &later).unwrap()).unwrap();
+        assert!(matches!(
+            verify_sealed_compaction_plan(&roster, &mut reopened, writer_id),
+            Err(CompactionReadinessError::ChangedDuringReview)
         ));
     }
 
