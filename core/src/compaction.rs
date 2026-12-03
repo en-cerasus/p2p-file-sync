@@ -146,6 +146,8 @@ pub fn verify_compaction_readiness(
     let snapshot = store.load_local_history_snapshot(roster)
         .map_err(CompactionReadinessError::Store)?
         .ok_or(CompactionReadinessError::MissingSnapshot)?;
+    store.preview_compact_replay(roster)
+        .map_err(CompactionReadinessError::Store)?;
     if snapshot.restore_replica(roster)
         .map_err(|_| CompactionReadinessError::ChangedDuringReview)?
         .clock() != &local.frontier
@@ -584,8 +586,12 @@ mod tests {
     #[test]
     fn saved_snapshot_survives_restart_and_rejects_stale_or_corrupt_draft() {
         let key = PeerSigningKey::from_bytes(&[101; 32]);
+        let reader = PeerSigningKey::from_bytes(&[107; 32]);
         let peer = key.verifying_key().to_bytes();
-        let roster = Roster::new([102; 16], 1, [(peer, Role::Writer)].into());
+        let roster = Roster::new(
+            [102; 16], 1,
+            [(peer, Role::Writer), (reader.verifying_key().to_bytes(), Role::Reader)].into(),
+        );
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("sync.db");
         let mut store = Store::open(&path, roster.membership().clone()).unwrap();
@@ -631,16 +637,30 @@ mod tests {
         let later = Event {
             id: EventId { peer, sequence: 2 },
             context: [(peer, 1)].into(),
-            object: [105; 16],
-            change: Change::Create(Entry {
-                parent: None,
-                name: "later.tja".into(),
-                kind: EntryKind::File([106; 32]),
-            }),
+            object: created.object,
+            change: Change::Revise {
+                base: created.id,
+                entry: Some(Entry {
+                    parent: None,
+                    name: "song.tja".into(),
+                    kind: EntryKind::File([106; 32]),
+                }),
+            },
         };
         roster
             .receive(&mut reopened, &roster.sign_event(&key, &later).unwrap())
             .unwrap();
+        reopened.confirm_verified(Confirmation {
+            generation: 1,
+            peer,
+            object: created.object,
+            successor: later.id,
+            sent_through: 2,
+        }).unwrap();
+        assert_eq!(
+            reopened.preview_compact_replay(&roster).unwrap(),
+            crate::store::CompactReplayPreview { prefix_events: 1, tail_events: 1 }
+        );
         assert!(matches!(
             reopened.load_local_history_snapshot(&roster),
             Err(StoreError::StaleHistorySnapshot)
@@ -674,6 +694,26 @@ mod tests {
             .load_local_history_snapshot(&roster)
             .unwrap()
             .is_some());
+        let mut forged = reopened.local_history_snapshot(&roster).unwrap();
+        for event in forged.replica.heads.iter_mut().chain(forged.replica.anchors.iter_mut()) {
+            if event.id == later.id {
+                if let Change::Revise { entry: Some(entry), .. } = &mut event.change {
+                    entry.name = "forged.tja".into();
+                }
+            }
+        }
+        forged.restore_replica(&roster).unwrap();
+        let forged_payload = encode(&forged).unwrap();
+        let forged_digest = crate::sha256(&forged_payload);
+        reopened.connection.execute(
+            "UPDATE history_snapshot SET digest = ?1, payload = ?2 WHERE id = 1",
+            rusqlite::params![forged_digest.as_slice(), forged_payload],
+        ).unwrap();
+        assert!(matches!(
+            reopened.preview_compact_replay(&roster),
+            Err(StoreError::InvalidHistorySnapshot)
+        ));
+        reopened.save_local_history_snapshot(&roster).unwrap();
         reopened
             .connection
             .execute(
@@ -683,6 +723,10 @@ mod tests {
             .unwrap();
         assert!(matches!(
             reopened.load_local_history_snapshot(&roster),
+            Err(StoreError::InvalidHistorySnapshot)
+        ));
+        assert!(matches!(
+            reopened.preview_compact_replay(&roster),
             Err(StoreError::InvalidHistorySnapshot)
         ));
         assert_eq!(reopened.replica().get(later.id), Some(&later));

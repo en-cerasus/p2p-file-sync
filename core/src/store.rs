@@ -89,6 +89,12 @@ pub struct Store {
     event_witness: Option<PathBuf>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CompactReplayPreview {
+    pub prefix_events: usize,
+    pub tail_events: usize,
+}
+
 impl Store {
     pub fn open(path: impl AsRef<Path>, membership: Membership) -> Result<Self, StoreError> {
         Self::open_internal(path.as_ref(), membership, None)
@@ -530,6 +536,105 @@ impl Store {
         }
         tx.commit()?;
         Ok(Some(snapshot))
+    }
+
+    /// Reconstruct a saved prefix from its compact snapshot, replay every
+    /// later journal record, and compare the result with full journal replay.
+    /// This reads only; the normal startup path and journal remain unchanged.
+    pub fn preview_compact_replay(
+        &mut self,
+        roster: &Roster,
+    ) -> Result<CompactReplayPreview, StoreError> {
+        if roster.membership() != &self.membership || self.index.baseline.is_some() {
+            return Err(StoreError::WrongMembership);
+        }
+        let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        self.index.refresh(&tx, &self.membership)?;
+        let (tip, digest, payload): (i64, Vec<u8>, Vec<u8>) = tx.query_row(
+            "SELECT journal_tip, digest, payload FROM history_snapshot WHERE id = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).optional()?.ok_or(StoreError::InvalidHistorySnapshot)?;
+        if tip < 0 || tip > self.index.offset
+            || payload.len() > MAX_SNAPSHOT_BYTES
+            || digest.as_slice() != crate::sha256(&payload)
+        {
+            return Err(StoreError::InvalidHistorySnapshot);
+        }
+        let snapshot: LocalHistorySnapshot =
+            decode(&payload).map_err(|_| StoreError::InvalidHistorySnapshot)?;
+        if encode(&snapshot)? != payload {
+            return Err(StoreError::InvalidHistorySnapshot);
+        }
+        let replica = snapshot.restore_replica(roster)
+            .map_err(|_| StoreError::InvalidHistorySnapshot)?;
+        let mut prefix = Index::default();
+        {
+            let mut query = tx.prepare(
+                "SELECT position, record FROM journal WHERE position <= ?1 ORDER BY position",
+            )?;
+            let rows = query.query_map([tip], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })?;
+            for row in rows {
+                let (position, bytes) = row?;
+                if prefix.offset.checked_add(1) != Some(position) {
+                    return Err(StoreError::InvalidHistorySnapshot);
+                }
+                prefix.record(decode(&bytes)?, &self.membership)?;
+                prefix.offset = position;
+            }
+        }
+        if prefix.offset != tip || prefix.replica.clock() != replica.clock() {
+            return Err(StoreError::InvalidHistorySnapshot);
+        }
+        for &id in &prefix.event_order {
+            let wire = prefix.signed_events.get(&id).ok_or(StoreError::InvalidHistorySnapshot)?;
+            if roster.verify_event(wire).ok().as_ref() != prefix.replica.get(id) {
+                return Err(StoreError::InvalidHistorySnapshot);
+            }
+        }
+        let references = snapshot.replica.references.iter().map(|event| event.id);
+        if ReplicaSnapshot::capture_with_references(&prefix.replica, references)
+            .map_err(|_| StoreError::InvalidHistorySnapshot)? != snapshot.replica
+        {
+            return Err(StoreError::InvalidHistorySnapshot);
+        }
+        let active = |index: &Index| {
+            let mut values: Vec<_> = index.protections.values()
+                .filter(|protection| protection.is_active(&index.replica))
+                .cloned().collect();
+            values.sort_unstable_by_key(|protection| {
+                (protection.object(), protection.successor(), protection.original())
+            });
+            values
+        };
+        if active(&prefix) != snapshot.protections {
+            return Err(StoreError::InvalidHistorySnapshot);
+        }
+        let mut compact = Index {
+            offset: tip,
+            replica,
+            protections: snapshot.protections.into_iter().map(|protection| {
+                ((protection.object(), protection.successor(), protection.original()), protection)
+            }).collect(),
+            baseline: Some((snapshot.replica.frontier, roster.clone())),
+            ..Index::default()
+        };
+        compact.refresh(&tx, &self.membership)?;
+        if compact.offset != self.index.offset
+            || ReplicaSnapshot::capture(&compact.replica) != ReplicaSnapshot::capture(&self.index.replica)
+            || active(&compact) != active(&self.index)
+            || compact.event_order.as_slice() != &self.index.event_order[prefix.event_order.len()..]
+        {
+            return Err(StoreError::InvalidHistorySnapshot);
+        }
+        let preview = CompactReplayPreview {
+            prefix_events: prefix.event_order.len(),
+            tail_events: compact.event_order.len(),
+        };
+        tx.commit()?;
+        Ok(preview)
     }
 
     pub(crate) fn begin_indexed_write(
