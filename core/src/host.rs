@@ -18,6 +18,7 @@ use serde::Serialize;
 use crate::{
     auth::{AuthError, PeerSigningKey, Role, Roster},
     blob::{Blob, BlobStore},
+    compaction::{self, AgreementError, ReadinessError},
     direct::{self, DirectError, PeerEndpoint},
     generation::{
         BaselineError, CheckpointDataError, GenerationBaseline, GenerationCheckpoint, GenerationTransition,
@@ -930,6 +931,31 @@ impl Sender {
         .map_err(HostError::Publish)
     }
 
+    /// Persist this writer's history proof only after source reconciliation,
+    /// verified local bodies, and a durable draft recovery snapshot.
+    pub fn acknowledge_history(&mut self, root: &Path) -> Result<(), HostError> {
+        let _lock = self.lock_state()?;
+        self.ensure_source_review_complete()?;
+        let root = self.validate_source_root(root)?;
+        let wire = compaction::sign_reconciled_history_ack(
+            &self.roster,
+            &mut self.store,
+            &self.signer,
+            &root,
+            &self.completed,
+        )
+        .map_err(HostError::HistoryReadiness)?;
+        self.store
+            .save_local_history_snapshot(&self.roster)
+            .map_err(HostError::Store)?;
+        self.store
+            .load_local_history_snapshot(&self.roster)
+            .map_err(HostError::Store)?
+            .ok_or(HostError::Configuration)?;
+        compaction::receive_history_ack(&self.roster, &mut self.store, &wire)
+            .map_err(HostError::HistoryAgreement)
+    }
+
     /// List locally issued, single-headed shared files whose exact source
     /// name is absent. A missing parent or inaccessible directory is not
     /// evidence of a deletion. The caller must still review each candidate.
@@ -1528,6 +1554,8 @@ pub enum HostError {
     CheckpointData(CheckpointDataError),
     CheckpointTooLarge,
     Baseline(BaselineError),
+    HistoryReadiness(ReadinessError),
+    HistoryAgreement(AgreementError),
     InactiveGeneration,
     RecoveryReviewRequired,
     #[cfg(target_os = "ios")]

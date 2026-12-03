@@ -2,7 +2,7 @@
 //! proofs does not authorize pruning until each peer has reconciled its local
 //! files and a restorable snapshot has been verified.
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, io, path::Path};
 
 use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
@@ -10,8 +10,11 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     auth::{AuthError, Roster},
+    blob::{Blob, BlobStore},
+    projection::Projection,
     replica::{ContentHash, PeerId, Replica, ReplicaSnapshot, SnapshotError, VersionVector},
     retention::Protection,
+    source_review,
     store::{encode, Store, StoreError},
 };
 
@@ -85,6 +88,90 @@ impl From<StoreError> for CandidateError {
     fn from(value: StoreError) -> Self {
         Self::Store(value)
     }
+}
+
+#[derive(Debug)]
+pub enum ReadinessError {
+    Candidate(CandidateError),
+    Store(StoreError),
+    Io(io::Error),
+    RootDifferences(Vec<Vec<String>>),
+    UnresolvedSharedState,
+    MissingContent(ContentHash, io::Error),
+    ChangedDuringReview,
+    Authentication(AuthError),
+}
+
+/// Sign only after the physical root matches every unambiguous shared head
+/// and all live, applied, or protected bodies are verified in the local cache.
+/// The host must still hold its state lock and check its recovery-review gate.
+pub fn sign_reconciled_history_ack(
+    roster: &Roster,
+    store: &mut Store,
+    key: &SigningKey,
+    root: &Path,
+    contents: &BlobStore,
+) -> Result<Vec<u8>, ReadinessError> {
+    let candidate = local_history_candidate(roster, store).map_err(ReadinessError::Candidate)?;
+    let projection = Projection::new(store.replica());
+    for object in store.replica().objects() {
+        if store.replica().has_conflict(object) {
+            return Err(ReadinessError::UnresolvedSharedState);
+        }
+        if store.replica().heads(object).next().is_some_and(|head| head.change.entry().is_some())
+            && projection.path(object).is_err()
+        {
+            return Err(ReadinessError::UnresolvedSharedState);
+        }
+    }
+    let differences =
+        source_review::candidates(root, store.replica()).map_err(ReadinessError::Io)?;
+    if !differences.is_empty() {
+        return Err(ReadinessError::RootDifferences(differences));
+    }
+    let retained = store
+        .retained_recovery_contents()
+        .map_err(ReadinessError::Store)?;
+    for hash in retained {
+        let file = contents
+            .open_candidate(hash)
+            .map_err(|error| ReadinessError::MissingContent(hash, error))?;
+        let metadata = file
+            .metadata()
+            .map_err(|error| ReadinessError::MissingContent(hash, error))?;
+        if !metadata.is_file() {
+            return Err(ReadinessError::MissingContent(
+                hash,
+                io::Error::new(io::ErrorKind::InvalidData, "content is not a file"),
+            ));
+        }
+        drop(file);
+        contents
+            .open_verified(Blob {
+                hash,
+                length: metadata.len(),
+            })
+            .map_err(|error| ReadinessError::MissingContent(hash, error))?;
+    }
+    let differences = source_review::candidates(root, store.replica()).map_err(ReadinessError::Io)?;
+    if !differences.is_empty() {
+        return Err(ReadinessError::RootDifferences(differences));
+    }
+    if local_history_candidate(roster, store).map_err(ReadinessError::Candidate)? != candidate {
+        return Err(ReadinessError::ChangedDuringReview);
+    }
+    let (frontier, checkpoint) = candidate;
+    let acknowledgement = HistoryAcknowledgement {
+        version: ACK_VERSION,
+        share: roster.membership().share,
+        generation: roster.membership().generation,
+        peer: key.verifying_key().to_bytes(),
+        frontier,
+        checkpoint,
+    };
+    roster
+        .sign_history_ack(key, &acknowledgement)
+        .map_err(ReadinessError::Authentication)
 }
 
 /// Hash the complete signed history at one durable local frontier. Equal
@@ -265,6 +352,83 @@ mod tests {
     use crate::replica::{Apply, Change, Entry, EntryKind, Event, EventId};
     use crate::retention::Confirmation;
     use crate::store::Store;
+
+    #[test]
+    fn history_ack_requires_reconciled_root_and_verified_content() {
+        let key = PeerSigningKey::from_bytes(&[121; 32]);
+        let other = PeerSigningKey::from_bytes(&[124; 32]);
+        let peer = key.verifying_key().to_bytes();
+        let other_peer = other.verifying_key().to_bytes();
+        let roster = Roster::new(
+            [122; 16],
+            1,
+            [(peer, Role::Writer), (other_peer, Role::Writer)].into(),
+        );
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path().join("source");
+        std::fs::create_dir(&root).unwrap();
+        let contents = BlobStore::open(folder.path().join("files")).unwrap();
+        let empty = BlobStore::open(folder.path().join("empty")).unwrap();
+        let bytes = b"reconciled chart";
+        let blob = Blob {
+            hash: crate::sha256(bytes),
+            length: bytes.len() as u64,
+        };
+        contents.put(blob, &bytes[..]).unwrap();
+        std::fs::write(root.join("song.tja"), bytes).unwrap();
+        let mut store =
+            Store::open(folder.path().join("sync.db"), roster.membership().clone()).unwrap();
+        let event = Event {
+            id: EventId { peer, sequence: 1 },
+            context: VersionVector::new(),
+            object: [123; 16],
+            change: Change::Create(Entry {
+                parent: None,
+                name: "song.tja".into(),
+                kind: EntryKind::File(blob.hash),
+            }),
+        };
+        roster
+            .receive(&mut store, &roster.sign_event(&key, &event).unwrap())
+            .unwrap();
+        let signed =
+            sign_reconciled_history_ack(&roster, &mut store, &key, &root, &contents).unwrap();
+        assert_eq!(
+            roster.verify_history_ack(&signed).unwrap().frontier[&peer],
+            1
+        );
+        assert!(
+            matches!(sign_reconciled_history_ack(&roster, &mut store, &key, &root, &empty),
+            Err(ReadinessError::MissingContent(hash, _)) if hash == blob.hash)
+        );
+        std::fs::write(root.join("song.tja"), b"locally edited").unwrap();
+        assert!(
+            matches!(sign_reconciled_history_ack(&roster, &mut store, &key, &root, &contents),
+            Err(ReadinessError::RootDifferences(paths)) if paths == [vec!["song.tja".to_string()]])
+        );
+        std::fs::remove_file(root.join("song.tja")).unwrap();
+        assert!(matches!(
+            sign_reconciled_history_ack(&roster, &mut store, &key, &root, &contents),
+            Err(ReadinessError::RootDifferences(_))
+        ));
+        let collision = Event {
+            id: EventId { peer: other_peer, sequence: 1 },
+            context: VersionVector::new(),
+            object: [125; 16],
+            change: Change::Create(Entry {
+                parent: None,
+                name: "song.tja".into(),
+                kind: EntryKind::File(blob.hash),
+            }),
+        };
+        roster
+            .receive(&mut store, &roster.sign_event(&other, &collision).unwrap())
+            .unwrap();
+        assert!(matches!(
+            sign_reconciled_history_ack(&roster, &mut store, &key, &root, &contents),
+            Err(ReadinessError::UnresolvedSharedState)
+        ));
+    }
 
     #[test]
     fn saved_snapshot_survives_restart_and_rejects_stale_or_corrupt_draft() {

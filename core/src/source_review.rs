@@ -562,15 +562,15 @@ fn visit(
     let mut names = std::collections::BTreeSet::new();
     for child in children {
         let kind = child.file_type()?;
-        if !kind.is_dir() && !kind.is_file() {
-            continue;
-        }
         let name = child
             .file_name()
             .into_string()
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid source name"))?;
         if recovery_name(&name) {
             continue;
+        }
+        if !kind.is_dir() && !kind.is_file() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "unsupported source item"));
         }
         let key = collision_key(&name)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid source name"))?;

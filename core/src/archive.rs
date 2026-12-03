@@ -102,7 +102,7 @@ pub struct ConflictVersion {
 }
 
 impl Store {
-    fn retained_recovery_contents(&self) -> Result<BTreeSet<ContentHash>, StoreError> {
+    pub(crate) fn retained_recovery_contents(&self) -> Result<BTreeSet<ContentHash>, StoreError> {
         let mut retained: BTreeSet<_> =
             self.active_protections().map(Protection::content).collect();
         retained.extend(self.replica().objects().flat_map(|object| {
