@@ -118,6 +118,7 @@ enum SyncCore {
         let history: [HistoryEntry]
         let historyBytes: UInt64
         let historyMissing: UInt64
+        let historyAckStatus: Int32
     }
 
     private struct PendingFile: Codable {
@@ -283,6 +284,32 @@ enum SyncCore {
         guard status == P2P_SYNC_OK else { throw CoreError.snapshotFailed(status) }
         guard let json = context.json else { throw CoreError.missingOriginalsReport }
         return (summary, try JSONDecoder().decode(SyncDetails.self, from: json))
+    }
+
+    private static func acknowledgeReceiverHistory(configuration: URL, state: URL,
+                                                   destination: URL) -> Int32 {
+        let config = Array(configuration.path.utf8)
+        let storage = Array(state.path.utf8)
+        let output = Array(destination.path.utf8)
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        var coordinationError: NSError?
+        var status: Int32 = 11
+        coordinator.coordinate(readingItemAt: destination, options: [],
+                               error: &coordinationError) { coordinated in
+            guard coordinated.standardizedFileURL == destination.standardizedFileURL else { return }
+            status = config.withUnsafeBufferPointer { configBytes in
+                storage.withUnsafeBufferPointer { stateBytes in
+                    output.withUnsafeBufferPointer { outputBytes in
+                        p2p_sync_receiver_acknowledge_history_v1(
+                            configBytes.baseAddress, configBytes.count,
+                            stateBytes.baseAddress, stateBytes.count,
+                            outputBytes.baseAddress, outputBytes.count
+                        )
+                    }
+                }
+            }
+        }
+        return coordinationError == nil ? status : 11
     }
 
     struct FileConflict: Decodable, Identifiable, Sendable {
@@ -1012,6 +1039,9 @@ enum SyncCore {
                                            destination: destination, cancellation: cancellation)
         let (snapshot, details) = try receiverSnapshot(configuration: configuration,
                                                        state: state, destination: destination)
+        let historyAckStatus = cancellation.isCancelled() ? 11 :
+            acknowledgeReceiverHistory(configuration: configuration, state: state,
+                                       destination: destination)
         let publishedLocally = recovered.updated + recovered.removed
         return PullSummary(
             eventsAdded: summary.sync.events_added, filesPublished: summary.sync.files_published,
@@ -1026,7 +1056,8 @@ enum SyncCore {
             conflicts: details.conflicts,
             history: details.history,
             historyBytes: details.history_bytes,
-            historyMissing: details.history_missing
+            historyMissing: details.history_missing,
+            historyAckStatus: historyAckStatus
         )
     }
 

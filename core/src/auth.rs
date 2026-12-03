@@ -27,6 +27,7 @@ pub enum Role {
 
 /// Roster established by the local trust layer, for one share generation.
 /// A peer ID is the byte encoding of its Ed25519 public key.
+#[derive(Clone)]
 pub struct Roster {
     membership: Membership,
     roles: BTreeMap<PeerId, Role>,

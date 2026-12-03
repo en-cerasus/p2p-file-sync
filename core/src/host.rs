@@ -1632,7 +1632,6 @@ pub struct PendingLocalFile {
     pub destination: Option<Vec<String>>,
 }
 
-#[cfg(target_os = "ios")]
 struct LocalReceiverLayout {
     roster: Roster,
     migration: Option<MigrationConfig>,
@@ -1645,7 +1644,6 @@ struct LocalReceiverLayout {
     witness: PathBuf,
 }
 
-#[cfg(target_os = "ios")]
 fn local_receiver_layout(
     configuration: &Path,
     state_root: &Path,
@@ -1679,7 +1677,6 @@ fn local_receiver_layout(
     })
 }
 
-#[cfg(target_os = "ios")]
 fn open_local_receiver(
     configuration: &Path,
     layout: LocalReceiverLayout,
@@ -1697,6 +1694,51 @@ fn open_local_receiver(
                            layout.recovery_anchor.as_ref(), layout.own_peer)?;
     store.refresh().map_err(HostError::Store)?;
     Ok((store, completed, layout.destination))
+}
+
+/// Sign a receiver proof after a completed pull and a physical destination
+/// review. The caller must serialize destination edits for this entire call.
+pub fn acknowledge_receiver_history(
+    configuration: &Path,
+    state_root: &Path,
+    destination: &Path,
+) -> Result<(), HostError> {
+    let layout = local_receiver_layout(configuration, state_root, destination)?;
+    if !layout.state.join("sync.db").is_file() {
+        return Err(HostError::Configuration);
+    }
+    let config: Config = serde_json::from_slice(&read_bounded(configuration, MAX_CONFIG_BYTES)?)
+        .map_err(|_| HostError::Configuration)?;
+    let key_path = config.event_key.ok_or(HostError::Configuration)?;
+    let material = read_bounded(
+        &configuration.parent().ok_or(HostError::Configuration)?.join(key_path),
+        32,
+    )?;
+    let seed = material.as_slice().try_into().map_err(|_| HostError::Configuration)?;
+    let signer = PeerSigningKey::from_bytes(seed);
+    if !layout.roster.is_reader(signer.verifying_key().as_bytes()) {
+        return Err(HostError::Configuration);
+    }
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(layout.state.join("history-ack.lock"))
+        .map_err(HostError::Io)?;
+    lock.lock().map_err(HostError::Io)?;
+    let roster = layout.roster.clone();
+    let (mut store, completed, root) = open_local_receiver(configuration, layout)?;
+    let wire = compaction::sign_reconciled_history_ack(
+        &roster, &mut store, &signer, &root, &completed,
+    )
+    .map_err(HostError::HistoryReadiness)?;
+    store.save_local_history_snapshot(&roster).map_err(HostError::Store)?;
+    store.load_local_history_snapshot(&roster)
+        .map_err(HostError::Store)?
+        .ok_or(HostError::Configuration)?;
+    compaction::receive_history_ack(&roster, &mut store, &wire)
+        .map_err(HostError::HistoryAgreement)
 }
 
 #[cfg(target_os = "ios")]

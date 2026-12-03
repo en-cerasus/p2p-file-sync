@@ -1,4 +1,7 @@
-use p2p_sync_core::host::{HostError, Sender};
+use p2p_sync_core::{
+    host::{pull_from_config, HostError, Sender},
+    p2p_sync_receiver_acknowledge_history_v1,
+};
 
 fn create_setup(setup: &std::path::Path, writers: &str) {
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_p2p-send"))
@@ -87,4 +90,61 @@ fn two_writers_exchange_issued_proofs_during_sync_and_separate_tls_session() {
             .unwrap();
         assert_eq!(count, 2);
     }
+}
+
+#[test]
+fn receiver_issues_proof_after_materialized_files_match_history() {
+    let root = tempfile::tempdir().unwrap();
+    let setup = root.path().join("setup");
+    create_setup(&setup, "1");
+    let source = root.path().join("source");
+    let destination = root.path().join("destination");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::create_dir(&destination).unwrap();
+    std::fs::write(source.join("song.tja"), b"verified chart").unwrap();
+    let config = setup.join("sender/server.json");
+    let mut sender = Sender::open(&config, &root.path().join("writer-state")).unwrap();
+    sender.refresh_tree(&source).unwrap();
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let direct = setup.join("receiver/direct.json");
+    let mut settings: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&direct).unwrap()).unwrap();
+    settings["address"] = listener.local_addr().unwrap().to_string().into();
+    std::fs::write(&direct, settings.to_string()).unwrap();
+    let state = root.path().join("reader-state");
+    std::thread::scope(|threads| {
+        let server = threads.spawn(|| sender.serve(listener.accept().unwrap().0).unwrap());
+        pull_from_config(&direct, &state, &destination).unwrap();
+        server.join().unwrap();
+    });
+    assert_eq!(std::fs::read(destination.join("song.tja")).unwrap(), b"verified chart");
+    let acknowledge = || {
+        let paths = [&direct, &state, &destination];
+        let bytes: Vec<_> = paths.iter().map(|path| path.to_str().unwrap().as_bytes()).collect();
+        unsafe {
+            p2p_sync_receiver_acknowledge_history_v1(
+                bytes[0].as_ptr(), bytes[0].len(),
+                bytes[1].as_ptr(), bytes[1].len(),
+                bytes[2].as_ptr(), bytes[2].len(),
+            )
+        }
+    };
+    assert_eq!(acknowledge(), 0);
+
+    let destination = destination.canonicalize().unwrap();
+    let destination_id: String = p2p_sync_core::sha256(destination.as_os_str().as_encoded_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let database = state.join(settings["share"].as_str().unwrap())
+        .join("1").join(destination_id).join("sync.db");
+    let connection = rusqlite::Connection::open(database).unwrap();
+    let count: i64 = connection
+        .query_row("SELECT COUNT(*) FROM history_ack", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 1);
+
+    std::fs::write(destination.join("song.tja"), b"local edit").unwrap();
+    assert_eq!(acknowledge(), 11);
 }

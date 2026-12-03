@@ -439,6 +439,38 @@ pub unsafe extern "C" fn p2p_sync_receiver_anchor_preflight_v1(
     }
 }
 
+/// Persist a receiver's signed history proof only when its destination and
+/// protected bodies match the complete local history. The caller serializes
+/// destination edits for this entire call.
+///
+/// # Safety
+/// Every pointer/length pair must remain readable UTF-8 for this call.
+#[no_mangle]
+pub unsafe extern "C" fn p2p_sync_receiver_acknowledge_history_v1(
+    config: *const u8, config_len: usize,
+    state: *const u8, state_len: usize,
+    destination: *const u8, destination_len: usize,
+) -> i32 {
+    let paths = [
+        (config, config_len), (state, state_len), (destination, destination_len),
+    ];
+    let Some(paths) = paths.map(|(path, len)| unsafe { borrowed_text(path, len, 32_768) })
+        .into_iter().collect::<Option<Vec<_>>>() else {
+        return INVALID_ARGUMENT;
+    };
+    match std::panic::catch_unwind(|| {
+        host::acknowledge_receiver_history(
+            std::path::Path::new(paths[0]),
+            std::path::Path::new(paths[1]),
+            std::path::Path::new(paths[2]),
+        ).map_err(host_error_code)
+    }) {
+        Ok(Ok(())) => OK,
+        Ok(Err(code)) => code,
+        Err(_) => 6,
+    }
+}
+
 /// Read a writer's current archive choices as a JSON array. Copy callback
 /// bytes before returning; this call must run off the UI thread.
 ///
@@ -1483,6 +1515,7 @@ fn host_error_code(error: host::HostError) -> i32 {
             recovery::RecoveryError::Behind(_) | recovery::RecoveryError::Diverged(_),
         ) => 8,
         host::HostError::RecoveryReviewRequired => 9,
+        host::HostError::HistoryReadiness(_) => 11,
         #[cfg(target_os = "ios")]
         host::HostError::Materialize(materialize::MaterializeError::Store(
             store::StoreError::RollbackDetected,

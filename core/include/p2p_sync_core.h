@@ -13,6 +13,7 @@ extern "C" {
 #define P2P_SYNC_INVALID_ARGUMENT 1
 #define P2P_SYNC_CANCELLED 7
 #define P2P_SYNC_ROLLBACK_DETECTED 8
+#define P2P_SYNC_HISTORY_NOT_READY 11
 
 uint32_t p2p_sync_abi_version(void);
 
@@ -113,6 +114,13 @@ int32_t p2p_sync_receiver_anchor_preflight_v1(const uint8_t *config, size_t conf
                                                const uint8_t *state, size_t state_len,
                                                const uint8_t *destination, size_t destination_len,
                                                p2p_sync_cancel_callback cancellation, void *context);
+
+/* Check the receiver's physical destination and protected bodies before
+   persisting its signed history proof. The caller serializes destination
+   edits throughout this call. Returns 11 when reconciliation is incomplete. */
+int32_t p2p_sync_receiver_acknowledge_history_v1(const uint8_t *config, size_t config_len,
+                                                  const uint8_t *state, size_t state_len,
+                                                  const uint8_t *destination, size_t destination_len);
 
 /* iOS receiver: list staged changes to existing files as JSON. Each item has
    object, kind (update/delete/move), source components, and optional
