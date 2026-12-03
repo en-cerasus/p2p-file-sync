@@ -280,6 +280,43 @@ pub fn verify_anchor_frontier_signature(
     Ok(())
 }
 
+/// A separately held anchor signed by the sending peer must be at least as
+/// recent as the compact baseline it offers. Equal-sequence digests are
+/// checked against the plan's already authenticated prefix states.
+pub fn verify_anchor_covers_compaction(
+    roster: &Roster,
+    wire: &[u8],
+    trusted_peer: PeerId,
+    states: &[PrefixHashState],
+    frontier: &VersionVector,
+) -> Result<(), RecoveryError> {
+    let anchor = parse_signed_anchor(roster, wire, trusted_peer)?;
+    if states.len() != frontier.len() {
+        return Err(RecoveryError::InvalidAnchor);
+    }
+    for state in states {
+        let expected = frontier.get(&state.peer).ok_or(RecoveryError::InvalidAnchor)?;
+        if *expected != state.sequence {
+            return Err(RecoveryError::InvalidAnchor);
+        }
+        let prefix = anchor.prefixes.iter().find(|prefix| prefix.peer == state.peer)
+            .ok_or(RecoveryError::StaleAnchor(EventId {
+                peer: state.peer, sequence: state.sequence,
+            }))?;
+        if prefix.sequence < state.sequence {
+            return Err(RecoveryError::StaleAnchor(EventId {
+                peer: state.peer, sequence: state.sequence,
+            }));
+        }
+        if prefix.sequence == state.sequence && prefix.digest != state.digest()? {
+            return Err(RecoveryError::Diverged(EventId {
+                peer: state.peer, sequence: state.sequence,
+            }));
+        }
+    }
+    Ok(())
+}
+
 /// A peer must retain every event it authored. Compare its signed current
 /// frontier with the history already held locally before accepting a pull.
 /// Other authors may legitimately be ahead or behind on either device.

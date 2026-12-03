@@ -96,6 +96,7 @@ fn run() -> Result<(), String> {
                 | "resume-tree-refresh"
                 | "archive-isolated-generation"
                 | "verify-isolated-archive"
+                | "archive-rejoin-state"
         )
     ) || (mode == Some("publish") && args.len() < 4)
         || (matches!(mode, Some("publish-tree" | "refresh-tree" | "acknowledge-history" | "compaction-readiness" | "seal-compaction-plan" | "verify-compaction-plan")) && args.len() != 4)
@@ -123,6 +124,7 @@ fn run() -> Result<(), String> {
         || (mode == Some("adopt-recovered-source-directory") && args.len() != 5)
         || (mode == Some("archive-isolated-generation") && args.len() != 7)
         || (mode == Some("verify-isolated-archive") && args.len() != 6)
+        || (mode == Some("archive-rejoin-state") && args.len() != 6)
         || (mode == Some("conflicts") && args.len() != 3)
         || (mode == Some("resolve") && args.len() < 5)
         || (mode == Some("history") && args.len() != 3)
@@ -140,7 +142,7 @@ fn run() -> Result<(), String> {
                 )
                 .replace(
                     "p2p-send catch-up <server.json> <state-dir> <direct.json>",
-                    "p2p-send catch-up <server.json> <state-dir> <direct.json>\n       p2p-send exchange-history-acks <server.json> <state-dir> <direct.json>",
+                    "p2p-send catch-up <server.json> <state-dir> <direct.json>\n       p2p-send exchange-history-acks <server.json> <state-dir> <direct.json>\n       p2p-send archive-rejoin-state <server.json> <state-dir> <direct.json> <folder> <new-output-dir>",
                 ),
         );
     }
@@ -220,6 +222,16 @@ fn run() -> Result<(), String> {
             Path::new(&args[1]), Path::new(&args[2]), Path::new(&args[3]),
         ).map_err(|error| format!("Could not recover from anchor: {error:?}"))?;
         println!("Recovered {added} signed event(s) and verified the trusted anchor.");
+        return Ok(());
+    }
+    if mode == Some("archive-rejoin-state") {
+        let report = Sender::archive_rejoin_from_peer(
+            Path::new(&args[1]), Path::new(&args[2]), Path::new(&args[3]),
+            Path::new(&args[4]), Path::new(&args[5]),
+        ).map_err(|error| format!("Could not archive old rejoin state: {error:?}"))?;
+        println!("Archived old database, {} cached file(s), {} witness file(s), and source differences.",
+            report.blobs.len(), report.witnesses.len());
+        println!("No active database or shared file was replaced.");
         return Ok(());
     }
     let mut sender = Sender::open(Path::new(&args[1]), Path::new(&args[2]))

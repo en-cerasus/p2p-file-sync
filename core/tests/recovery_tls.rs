@@ -4,7 +4,76 @@ use p2p_sync_core::{
     direct::DirectError,
     host::{pull_from_config, HostError, Sender},
     recovery::RecoveryError,
+    wire::WireError,
 };
+
+#[test]
+fn rejoin_archive_command_preserves_old_state_when_peer_has_no_compact_baseline() {
+    let root = tempfile::tempdir().unwrap();
+    let setup = root.path().join("setup");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_p2p-send"))
+        .arg("setup").arg(&setup)
+        .args(["127.0.0.1:8788", "127.0.0.1:8788", "1", "2"])
+        .output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let first_config = setup.join("sender/server.json");
+    let second_config = setup.join("writer-2/server.json");
+    let direct_config = setup.join("writer-2/direct.json");
+    let mut first_settings: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&first_config).unwrap()).unwrap();
+    first_settings["bind"] = "127.0.0.1:0".into();
+    std::fs::write(&first_config, first_settings.to_string()).unwrap();
+    let first_state = root.path().join("first-state");
+    let second_state = root.path().join("second-state");
+    Sender::open(&second_config, &second_state).unwrap();
+    let mut first = Sender::open(&first_config, &first_state).unwrap();
+    let source_file = root.path().join("song.tja");
+    std::fs::write(&source_file, b"remote chart").unwrap();
+    let first_peer = first.publish(&source_file).unwrap().peer;
+    let anchor = root.path().join("external-anchor.bin");
+    first.export_recovery_anchor(&anchor).unwrap();
+    let mut second_settings: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&second_config).unwrap()).unwrap();
+    let first_hex: String = first_peer.iter().map(|byte| format!("{byte:02x}")).collect();
+    second_settings["recovery_anchor"] = serde_json::json!({
+        "file": anchor, "peer": first_hex,
+    });
+    std::fs::write(&second_config, second_settings.to_string()).unwrap();
+    assert!(matches!(
+        Sender::open(&second_config, &second_state),
+        Err(HostError::Recovery(RecoveryError::Behind(_)))
+    ));
+    let mut direct: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&direct_config).unwrap()).unwrap();
+    let listener = first.bind().unwrap();
+    direct["address"] = listener.local_addr().unwrap().to_string().into();
+    direct["event_peer"] = first_hex.into();
+    direct.as_object_mut().unwrap().remove("fallback_peers");
+    std::fs::write(&direct_config, direct.to_string()).unwrap();
+    let share = second_settings["share"].as_str().unwrap();
+    let old_db = second_state.join(share).join("1/sync.db");
+    let original_db = std::fs::read(&old_db).unwrap();
+    let source = root.path().join("offline-source");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(source.join("offline.tja"), b"local unsent chart").unwrap();
+    let archive = root.path().join("new-archive");
+    std::thread::scope(|threads| {
+        let server = threads.spawn(|| {
+            let (socket, _) = listener.accept().unwrap();
+            first.serve(socket).unwrap();
+        });
+        assert!(matches!(
+            Sender::archive_rejoin_from_peer(
+                &second_config, &second_state, &direct_config, &source, &archive,
+            ),
+            Err(HostError::Direct(DirectError::Wire(WireError::UnavailableBaseline)))
+        ));
+        server.join().unwrap();
+    });
+    assert!(!archive.exists());
+    assert_eq!(std::fs::read(&old_db).unwrap(), original_db);
+    assert_eq!(std::fs::read(source.join("offline.tja")).unwrap(), b"local unsent chart");
+}
 
 #[test]
 fn archived_offline_edits_become_concurrent_with_remote_delete_and_edit() {

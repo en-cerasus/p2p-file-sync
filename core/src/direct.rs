@@ -316,7 +316,7 @@ pub fn fetch_rejoin_bundle(
     timeout: Duration,
     roster: &Roster,
     expected_owner: PeerId,
-    external_anchor_wire: &[u8],
+    owner_anchor_wire: &[u8],
     signer: &PeerSigningKey,
 ) -> Result<RejoinBundle, DirectError> {
     let (mut connection, history_capable) = connect(client, peer, timeout)?;
@@ -326,9 +326,16 @@ pub fn fetch_rejoin_bundle(
     if roster.membership().generation > 1 {
         prove_member(&mut connection, roster, signer).map_err(DirectError::Wire)?;
     }
-    let bundle = pull_rejoin_bundle(
-        &mut connection, roster, expected_owner, external_anchor_wire,
-    ).map_err(DirectError::Wire)?;
+    let bundle = match pull_rejoin_bundle(
+        &mut connection, roster, expected_owner, owner_anchor_wire,
+    ) {
+        Ok(bundle) => bundle,
+        Err(error @ WireError::UnavailableBaseline) => {
+            finish_session(&mut connection).map_err(DirectError::Wire)?;
+            return Err(DirectError::Wire(error));
+        }
+        Err(error) => return Err(DirectError::Wire(error)),
+    };
     finish_session(&mut connection).map_err(DirectError::Wire)?;
     Ok(bundle)
 }

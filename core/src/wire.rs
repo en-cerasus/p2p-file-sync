@@ -183,13 +183,13 @@ pub fn pull_recovery_anchor(
 }
 
 /// Fetch and authenticate a compact baseline without installing it or
-/// changing any local files. The anchor is supplied from a separate trust
-/// location and is not accepted merely because the sender included it.
+/// changing any local files. The owner's anchor is supplied from a separate
+/// trust location; the plan's other-peer witness is checked inside the bundle.
 pub fn pull_rejoin_bundle(
     stream: &mut (impl Read + Write),
     roster: &Roster,
     expected_owner: PeerId,
-    external_anchor_wire: &[u8],
+    owner_anchor_wire: &[u8],
 ) -> Result<RejoinBundle, WireError> {
     write_frame(stream, GET_REJOIN_BUNDLE, &[])?;
     let (kind, length) = read_header(stream)?;
@@ -203,8 +203,14 @@ pub fn pull_rejoin_bundle(
     if !trailing.is_empty() || postcard::to_allocvec(&bundle).ok().as_deref() != Some(&payload) {
         return Err(WireError::InvalidFrame);
     }
-    compaction::verify_rejoin_bundle(roster, &bundle, expected_owner, external_anchor_wire)
+    compaction::verify_rejoin_bundle(
+        roster, &bundle, expected_owner, &bundle.plan.anchor_wire,
+    )
         .map_err(|_| WireError::InvalidFrame)?;
+    recovery::verify_anchor_covers_compaction(
+        roster, owner_anchor_wire, expected_owner,
+        &bundle.plan.prefix_hash_states, &bundle.plan.frontier,
+    ).map_err(WireError::Recovery)?;
     Ok(bundle)
 }
 

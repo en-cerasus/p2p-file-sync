@@ -867,6 +867,7 @@ mod tests {
         let mut first = Store::open(folder.path().join("first.db"), roster.membership().clone()).unwrap();
         let mut second = Store::open(folder.path().join("second.db"), roster.membership().clone()).unwrap();
         let stale_anchor = recovery::sign_anchor(&roster, &mut second, &reader).unwrap();
+        let stale_owner_anchor = recovery::sign_anchor(&roster, &mut first, &writer).unwrap();
         let event = Event {
             id: EventId { peer: writer_id, sequence: 1 },
             context: VersionVector::new(),
@@ -1114,6 +1115,7 @@ mod tests {
             preview_rejoin(&roster, &mut diverged_prefix, &root, &bundle, writer_id, &current_anchor),
             Err(RejoinError::Recovery(RecoveryError::Diverged(_)))
         ));
+        let owner_anchor = recovery::sign_anchor(&roster, &mut first, &writer).unwrap();
         let request = [b"P2P1".as_slice(), &[23], &0_u32.to_be_bytes()].concat();
         let mut server_stream = SplitStream { input: Cursor::new(request.clone()), output: Vec::new() };
         assert_eq!(
@@ -1128,13 +1130,13 @@ mod tests {
         };
         assert_eq!(
             crate::wire::pull_rejoin_bundle(
-                &mut client_stream, &roster, writer_id, &current_anchor,
+                &mut client_stream, &roster, writer_id, &owner_anchor,
             ).unwrap(), bundle,
         );
         assert_eq!(client_stream.output, request);
         let mut stale_stream = SplitStream { input: Cursor::new(response), output: Vec::new() };
         assert!(crate::wire::pull_rejoin_bundle(
-            &mut stale_stream, &roster, writer_id, &stale_anchor,
+            &mut stale_stream, &roster, writer_id, &stale_owner_anchor,
         ).is_err());
         let mut unavailable_stream = SplitStream { input: Cursor::new(request), output: Vec::new() };
         crate::wire::ShareSession::default().serve_next(
@@ -1146,7 +1148,7 @@ mod tests {
         };
         assert!(matches!(
             crate::wire::pull_rejoin_bundle(
-                &mut unavailable_client, &roster, writer_id, &current_anchor,
+                &mut unavailable_client, &roster, writer_id, &owner_anchor,
             ),
             Err(crate::wire::WireError::UnavailableBaseline)
         ));

@@ -37,6 +37,7 @@ use crate::{
         store_file, PublishError, TreeSummary,
     },
     recovery::{self, RecoveryError},
+    rejoin::{self, RejoinStateArchiveError, RejoinStateArchiveReport},
     replica::{EntryKind, Event, EventId, PeerId, VersionVector},
     store::{Store, StoreError},
     sync::{Destination, FileResult},
@@ -382,6 +383,54 @@ impl Sender {
         drop(sender);
         Self::open(configuration, state_root)?;
         Ok(added)
+    }
+
+    /// Fetch a signed compact baseline from the pinned peer, then archive
+    /// the old database, cache, witnesses and source differences while the
+    /// host state lock is held. This never activates the incoming baseline.
+    pub fn archive_rejoin_from_peer(
+        configuration: &Path,
+        state_root: &Path,
+        peers: &Path,
+        source: &Path,
+        output: &Path,
+    ) -> Result<RejoinStateArchiveReport, HostError> {
+        let mut sender = Self::open_internal(configuration, state_root, true)?;
+        let (anchor_path, anchor_peer) = sender.recovery_anchor.as_ref()
+            .ok_or(HostError::Configuration)?;
+        let external_anchor = read_bounded(anchor_path, MAX_RECOVERY_ANCHOR_BYTES)?;
+        let peer_config: Config = serde_json::from_slice(&read_bounded(peers, MAX_CONFIG_BYTES)?)
+            .map_err(|_| HostError::Configuration)?;
+        let peer = peer_config.endpoints()?.into_iter().next()
+            .ok_or(HostError::Configuration)?;
+        let owner = peer.event_peer.ok_or(HostError::Configuration)?;
+        if owner != *anchor_peer {
+            return Err(HostError::Configuration);
+        }
+        let scope = build_roster(&peer_config.share, peer_config.generation, peer_config.members)?;
+        if scope.membership() != sender.roster.membership() || owner == sender.signer.verifying_key().to_bytes() {
+            return Err(HostError::Configuration);
+        }
+        let (roots, credentials) = read_credentials(
+            peers, &peer_config.ca_der, &peer_config.certificate_der, &peer_config.private_key_der,
+        )?;
+        let client = Client::with_baseline(
+            roots, credentials, sender.roster.membership().share,
+            sender.roster.membership().generation, sender.baseline_digest,
+        ).map_err(HostError::Tls)?;
+        let bundle = direct::fetch_rejoin_bundle(
+            &client, &peer, Duration::from_secs(15), &sender.roster, owner,
+            &external_anchor, &sender.signer,
+        ).map_err(HostError::Direct)?;
+        let _lock = sender.lock_state()?;
+        let source = sender.validate_source_root(source)?;
+        let share_root = sender.generation_marker.parent().ok_or(HostError::Configuration)?;
+        let generation_root = sender.write_lock.parent().ok_or(HostError::Configuration)?;
+        rejoin::archive_old_state(
+            &sender.roster, &mut sender.store, &source, share_root,
+            &generation_root.join("files"), output, &bundle, owner,
+            &bundle.plan.anchor_wire,
+        ).map_err(HostError::RejoinArchive)
     }
 
     fn lock_state(&self) -> Result<File, HostError> {
@@ -1695,6 +1744,7 @@ pub enum HostError {
     HistoryReadiness(ReadinessError),
     HistoryAgreement(AgreementError),
     CompactionReadiness(compaction::CompactionReadinessError),
+    RejoinArchive(RejoinStateArchiveError),
     InactiveGeneration,
     RecoveryReviewRequired,
     #[cfg(target_os = "ios")]
