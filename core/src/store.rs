@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     archive::{archives_on, record_archive},
     auth::Roster,
-    compaction::{self, CompactionPlan, LocalHistorySnapshot},
+    compaction::{self, CompactionPlan, LocalHistorySnapshot, RejoinBundle},
     generation::{CheckpointProtection, GenerationBaseline, GenerationCheckpoint},
     materialize::AppliedFile,
     replica::{
@@ -513,6 +513,29 @@ impl Store {
 
     pub(crate) fn authenticated_compaction_plan(&self) -> Option<&CompactionPlan> {
         self.pruned_plan.as_ref()
+    }
+
+    /// Export only a baseline that this Store opened with a verified plan and
+    /// external anchor. The receiver must independently verify the bundle and
+    /// keep its own filesystem and recovery state untouched until rejoin review.
+    pub fn export_rejoin_bundle(&self) -> Result<RejoinBundle, StoreError> {
+        let plan = self.pruned_plan.as_ref().ok_or(StoreError::InvalidCompactionPlan)?;
+        let (tip, digest, payload): (i64, Vec<u8>, Vec<u8>) = self.connection.query_row(
+            "SELECT journal_tip, digest, payload FROM history_snapshot WHERE id = 1",
+            [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).optional()?.ok_or(StoreError::InvalidHistorySnapshot)?;
+        if tip != plan.journal_tip || payload.len() > MAX_SNAPSHOT_BYTES
+            || digest.as_slice() != plan.snapshot_digest
+            || crate::sha256(&payload) != plan.snapshot_digest
+        {
+            return Err(StoreError::InvalidHistorySnapshot);
+        }
+        let snapshot: LocalHistorySnapshot =
+            decode(&payload).map_err(|_| StoreError::InvalidHistorySnapshot)?;
+        if postcard::to_allocvec(&snapshot)? != payload || snapshot.replica.frontier != plan.frontier {
+            return Err(StoreError::InvalidHistorySnapshot);
+        }
+        Ok(RejoinBundle { plan: plan.clone(), snapshot })
     }
 
     pub(crate) fn event_order(&self) -> &[EventId] {

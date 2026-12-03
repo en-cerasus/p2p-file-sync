@@ -130,6 +130,15 @@ pub struct CompactionPlan {
     pub seal_wire: Vec<u8>,
 }
 
+/// Metadata a lagging peer can inspect before reinitializing. The snapshot
+/// describes the sender's shared state; its local protections and file table
+/// must never be installed as the receiver's local recovery state.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct RejoinBundle {
+    pub plan: CompactionPlan,
+    pub snapshot: LocalHistorySnapshot,
+}
+
 impl CompactionPlan {
     pub const VERSION: u8 = 3;
 
@@ -337,6 +346,24 @@ pub fn verify_pruned_compaction_proof(
         roster, &plan.prefix_hash_states, external_anchor_wire, plan.anchor_peer, &plan.frontier,
     ).map_err(CompactionReadinessError::Recovery)?;
     Ok(())
+}
+
+/// Authenticate a prospective rejoin baseline without changing the local
+/// database or destination. The external anchor must be obtained separately.
+pub fn verify_rejoin_bundle(
+    roster: &Roster,
+    bundle: &RejoinBundle,
+    expected_owner: PeerId,
+    external_anchor_wire: &[u8],
+) -> Result<Replica, CompactionReadinessError> {
+    if bundle.plan.owner != expected_owner {
+        return Err(CompactionReadinessError::ChangedDuringReview);
+    }
+    verify_pruned_compaction_proof(
+        roster, &bundle.plan, &bundle.snapshot, expected_owner, external_anchor_wire,
+    )?;
+    bundle.snapshot.restore_replica(roster)
+        .map_err(|_| CompactionReadinessError::ChangedDuringReview)
 }
 
 /// Read-only preflight for a future compact journal activation. Even a ready
@@ -631,13 +658,29 @@ pub fn verify_checkpoint_agreement<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Cursor, Read, Write};
     use crate::archive::ArchivedFile;
     use crate::auth::{AuthError, PeerSigningKey, Role, Roster};
     use crate::blob::Blob;
+    use crate::catchup::{outgoing_page, receive_page, CatchupError};
     use crate::materialize::AppliedFile;
     use crate::replica::{Apply, Change, Entry, EntryKind, Event, EventId};
     use crate::retention::Confirmation;
     use crate::store::Store;
+
+    struct SplitStream {
+        input: Cursor<Vec<u8>>,
+        output: Vec<u8>,
+    }
+
+    impl Read for SplitStream {
+        fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> { self.input.read(bytes) }
+    }
+
+    impl Write for SplitStream {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> { self.output.write(bytes) }
+        fn flush(&mut self) -> io::Result<()> { Ok(()) }
+    }
 
     #[test]
     fn compact_trial_restarts_and_applies_new_signed_events_without_pruning() {
@@ -880,6 +923,51 @@ mod tests {
         let mut pruned = Store::open_pruned_verified(
             &pruned_path, &roster, writer_id, &current_anchor,
         ).unwrap();
+        assert!(matches!(first.export_rejoin_bundle(), Err(StoreError::InvalidCompactionPlan)));
+        let bundle = pruned.export_rejoin_bundle().unwrap();
+        let restored = verify_rejoin_bundle(&roster, &bundle, writer_id, &current_anchor).unwrap();
+        assert_eq!(ReplicaSnapshot::capture(&restored), ReplicaSnapshot::capture(first.replica()));
+        let request = [b"P2P1".as_slice(), &[23], &0_u32.to_be_bytes()].concat();
+        let mut server_stream = SplitStream { input: Cursor::new(request.clone()), output: Vec::new() };
+        assert_eq!(
+            crate::wire::ShareSession::default().serve_next(
+                &mut server_stream, &mut pruned, &contents, &roster,
+            ).unwrap(),
+            crate::wire::SessionProgress::Continue,
+        );
+        let response = server_stream.output;
+        let mut client_stream = SplitStream {
+            input: Cursor::new(response.clone()), output: Vec::new(),
+        };
+        assert_eq!(
+            crate::wire::pull_rejoin_bundle(
+                &mut client_stream, &roster, writer_id, &current_anchor,
+            ).unwrap(), bundle,
+        );
+        assert_eq!(client_stream.output, request);
+        let mut stale_stream = SplitStream { input: Cursor::new(response), output: Vec::new() };
+        assert!(crate::wire::pull_rejoin_bundle(
+            &mut stale_stream, &roster, writer_id, &stale_anchor,
+        ).is_err());
+        let mut unavailable_stream = SplitStream { input: Cursor::new(request), output: Vec::new() };
+        crate::wire::ShareSession::default().serve_next(
+            &mut unavailable_stream, &mut first, &contents, &roster,
+        ).unwrap();
+        assert_eq!(&unavailable_stream.output[..], &[b'P', b'2', b'P', b'1', 25, 0, 0, 0, 0]);
+        let mut unavailable_client = SplitStream {
+            input: Cursor::new(unavailable_stream.output), output: Vec::new(),
+        };
+        assert!(matches!(
+            crate::wire::pull_rejoin_bundle(
+                &mut unavailable_client, &roster, writer_id, &current_anchor,
+            ),
+            Err(crate::wire::WireError::UnavailableBaseline)
+        ));
+        assert!(verify_rejoin_bundle(&roster, &bundle, reader_id, &current_anchor).is_err());
+        assert!(verify_rejoin_bundle(&roster, &bundle, writer_id, &stale_anchor).is_err());
+        let mut altered_bundle = bundle.clone();
+        altered_bundle.snapshot.replica.heads[0].object = [140; 16];
+        assert!(verify_rejoin_bundle(&roster, &altered_bundle, writer_id, &current_anchor).is_err());
         assert_eq!(ReplicaSnapshot::capture(pruned.replica()), ReplicaSnapshot::capture(first.replica()));
         let pruned_witnesses = folder.path().join("pruned-witnesses");
         std::fs::create_dir(&pruned_witnesses).unwrap();
@@ -925,7 +1013,16 @@ mod tests {
             recovery::verify_remote_author(&roster, &mut pruned, &divergent_anchor, writer_id),
             Err(RecoveryError::Diverged(id)) if id == tail.id
         ));
-        roster.receive(&mut second, &tail_wire).unwrap();
+        assert!(matches!(
+            outgoing_page(&mut pruned, &VersionVector::new()),
+            Err(CatchupError::BeforeBaseline)
+        ));
+        let page = outgoing_page(&mut pruned, second.replica().clock()).unwrap();
+        assert_eq!(page.events, vec![tail_wire.as_slice()]);
+        assert!(!page.has_more);
+        let received = receive_page(&mut second, &roster, &page.events).unwrap();
+        assert_eq!(received.added, 1);
+        assert_eq!(received.deferred, 0);
         let next_anchor = recovery::sign_anchor(&roster, &mut second, &reader).unwrap();
         assert_eq!(
             recovery::sign_anchor(&roster, &mut pruned, &reader).unwrap(), next_anchor,

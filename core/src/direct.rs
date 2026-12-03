@@ -10,6 +10,7 @@ use rustls::pki_types::ServerName;
 use crate::{
     auth::{AuthError, PeerSigningKey, Roster},
     blob::BlobStore,
+    compaction::RejoinBundle,
     local_target::{open_root, NewFileTarget},
     materialize::FileTarget,
     projection::Projection,
@@ -20,7 +21,7 @@ use crate::{
     sync::{sync_cancellable, sync_serving_cache, Destination, FileResult, SyncError, SyncReport},
     tls::{CertificatePin, Client, Server, TlsError},
     wire::{
-        exchange_confirmations, exchange_history_acks, finish_session, pull_recovery_anchor, send_confirmation,
+        exchange_confirmations, exchange_history_acks, finish_session, pull_recovery_anchor, pull_rejoin_bundle, send_confirmation,
         challenge_member, prove_member, SessionProgress, ShareSession,
         WireError,
     },
@@ -305,6 +306,31 @@ pub fn fetch_recovery_anchor(
         .map_err(DirectError::Wire)?;
     finish_session(&mut connection).map_err(DirectError::Wire)?;
     Ok(anchor)
+}
+
+/// Retrieve a verified rejoin baseline over the existing pinned TLS session.
+/// The caller must stage and review local edits before any later activation.
+pub fn fetch_rejoin_bundle(
+    client: &Client,
+    peer: &PeerEndpoint,
+    timeout: Duration,
+    roster: &Roster,
+    expected_owner: PeerId,
+    external_anchor_wire: &[u8],
+    signer: &PeerSigningKey,
+) -> Result<RejoinBundle, DirectError> {
+    let (mut connection, history_capable) = connect(client, peer, timeout)?;
+    if !history_capable {
+        return Err(DirectError::Wire(WireError::InvalidFrame));
+    }
+    if roster.membership().generation > 1 {
+        prove_member(&mut connection, roster, signer).map_err(DirectError::Wire)?;
+    }
+    let bundle = pull_rejoin_bundle(
+        &mut connection, roster, expected_owner, external_anchor_wire,
+    ).map_err(DirectError::Wire)?;
+    finish_session(&mut connection).map_err(DirectError::Wire)?;
+    Ok(bundle)
 }
 
 fn confirm_applied(

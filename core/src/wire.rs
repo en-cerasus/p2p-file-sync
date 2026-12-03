@@ -7,7 +7,7 @@ use crate::{
         outgoing_page, receive_page, CatchupError, ReceiveReport, MAX_PAGE_BYTES, MAX_PAGE_EVENTS,
     },
     chunks::{Manifest, CHUNK_BYTES, MAX_CHUNKS},
-    compaction::{self, AgreementError, CandidateError},
+    compaction::{self, AgreementError, CandidateError, RejoinBundle},
     recovery::{self, RecoveryError},
     replica::{ContentHash, EntryKind, EventId, PeerId, VersionVector},
     store::Store,
@@ -36,6 +36,9 @@ const GET_HISTORY_ACK: u8 = 19;
 const HISTORY_ACK: u8 = 20;
 const SUBMIT_HISTORY_ACK: u8 = 21;
 const HISTORY_ACKED: u8 = 22;
+const GET_REJOIN_BUNDLE: u8 = 23;
+const REJOIN_BUNDLE: u8 = 24;
+const REJOIN_UNAVAILABLE: u8 = 25;
 const MAX_RECOVERY_ANCHOR_FRAME: usize = 1024 * 1024 + 512;
 const MAX_CONFIRMATION_FRAME: usize = 320;
 const CONFIRMATION_PAGE: usize = 128;
@@ -45,6 +48,7 @@ const MAX_MANIFEST_BYTES: usize = 8 + MAX_CHUNKS * 32;
 const MAX_FRONTIER_PEERS: usize = 1024;
 const FRONTIER_ENTRY_BYTES: usize = 40;
 const MAX_PAGE_FRAME: usize = MAX_PAGE_BYTES + MAX_PAGE_EVENTS * 4 + 1;
+const MAX_REJOIN_BUNDLE_FRAME: usize = 66 * 1024 * 1024;
 
 #[derive(Debug)]
 pub enum WireError {
@@ -58,6 +62,7 @@ pub enum WireError {
     NoProgress,
     UnavailableContent,
     BeforeBaseline,
+    UnavailableBaseline,
 }
 
 impl From<io::Error> for WireError {
@@ -175,6 +180,32 @@ pub fn pull_recovery_anchor(
         .map_err(|error| WireError::Recovery(RecoveryError::Auth(error)))?;
     recovery::authenticate_anchor(roster, wire, trusted_peer).map_err(WireError::Recovery)?;
     Ok(wire.to_vec())
+}
+
+/// Fetch and authenticate a compact baseline without installing it or
+/// changing any local files. The anchor is supplied from a separate trust
+/// location and is not accepted merely because the sender included it.
+pub fn pull_rejoin_bundle(
+    stream: &mut (impl Read + Write),
+    roster: &Roster,
+    expected_owner: PeerId,
+    external_anchor_wire: &[u8],
+) -> Result<RejoinBundle, WireError> {
+    write_frame(stream, GET_REJOIN_BUNDLE, &[])?;
+    let (kind, length) = read_header(stream)?;
+    let payload = match (kind, length) {
+        (REJOIN_BUNDLE, length) => read_body(stream, length, MAX_REJOIN_BUNDLE_FRAME)?,
+        (REJOIN_UNAVAILABLE, 0) => return Err(WireError::UnavailableBaseline),
+        _ => return Err(WireError::InvalidFrame),
+    };
+    let (bundle, trailing) = postcard::take_from_bytes::<RejoinBundle>(&payload)
+        .map_err(|_| WireError::InvalidFrame)?;
+    if !trailing.is_empty() || postcard::to_allocvec(&bundle).ok().as_deref() != Some(&payload) {
+        return Err(WireError::InvalidFrame);
+    }
+    compaction::verify_rejoin_bundle(roster, &bundle, expected_owner, external_anchor_wire)
+        .map_err(|_| WireError::InvalidFrame)?;
+    Ok(bundle)
 }
 
 /// Serve metadata for a version that the caller has authorized for this
@@ -346,6 +377,22 @@ impl ShareSession {
             PULL => {
                 let body = read_body(stream, length, MAX_FRONTIER_PEERS * FRONTIER_ENTRY_BYTES)?;
                 write_page(stream, store, &body)?;
+            }
+            GET_REJOIN_BUNDLE if length == 0 => {
+                match store.export_rejoin_bundle() {
+                    Ok(bundle) => {
+                        let payload = postcard::to_allocvec(&bundle)
+                            .map_err(|_| WireError::InvalidFrame)?;
+                        if payload.len() > MAX_REJOIN_BUNDLE_FRAME {
+                            return Err(WireError::InvalidFrame);
+                        }
+                        write_frame(stream, REJOIN_BUNDLE, &payload)?;
+                    }
+                    Err(crate::store::StoreError::InvalidCompactionPlan) => {
+                        write_frame(stream, REJOIN_UNAVAILABLE, &[])?;
+                    }
+                    Err(error) => return Err(CatchupError::Store(error).into()),
+                }
             }
             GET_MANIFEST => {
                 self.selected = None;
