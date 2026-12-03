@@ -84,6 +84,9 @@ pub struct ReplicaSnapshot {
     /// Each author's last event supplies the context needed to validate the
     /// first event following this frontier.
     pub anchors: Vec<Event>,
+    /// Local recovery metadata may still refer to an older event. Such
+    /// events remain addressable but do not participate in visible heads.
+    pub references: Vec<Event>,
     /// The last named entries behind a deletion head preserve old paths even
     /// if the events carrying those names are removed from the journal.
     pub deleted_names: Vec<DeletedName>,
@@ -101,7 +104,7 @@ pub enum SnapshotError {
 }
 
 impl ReplicaSnapshot {
-    pub const VERSION: u8 = 1;
+    pub const VERSION: u8 = 2;
 
     pub fn capture(replica: &Replica) -> Self {
         let mut heads: Vec<_> = replica
@@ -131,8 +134,31 @@ impl ReplicaSnapshot {
             frontier: replica.clock.clone(),
             heads,
             anchors,
+            references: Vec::new(),
             deleted_names: deleted_names.into_iter().collect(),
         }
+    }
+
+    pub fn capture_with_references(
+        replica: &Replica,
+        references: impl IntoIterator<Item = EventId>,
+    ) -> Result<Self, SnapshotError> {
+        let mut snapshot = Self::capture(replica);
+        let retained: BTreeSet<_> = snapshot
+            .heads
+            .iter()
+            .chain(&snapshot.anchors)
+            .map(|event| event.id)
+            .collect();
+        let mut extra = Vec::new();
+        for id in references.into_iter().collect::<BTreeSet<_>>() {
+            if retained.contains(&id) {
+                continue;
+            }
+            extra.push(replica.get(id).ok_or(SnapshotError::Invalid)?.clone());
+        }
+        snapshot.references = extra;
+        Ok(snapshot)
     }
 
     /// Restore the causal state at this floor. Authentication of the snapshot
@@ -172,6 +198,17 @@ impl ReplicaSnapshot {
             events.insert(head.id, head.clone());
             heads.entry(head.object).or_default().insert(head.id);
             history.entry(head.object).or_default().push(head.id);
+        }
+        let mut previous = None;
+        for reference in &self.references {
+            if previous.is_some_and(|id| id >= reference.id)
+                || !event_within_frontier(reference, &self.frontier)
+                || events.contains_key(&reference.id)
+            {
+                return Err(SnapshotError::Invalid);
+            }
+            previous = Some(reference.id);
+            events.insert(reference.id, reference.clone());
         }
         for ids in heads.values() {
             for id in ids {

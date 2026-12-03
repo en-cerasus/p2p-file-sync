@@ -119,6 +119,18 @@ fn snapshot_preserves_deletion_collision_conflict_and_future_causality() {
     }
 
     let snapshot = ReplicaSnapshot::capture(&original);
+    let with_reference = ReplicaSnapshot::capture_with_references(&original, [renamed.id]).unwrap();
+    assert_eq!(with_reference.references, vec![renamed.clone()]);
+    let referenced_restore = with_reference.restore().unwrap();
+    assert_eq!(referenced_restore.get(renamed.id), Some(&renamed));
+    assert_eq!(
+        referenced_restore
+            .heads(REMOVED)
+            .map(|head| head.id)
+            .collect::<Vec<_>>(),
+        vec![removed.id]
+    );
+    assert!(ReplicaSnapshot::capture_with_references(&original, [id(1, 99)]).is_err());
     let retained: std::collections::BTreeSet<_> = snapshot
         .heads
         .iter()

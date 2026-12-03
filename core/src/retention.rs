@@ -25,7 +25,7 @@ pub enum PeerState {
 
 /// One durable reference in the eventual blob store. Multiple replacements
 /// can protect the same content hash independently.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Protection {
     generation: u64,
     object: ObjectId,
@@ -36,6 +36,25 @@ pub struct Protection {
 }
 
 impl Protection {
+    pub(crate) fn valid_snapshot(
+        &self,
+        share_generation: u64,
+        members: &BTreeSet<PeerId>,
+        replica: &crate::replica::Replica,
+    ) -> bool {
+        self.generation == share_generation
+            && self.members.keys().copied().collect::<BTreeSet<_>>() == *members
+            && replica.get(self.original).is_some_and(|event| {
+                event.object == self.object
+                    && event.change.entry().is_some_and(|entry| {
+                        entry.kind == crate::replica::EntryKind::File(self.content)
+                    })
+            })
+            && replica
+                .get(self.successor)
+                .is_some_and(|event| event.object == self.object)
+    }
+
     pub fn new(
         generation: u64,
         object: ObjectId,

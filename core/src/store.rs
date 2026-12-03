@@ -12,11 +12,12 @@ use serde::{Deserialize, Serialize};
 use crate::{
     archive::{archives_on, record_archive},
     auth::Roster,
+    compaction::LocalHistorySnapshot,
     generation::{CheckpointProtection, GenerationBaseline, GenerationCheckpoint},
     materialize::AppliedFile,
     replica::{
         Apply, Change, ContentHash, EntryKind, Event, EventId, ObjectId, PeerId, Reject, Replica,
-        VersionVector,
+        ReplicaSnapshot, VersionVector,
     },
     retention::{Confirmation, Protection},
 };
@@ -42,6 +43,7 @@ pub enum StoreError {
     NonMember,
     InvalidConfirmation,
     InvalidHistoryAck,
+    PendingFileOperations,
     InvalidRecord,
     RollbackDetected,
     OversizedRecord,
@@ -391,6 +393,106 @@ impl Store {
             heads,
             protected,
             archives: archives_on(&tx, now)?,
+        })
+    }
+
+    /// Capture all causal events still referenced by local recovery tables
+    /// together with the compact live replica and active protection state.
+    /// Nothing is removed from the journal by this operation.
+    pub fn local_history_snapshot(
+        &mut self,
+        roster: &Roster,
+    ) -> Result<LocalHistorySnapshot, StoreError> {
+        if roster.membership() != &self.membership {
+            return Err(StoreError::WrongMembership);
+        }
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        self.index.refresh(&tx, &self.membership)?;
+        if self.index.baseline.is_some() {
+            return Err(StoreError::WrongBaseline);
+        }
+        for &id in &self.index.event_order {
+            let wire = self
+                .index
+                .signed_events
+                .get(&id)
+                .ok_or(StoreError::InvalidRecord)?;
+            if roster.verify_event(wire).ok().as_ref() != self.index.replica.get(id) {
+                return Err(StoreError::InvalidRecord);
+            }
+        }
+        let pending: bool =
+            tx.query_row("SELECT EXISTS (SELECT 1 FROM file_intent)", [], |row| {
+                row.get(0)
+            })?;
+        if pending {
+            return Err(StoreError::PendingFileOperations);
+        }
+        let replica = &self.index.replica;
+        let mut references = BTreeSet::new();
+        let mut protections: Vec<_> = self
+            .index
+            .protections
+            .values()
+            .filter(|protection| protection.is_active(replica))
+            .cloned()
+            .collect();
+        protections.sort_unstable_by_key(|protection| {
+            (
+                protection.object(),
+                protection.successor(),
+                protection.original(),
+            )
+        });
+        for protection in &protections {
+            references.insert(protection.original());
+            references.insert(protection.successor());
+        }
+        {
+            let mut query = tx.prepare("SELECT object, payload FROM file_archive")?;
+            let mut rows = query.query([])?;
+            while let Some(row) = rows.next()? {
+                let archive: crate::archive::ArchivedFile = decode(&decode_column(row, 1)?)?;
+                if row.get::<_, Vec<u8>>(0)? != archive.object
+                    || replica
+                        .get(archive.event)
+                        .is_none_or(|event| event.object != archive.object)
+                    || replica
+                        .get(archive.replaced_by)
+                        .is_none_or(|event| event.object != archive.object)
+                {
+                    return Err(StoreError::InvalidRecord);
+                }
+                references.insert(archive.event);
+                references.insert(archive.replaced_by);
+            }
+        }
+        {
+            let mut query = tx.prepare("SELECT object, payload FROM applied_file")?;
+            let mut rows = query.query([])?;
+            while let Some(row) = rows.next()? {
+                let applied: AppliedFile = decode(&decode_column(row, 1)?)?;
+                let object: Vec<u8> = row.get(0)?;
+                if replica
+                    .get(applied.event)
+                    .is_none_or(|event| event.object.as_slice() != object)
+                {
+                    return Err(StoreError::InvalidRecord);
+                }
+                references.insert(applied.event);
+            }
+        }
+        let compact = ReplicaSnapshot::capture_with_references(replica, references)
+            .map_err(|_| StoreError::InvalidRecord)?;
+        tx.commit()?;
+        Ok(LocalHistorySnapshot {
+            version: LocalHistorySnapshot::VERSION,
+            share: self.membership.share,
+            generation: self.membership.generation,
+            replica: compact,
+            protections,
         })
     }
 

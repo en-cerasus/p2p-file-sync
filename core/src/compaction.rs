@@ -10,13 +10,59 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     auth::{AuthError, Roster},
-    replica::{ContentHash, PeerId, ReplicaSnapshot, VersionVector},
+    replica::{ContentHash, PeerId, Replica, ReplicaSnapshot, SnapshotError, VersionVector},
+    retention::Protection,
     store::{encode, Store, StoreError},
 };
 
-pub const ACK_VERSION: u8 = 2;
+pub const ACK_VERSION: u8 = 3;
 pub const MAX_ACK_PEERS: usize = 1024;
 const CANDIDATE_DOMAIN: &[u8] = b"p2p-file-sync/history-candidate/v1\0";
+
+/// Local recovery state that can outlive the old event journal. Referenced
+/// events include protected originals and events named by local SQL tables.
+/// The local file and archive tables remain in the same database.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct LocalHistorySnapshot {
+    pub version: u8,
+    pub share: [u8; 16],
+    pub generation: u64,
+    pub replica: ReplicaSnapshot,
+    pub protections: Vec<Protection>,
+}
+
+impl LocalHistorySnapshot {
+    pub const VERSION: u8 = 1;
+
+    pub fn restore_replica(&self, roster: &Roster) -> Result<Replica, SnapshotError> {
+        if self.version != Self::VERSION
+            || self.share != roster.membership().share
+            || self.generation != roster.membership().generation
+        {
+            return Err(SnapshotError::Invalid);
+        }
+        let replica = self.replica.restore()?;
+        let mut previous = None;
+        for protection in &self.protections {
+            let key = (
+                protection.object(),
+                protection.successor(),
+                protection.original(),
+            );
+            if previous.is_some_and(|last| last >= key)
+                || !protection.valid_snapshot(
+                    self.generation,
+                    &roster.membership().members,
+                    &replica,
+                )
+            {
+                return Err(SnapshotError::Invalid);
+            }
+            previous = Some(key);
+        }
+        Ok(replica)
+    }
+}
 
 #[derive(Debug)]
 pub enum CandidateError {
@@ -212,9 +258,144 @@ pub fn verify_checkpoint_agreement<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::archive::ArchivedFile;
     use crate::auth::{AuthError, PeerSigningKey, Role, Roster};
+    use crate::blob::Blob;
+    use crate::materialize::AppliedFile;
     use crate::replica::{Apply, Change, Entry, EntryKind, Event, EventId};
+    use crate::retention::Confirmation;
     use crate::store::Store;
+
+    #[test]
+    fn local_snapshot_retains_protection_and_sql_references() {
+        let writer = PeerSigningKey::from_bytes(&[91; 32]);
+        let reader = PeerSigningKey::from_bytes(&[92; 32]);
+        let writer_id = writer.verifying_key().to_bytes();
+        let reader_id = reader.verifying_key().to_bytes();
+        let roster = Roster::new(
+            [93; 16],
+            1,
+            [(writer_id, Role::Writer), (reader_id, Role::Reader)].into(),
+        );
+        let folder = tempfile::tempdir().unwrap();
+        let mut store =
+            Store::open(folder.path().join("sync.db"), roster.membership().clone()).unwrap();
+        let original = Event {
+            id: EventId {
+                peer: writer_id,
+                sequence: 1,
+            },
+            context: VersionVector::new(),
+            object: [94; 16],
+            change: Change::Create(Entry {
+                parent: None,
+                name: "song.tja".into(),
+                kind: EntryKind::File([95; 32]),
+            }),
+        };
+        let successor = Event {
+            id: EventId {
+                peer: writer_id,
+                sequence: 2,
+            },
+            context: [(writer_id, 1)].into(),
+            object: original.object,
+            change: Change::Revise {
+                base: original.id,
+                entry: Some(Entry {
+                    parent: None,
+                    name: "song.tja".into(),
+                    kind: EntryKind::File([96; 32]),
+                }),
+            },
+        };
+        for event in [&original, &successor] {
+            roster
+                .receive(&mut store, &roster.sign_event(&writer, event).unwrap())
+                .unwrap();
+        }
+        let snapshot = store.local_history_snapshot(&roster).unwrap();
+        assert_eq!(snapshot.protections.len(), 1);
+        assert_eq!(snapshot.replica.references, vec![original.clone()]);
+        let replica = snapshot.restore_replica(&roster).unwrap();
+        assert_eq!(replica.get(original.id), Some(&original));
+        assert_eq!(
+            replica.heads(original.object).next().unwrap().id,
+            successor.id
+        );
+
+        for (peer, through) in [(writer_id, 2), (reader_id, 0)] {
+            store
+                .confirm_verified(Confirmation {
+                    generation: 1,
+                    peer,
+                    object: original.object,
+                    successor: successor.id,
+                    sent_through: through,
+                })
+                .unwrap();
+        }
+        let archive = ArchivedFile {
+            object: original.object,
+            event: original.id,
+            replaced_by: successor.id,
+            content: Blob {
+                hash: [95; 32],
+                length: 3,
+            },
+            path: Some(vec!["song.tja".into()]),
+            archived_at: 1,
+        };
+        store
+            .connection
+            .execute(
+                "INSERT INTO file_archive (object, recorded_at, payload) VALUES (?1, ?2, ?3)",
+                rusqlite::params![
+                    original.object.as_slice(),
+                    archive.archived_at,
+                    encode(&archive).unwrap()
+                ],
+            )
+            .unwrap();
+        let applied = AppliedFile {
+            event: original.id,
+            contents: Some(archive.content),
+            path: archive.path.clone(),
+        };
+        store
+            .connection
+            .execute(
+                "INSERT INTO applied_file (object, payload) VALUES (?1, ?2)",
+                rusqlite::params![original.object.as_slice(), encode(&applied).unwrap()],
+            )
+            .unwrap();
+        let snapshot = store.local_history_snapshot(&roster).unwrap();
+        assert!(snapshot.protections.is_empty());
+        assert_eq!(snapshot.replica.references, vec![original.clone()]);
+        snapshot.restore_replica(&roster).unwrap();
+        store
+            .connection
+            .execute("DELETE FROM file_archive", [])
+            .unwrap();
+        store
+            .connection
+            .execute("DELETE FROM applied_file", [])
+            .unwrap();
+        let snapshot = store.local_history_snapshot(&roster).unwrap();
+        assert!(snapshot.replica.references.is_empty());
+
+        store
+            .connection
+            .execute(
+                "INSERT INTO file_intent (object, payload) VALUES (?1, ?2)",
+                rusqlite::params![[97_u8; 16].as_slice(), [0_u8].as_slice()],
+            )
+            .unwrap();
+        assert!(matches!(
+            store.local_history_snapshot(&roster),
+            Err(StoreError::PendingFileOperations)
+        ));
+    }
 
     #[test]
     fn candidate_checks_signed_history_and_pending_operations() {
