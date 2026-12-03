@@ -264,6 +264,37 @@ pub fn verify_sealed_compaction_plan(
     Ok(Some(plan))
 }
 
+/// Exercise the full database transition on an isolated state directory.
+/// The host does not expose this while post-compaction peer catch-up remains
+/// incomplete. The caller must serialize state and source-folder edits.
+pub(crate) fn prune_verified_history(
+    roster: &Roster,
+    store: &mut Store,
+    key: &SigningKey,
+    root: &Path,
+    contents: &BlobStore,
+    anchor_wire: &[u8],
+    anchor_peer: PeerId,
+) -> Result<CompactionPlan, CompactionReadinessError> {
+    let ready = verify_compaction_readiness(
+        roster, store, key, root, contents, anchor_wire, anchor_peer,
+    )?;
+    let plan = verify_sealed_compaction_plan(
+        roster, store, key.verifying_key().to_bytes(),
+    )?.ok_or(CompactionReadinessError::MissingPlan)?;
+    if plan.anchor_wire != anchor_wire
+        || plan.anchor_peer != anchor_peer
+        || plan.frontier != ready.frontier
+        || plan.checkpoint != ready.checkpoint
+        || plan.snapshot_digest != ready.snapshot_digest
+    {
+        return Err(CompactionReadinessError::ChangedDuringReview);
+    }
+    store.prune_journal_with_plan(roster, &plan)
+        .map_err(CompactionReadinessError::Store)?;
+    Ok(plan)
+}
+
 /// Validate the cryptographic materials retained after a journal prefix is
 /// gone. The complete prefix and anchor digests must have matched before
 /// pruning; this check cannot reconstruct those deleted bytes.
@@ -744,6 +775,49 @@ mod tests {
             &roster, &mut first, &writer, &root, &contents, &current_anchor, reader_id,
         ).unwrap();
         assert_eq!(plan.acknowledgements.len(), 2);
+        let atomic_path = folder.path().join("atomic-prune.db");
+        std::fs::copy(folder.path().join("first.db"), &atomic_path).unwrap();
+        let atomic_witnesses = folder.path().join("atomic-witnesses");
+        std::fs::create_dir(&atomic_witnesses).unwrap();
+        for entry in std::fs::read_dir(&witnesses).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|extension| extension == "witness") {
+                std::fs::copy(&path, atomic_witnesses.join(path.file_name().unwrap())).unwrap();
+            }
+        }
+        let mut atomic = Store::open(&atomic_path, roster.membership().clone()).unwrap();
+        atomic.enable_event_witness(&atomic_witnesses).unwrap();
+        atomic.connection.execute_batch(
+            "CREATE TRIGGER reject_prune BEFORE DELETE ON journal
+             BEGIN SELECT RAISE(ABORT, 'simulated interruption'); END;",
+        ).unwrap();
+        assert!(matches!(
+            prune_verified_history(
+                &roster, &mut atomic, &writer, &root, &contents, &current_anchor, reader_id,
+            ),
+            Err(CompactionReadinessError::Store(StoreError::Sql(_)))
+        ));
+        assert_eq!(atomic.event_order(), &[event.id]);
+        assert!(Store::open(&atomic_path, roster.membership().clone()).is_ok());
+        atomic.connection.execute_batch("DROP TRIGGER reject_prune").unwrap();
+        assert_eq!(
+            prune_verified_history(
+                &roster, &mut atomic, &writer, &root, &contents, &current_anchor, reader_id,
+            ).unwrap(),
+            plan,
+        );
+        assert!(atomic.event_order().is_empty());
+        atomic.verify_event_witness().unwrap();
+        recovery::verify_anchor(&roster, &mut atomic, &current_anchor, reader_id).unwrap();
+        assert!(Store::open(&atomic_path, roster.membership().clone()).is_err());
+        drop(atomic);
+        let mut atomic = Store::open_pruned_verified(
+            &atomic_path, &roster, writer_id, &current_anchor,
+        ).unwrap();
+        atomic.enable_event_witness(&atomic_witnesses).unwrap();
+        atomic.verify_event_witness().unwrap();
+        assert_eq!(ReplicaSnapshot::capture(atomic.replica()), ReplicaSnapshot::capture(first.replica()));
+        drop(atomic);
         let pruned_path = folder.path().join("pruned-with-proof.db");
         std::fs::copy(folder.path().join("first.db"), &pruned_path).unwrap();
         rusqlite::Connection::open(&pruned_path).unwrap().execute(

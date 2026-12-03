@@ -851,6 +851,49 @@ impl Store {
         Ok((preview, compact))
     }
 
+    /// Atomically remove a reviewed journal prefix from an isolated store.
+    /// The caller must hold the host state lock and have just revalidated the
+    /// physical root, all-peer agreement, external anchor, and event witnesses.
+    /// This is kept internal until the host recovery path is complete.
+    pub(crate) fn prune_journal_with_plan(
+        &mut self,
+        roster: &Roster,
+        plan: &CompactionPlan,
+    ) -> Result<(), StoreError> {
+        if self.pruned || roster.membership() != &self.membership {
+            return Err(StoreError::InvalidCompactionPlan);
+        }
+        let (_, compact) = self.compact_replay_on(roster)?;
+        if compact.offset != plan.journal_tip || compact.replica.clock() != &plan.frontier {
+            return Err(StoreError::InvalidCompactionPlan);
+        }
+        let tx = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        self.index.refresh(&tx, &self.membership)?;
+        let saved: Option<(i64, Vec<u8>)> = tx.query_row(
+            "SELECT journal_tip, digest FROM history_snapshot WHERE id = 1",
+            [], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional()?;
+        let pending: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM file_intent)", [], |row| row.get(0),
+        )?;
+        if self.index.offset != plan.journal_tip
+            || self.index.replica.clock() != &plan.frontier
+            || pending
+            || saved.as_ref().is_none_or(|(tip, digest)| {
+                *tip != plan.journal_tip || digest.as_slice() != plan.snapshot_digest
+            })
+            || read_compaction_plan_on(&tx)?.as_ref() != Some(plan)
+        {
+            return Err(StoreError::InvalidCompactionPlan);
+        }
+        tx.execute("DELETE FROM journal WHERE position <= ?1", [plan.journal_tip])?;
+        tx.commit()?;
+        self.index = compact;
+        self.pruned = true;
+        self.pruned_plan = Some(plan.clone());
+        Ok(())
+    }
+
     pub(crate) fn begin_indexed_write(
         &mut self,
     ) -> Result<(rusqlite::Transaction<'_>, &Replica), StoreError> {
