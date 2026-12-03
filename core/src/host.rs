@@ -82,7 +82,7 @@ struct EndpointConfig {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct MigrationConfig {
+pub(crate) struct MigrationConfig {
     previous_server: PathBuf,
     administrator_public_key: PathBuf,
     bundle: PathBuf,
@@ -153,9 +153,9 @@ struct SenderConfig {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RecoveryAnchorConfig {
-    file: PathBuf,
-    peer: String,
+pub(crate) struct RecoveryAnchorConfig {
+    pub(crate) file: PathBuf,
+    pub(crate) peer: String,
 }
 
 fn verify_receiver_anchor(
@@ -282,6 +282,9 @@ impl Sender {
             &roster,
             config_directory,
             config.migration.as_ref(),
+            config.recovery_anchor.as_ref().map(|anchor| (
+                anchor, signer.verifying_key().to_bytes(), state_root,
+            )),
         )?;
         store
             .enable_event_witness(
@@ -1541,6 +1544,7 @@ impl Sender {
             &roster,
             config_directory,
             config.migration.as_ref(),
+            None,
         )?;
         if baseline_digest != self.baseline_digest {
             return Err(HostError::Configuration);
@@ -1764,15 +1768,18 @@ fn open_local_receiver(
     configuration: &Path,
     layout: LocalReceiverLayout,
 ) -> Result<(Store, BlobStore, PathBuf), HostError> {
+    let state_root = layout.share_root.parent().ok_or(HostError::Configuration)?;
     let completed = BlobStore::open(layout.state.join("files")).map_err(HostError::Io)?;
     let (mut store, digest) = open_host_store(
         &layout.state, &completed, &layout.roster,
         configuration.parent().ok_or(HostError::Configuration)?,
         layout.migration.as_ref(),
+        layout.recovery_anchor.as_ref().and_then(|anchor| {
+            layout.own_peer.map(|peer| (anchor, peer, state_root))
+        }),
     )?;
     check_generation(&layout.share_root.join("active-generation"), layout.generation, digest, false)?;
     store.enable_event_witness(layout.witness).map_err(HostError::Store)?;
-    let state_root = layout.share_root.parent().ok_or(HostError::Configuration)?;
     verify_receiver_anchor(configuration, state_root, &layout.roster, &mut store,
                            layout.recovery_anchor.as_ref(), layout.own_peer)?;
     store.refresh().map_err(HostError::Store)?;
@@ -1993,16 +2000,37 @@ fn activate_generation(
     }
 }
 
-fn open_host_store(
+pub(crate) fn open_host_store(
     state: &Path,
     completed: &BlobStore,
     roster: &Roster,
     configuration_directory: &Path,
     migration: Option<&MigrationConfig>,
+    pruned_anchor: Option<(&RecoveryAnchorConfig, PeerId, &Path)>,
 ) -> Result<(Store, Option<[u8; 32]>), HostError> {
     let database = state.join("sync.db");
     let Some(migration) = migration else {
-        let store = Store::open(database, roster.membership().clone()).map_err(HostError::Store)?;
+        let store = match Store::open(&database, roster.membership().clone()) {
+            Ok(store) => store,
+            Err(error @ (StoreError::InvalidHistorySnapshot | StoreError::InvalidRecord)) => {
+                let Some((anchor, local_peer, forbidden_root)) = pruned_anchor else {
+                    return Err(HostError::Store(error));
+                };
+                let trusted_peer = hex::<32>(&anchor.peer)?;
+                if trusted_peer == local_peer {
+                    return Err(HostError::Configuration);
+                }
+                let path = fs::canonicalize(configuration_directory.join(&anchor.file))
+                    .map_err(HostError::Io)?;
+                if path.starts_with(fs::canonicalize(forbidden_root).map_err(HostError::Io)?) {
+                    return Err(HostError::Configuration);
+                }
+                let wire = read_bounded(&path, MAX_RECOVERY_ANCHOR_BYTES)?;
+                Store::open_pruned_verified(&database, roster, local_peer, &wire)
+                    .map_err(HostError::Store)?
+            }
+            Err(error) => return Err(HostError::Store(error)),
+        };
         return Ok((store, None));
     };
     let previous = read_sender_roster(&configuration_directory.join(&migration.previous_server))?;
@@ -2255,7 +2283,7 @@ pub fn register_receiver_recovery_anchor(
     fs::create_dir_all(&root).map_err(HostError::Io)?;
     let completed = BlobStore::open(root.join("files")).map_err(HostError::Io)?;
     let (mut store, baseline_digest) = open_host_store(
-        &root, &completed, &roster, directory, config.migration.as_ref(),
+        &root, &completed, &roster, directory, config.migration.as_ref(), None,
     )?;
     check_generation(&share_root.join("active-generation"), config.generation, baseline_digest, false)?;
     store.enable_event_witness(witness).map_err(HostError::Store)?;
@@ -2349,7 +2377,7 @@ fn refresh_receiver_recovery_anchor_cancellable(
     let chunks = BlobStore::open(root.join("chunks")).map_err(HostError::Io)?;
     let completed = BlobStore::open(root.join("files")).map_err(HostError::Io)?;
     let (mut store, baseline_digest) = open_host_store(
-        &root, &completed, &roster, directory, config.migration.as_ref(),
+        &root, &completed, &roster, directory, config.migration.as_ref(), None,
     )?;
     check_generation(&share_root.join("active-generation"), config.generation, baseline_digest, false)?;
     store.enable_event_witness(witness).map_err(HostError::Store)?;
@@ -2416,7 +2444,7 @@ pub fn recover_receiver_from_anchor_cancellable(
     let chunks = BlobStore::open(root.join("chunks")).map_err(HostError::Io)?;
     let completed = BlobStore::open(root.join("files")).map_err(HostError::Io)?;
     let (mut store, baseline_digest) = open_host_store(
-        &root, &completed, &roster, directory, config.migration.as_ref(),
+        &root, &completed, &roster, directory, config.migration.as_ref(), None,
     )?;
     check_generation(&share_root.join("active-generation"), config.generation, baseline_digest, false)?;
     store.enable_event_witness(witness).map_err(HostError::Store)?;
@@ -2563,6 +2591,7 @@ pub(crate) fn pull_with_originals(
         &roster,
         configuration_directory,
         config.migration.as_ref(),
+        None,
     )?;
     store.enable_event_witness(witness).map_err(HostError::Store)?;
     verify_receiver_anchor(configuration, share_root.parent().ok_or(HostError::Configuration)?,

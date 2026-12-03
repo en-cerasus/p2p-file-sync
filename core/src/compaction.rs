@@ -818,6 +818,43 @@ mod tests {
         atomic.verify_event_witness().unwrap();
         assert_eq!(ReplicaSnapshot::capture(atomic.replica()), ReplicaSnapshot::capture(first.replica()));
         drop(atomic);
+        let host_state_root = folder.path().join("host-state");
+        let host_generation = host_state_root.join("generation");
+        std::fs::create_dir_all(&host_generation).unwrap();
+        std::fs::copy(&atomic_path, host_generation.join("sync.db")).unwrap();
+        std::fs::write(folder.path().join("anchor.bin"), &current_anchor).unwrap();
+        let anchor = crate::host::RecoveryAnchorConfig {
+            file: "anchor.bin".into(),
+            peer: reader_id.iter().map(|byte| format!("{byte:02x}"))
+                .collect::<String>(),
+        };
+        assert!(crate::host::open_host_store(
+            &host_generation, &contents, &roster, folder.path(), None, None,
+        ).is_err());
+        let (mut host_store, generation_digest) = crate::host::open_host_store(
+            &host_generation, &contents, &roster, folder.path(), None,
+            Some((&anchor, writer_id, &host_state_root)),
+        ).unwrap();
+        assert!(generation_digest.is_none());
+        host_store.enable_event_witness(&atomic_witnesses).unwrap();
+        recovery::verify_anchor(&roster, &mut host_store, &current_anchor, reader_id).unwrap();
+        assert_eq!(ReplicaSnapshot::capture(host_store.replica()), ReplicaSnapshot::capture(first.replica()));
+        drop(host_store);
+        std::fs::write(folder.path().join("anchor.bin"), &stale_anchor).unwrap();
+        assert!(crate::host::open_host_store(
+            &host_generation, &contents, &roster, folder.path(), None,
+            Some((&anchor, writer_id, &host_state_root)),
+        ).is_err());
+        std::fs::write(folder.path().join("anchor.bin"), &current_anchor).unwrap();
+        std::fs::write(host_state_root.join("inside-anchor.bin"), &current_anchor).unwrap();
+        let inside_anchor = crate::host::RecoveryAnchorConfig {
+            file: "host-state/inside-anchor.bin".into(),
+            peer: anchor.peer.clone(),
+        };
+        assert!(crate::host::open_host_store(
+            &host_generation, &contents, &roster, folder.path(), None,
+            Some((&inside_anchor, writer_id, &host_state_root)),
+        ).is_err());
         let pruned_path = folder.path().join("pruned-with-proof.db");
         std::fs::copy(folder.path().join("first.db"), &pruned_path).unwrap();
         rusqlite::Connection::open(&pruned_path).unwrap().execute(
