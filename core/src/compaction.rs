@@ -430,6 +430,7 @@ mod tests {
         let roster = Roster::new([202; 16], 1, [(peer, Role::Writer)].into());
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("sync.db");
+        let pruned_path = folder.path().join("pruned-trial.db");
         let first = Event {
             id: EventId { peer, sequence: 1 },
             context: VersionVector::new(),
@@ -440,11 +441,27 @@ mod tests {
                 kind: EntryKind::File([204; 32]),
             }),
         };
-        {
+        let digest = {
             let mut store = Store::open(&path, roster.membership().clone()).unwrap();
             roster.receive(&mut store, &roster.sign_event(&writer, &first).unwrap()).unwrap();
-            store.save_local_history_snapshot(&roster).unwrap();
-        }
+            store.save_local_history_snapshot(&roster).unwrap()
+        };
+        std::fs::copy(&path, &pruned_path).unwrap();
+        rusqlite::Connection::open(&pruned_path).unwrap()
+            .execute("DELETE FROM journal WHERE position <= 1", []).unwrap();
+        assert!(Store::open(&pruned_path, roster.membership().clone()).is_err());
+        assert!(Store::open_pruned_trial(
+            &pruned_path, &roster, [0; 32], [(peer, 1)].into(),
+        ).is_err());
+        assert!(Store::open_pruned_trial(
+            &pruned_path, &roster, digest, [(peer, 2)].into(),
+        ).is_err());
+        assert!(Store::open_pruned_trial(
+            &path, &roster, digest, [(peer, 1)].into(),
+        ).is_err());
+        let mut pruned = Store::open_pruned_trial(
+            &pruned_path, &roster, digest, [(peer, 1)].into(),
+        ).unwrap();
         let mut trial = Store::open_compact_trial(&path, &roster).unwrap();
         assert_eq!(trial.baseline_frontier().cloned(), Some([(peer, 1)].into()));
         assert!(trial.signed_event(first.id).is_none());
@@ -462,17 +479,24 @@ mod tests {
             },
         };
         roster.receive(&mut trial, &roster.sign_event(&writer, &second).unwrap()).unwrap();
+        roster.receive(&mut pruned, &roster.sign_event(&writer, &second).unwrap()).unwrap();
         assert_eq!(
             crate::projection::Projection::new(trial.replica()).path(first.object).unwrap(),
             vec!["renamed.tja"]
         );
         drop(trial);
+        drop(pruned);
         let full = Store::open(&path, roster.membership().clone()).unwrap();
         assert!(full.signed_event(first.id).is_some());
         assert_eq!(full.replica().get(second.id), Some(&second));
         let trial = Store::open_compact_trial(&path, &roster).unwrap();
         assert_eq!(ReplicaSnapshot::capture(trial.replica()), ReplicaSnapshot::capture(full.replica()));
         assert_eq!(trial.protections().collect::<Vec<_>>(), full.protections().collect::<Vec<_>>());
+        let pruned = Store::open_pruned_trial(
+            &pruned_path, &roster, digest, [(peer, 1)].into(),
+        ).unwrap();
+        assert_eq!(ReplicaSnapshot::capture(pruned.replica()), ReplicaSnapshot::capture(full.replica()));
+        assert_eq!(pruned.protections().collect::<Vec<_>>(), full.protections().collect::<Vec<_>>());
     }
 
     #[test]

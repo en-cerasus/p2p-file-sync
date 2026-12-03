@@ -97,7 +97,22 @@ pub struct CompactReplayPreview {
 
 impl Store {
     pub fn open(path: impl AsRef<Path>, membership: Membership) -> Result<Self, StoreError> {
-        Self::open_internal(path.as_ref(), membership, None)
+        Self::open_internal(path.as_ref(), membership, None, None)
+    }
+
+    /// Open an isolated trial database whose journal prefix has been removed.
+    /// `expected` must come from an independently verified compaction review;
+    /// this does not activate pruning in a host or persist that proof.
+    pub fn open_pruned_trial(
+        path: impl AsRef<Path>,
+        roster: &Roster,
+        expected_digest: ContentHash,
+        expected_frontier: VersionVector,
+    ) -> Result<Self, StoreError> {
+        Self::open_internal(
+            path.as_ref(), roster.membership().clone(), None,
+            Some((roster.clone(), expected_digest, expected_frontier)),
+        )
     }
 
     /// Exercise compact-baseline startup without changing the on-disk journal.
@@ -127,6 +142,7 @@ impl Store {
             path.as_ref(),
             roster.membership().clone(),
             Some((checkpoint, replica, roster, digest)),
+            None,
         )
     }
 
@@ -134,7 +150,9 @@ impl Store {
         path: &Path,
         membership: Membership,
         baseline: Option<(GenerationCheckpoint, Replica, Roster, ContentHash)>,
+        compact: Option<(Roster, ContentHash, VersionVector)>,
     ) -> Result<Self, StoreError> {
+        let pruned_trial = compact.is_some();
         let mut connection = Connection::open(path)?;
         connection.pragma_update(None, "synchronous", "FULL")?;
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -281,7 +299,56 @@ impl Store {
             (Some(_), None) => return Err(StoreError::WrongBaseline),
         }
 
+        if let Some((roster, expected_digest, expected_frontier)) = compact {
+            if index.baseline.is_some() || roster.membership() != &membership {
+                return Err(StoreError::WrongBaseline);
+            }
+            let (tip, digest, payload): (i64, Vec<u8>, Vec<u8>) = tx.query_row(
+                "SELECT journal_tip, digest, payload FROM history_snapshot WHERE id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            ).optional()?.ok_or(StoreError::InvalidHistorySnapshot)?;
+            if tip < 0 || payload.len() > MAX_SNAPSHOT_BYTES
+                || digest.as_slice() != expected_digest
+                || crate::sha256(&payload) != expected_digest
+            {
+                return Err(StoreError::InvalidHistorySnapshot);
+            }
+            let snapshot: LocalHistorySnapshot =
+                decode(&payload).map_err(|_| StoreError::InvalidHistorySnapshot)?;
+            if encode(&snapshot)? != payload || snapshot.replica.frontier != expected_frontier {
+                return Err(StoreError::InvalidHistorySnapshot);
+            }
+            let replica = snapshot.restore_replica(&roster)
+                .map_err(|_| StoreError::InvalidHistorySnapshot)?;
+            let prefix_present: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM journal WHERE position <= ?1)",
+                [tip], |row| row.get(0),
+            )?;
+            if prefix_present {
+                return Err(StoreError::InvalidHistorySnapshot);
+            }
+            index = Index {
+                offset: tip,
+                replica,
+                protections: snapshot.protections.into_iter().map(|protection| {
+                    ((protection.object(), protection.successor(), protection.original()), protection)
+                }).collect(),
+                baseline: Some((expected_frontier, roster)),
+                ..Index::default()
+            };
+        }
+
         index.refresh(&tx, &membership)?;
+        if !pruned_trial && index.baseline.is_none() {
+            let snapshot_tip: Option<i64> = tx.query_row(
+                "SELECT journal_tip FROM history_snapshot WHERE id = 1",
+                [], |row| row.get(0),
+            ).optional()?;
+            if snapshot_tip.is_some_and(|tip| tip > index.offset) {
+                return Err(StoreError::InvalidHistorySnapshot);
+            }
+        }
         tx.commit()?;
         Ok(Self {
             connection,
@@ -1255,11 +1322,19 @@ fn write_witness(directory: &Path, name: &str, wire: &[u8]) -> Result<(), StoreE
 }
 
 fn append(connection: &Connection, record: &Record) -> Result<i64, StoreError> {
-    connection.execute(
-        "INSERT INTO journal (record) VALUES (?1)",
-        params![encode(record)?],
+    // SQLite may reuse rowid 1 after the complete old prefix is pruned.
+    // The saved snapshot tip is a durable lower bound for future positions.
+    let last: i64 = connection.query_row(
+        "SELECT max(coalesce((SELECT max(position) FROM journal), 0),
+                    coalesce((SELECT journal_tip FROM history_snapshot WHERE id = 1), 0))",
+        [], |row| row.get(0),
     )?;
-    Ok(connection.last_insert_rowid())
+    let position = last.checked_add(1).ok_or(StoreError::InvalidRecord)?;
+    connection.execute(
+        "INSERT INTO journal (position, record) VALUES (?1, ?2)",
+        params![position, encode(record)?],
+    )?;
+    Ok(position)
 }
 
 pub(crate) fn encode(value: &impl Serialize) -> Result<Vec<u8>, StoreError> {
