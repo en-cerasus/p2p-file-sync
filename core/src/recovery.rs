@@ -91,8 +91,20 @@ pub fn verify_anchor(
     if store.membership() != roster.membership() {
         return Err(RecoveryError::WrongScope);
     }
-    let anchor = parse_signed_anchor(roster, wire, trusted_peer)?;
     store.refresh()?;
+    if let Some(plan) = store.authenticated_compaction_plan() {
+        if plan.anchor_peer != trusted_peer || plan.anchor_wire != wire {
+            return Err(RecoveryError::InvalidAnchor);
+        }
+        verify_anchor_frontier_signature(roster, wire, trusted_peer, &plan.frontier)?;
+        if let Some((&peer, &sequence)) = plan.frontier.iter().find(|(peer, sequence)| {
+            store.replica().clock().get(*peer).copied().unwrap_or(0) < **sequence
+        }) {
+            return Err(RecoveryError::Behind(EventId { peer, sequence }));
+        }
+        return Ok(());
+    }
+    let anchor = parse_signed_anchor(roster, wire, trusted_peer)?;
     for prefix in anchor.prefixes {
         let id = EventId {
             peer: prefix.peer,

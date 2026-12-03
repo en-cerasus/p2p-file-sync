@@ -769,6 +769,11 @@ mod tests {
         }
         pruned.enable_event_witness(&pruned_witnesses).unwrap();
         pruned.verify_event_witness().unwrap();
+        recovery::verify_anchor(&roster, &mut pruned, &current_anchor, reader_id).unwrap();
+        assert!(matches!(
+            recovery::verify_anchor(&roster, &mut pruned, &stale_anchor, reader_id),
+            Err(RecoveryError::InvalidAnchor)
+        ));
         std::fs::write(pruned_witnesses.join("unexpected.witness"), b"invalid").unwrap();
         assert!(matches!(pruned.verify_event_witness(), Err(StoreError::RollbackDetected)));
         std::fs::remove_file(pruned_witnesses.join("unexpected.witness")).unwrap();
@@ -802,6 +807,7 @@ mod tests {
         pruned.enable_event_witness(&pruned_witnesses).unwrap();
         pruned.verify_event_witness().unwrap();
         assert_eq!(pruned.replica().get(tail.id), Some(&tail));
+        recovery::verify_anchor(&roster, &mut pruned, &current_anchor, reader_id).unwrap();
         drop(pruned);
         let forged_path = folder.path().join("forged-pruned.db");
         std::fs::copy(&pruned_path, &forged_path).unwrap();

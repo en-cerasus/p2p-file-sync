@@ -89,6 +89,7 @@ pub struct Store {
     index: Index,
     event_witness: Option<PathBuf>,
     pruned: bool,
+    pruned_plan: Option<CompactionPlan>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -149,12 +150,13 @@ impl Store {
             roster, &plan, &snapshot, local_peer, external_anchor_wire,
         ).map_err(|_| StoreError::InvalidCompactionPlan)?;
         drop(connection);
-        let store = Self::open_pruned_trial(
+        let mut store = Self::open_pruned_trial(
             path, roster, plan.snapshot_digest, plan.frontier.clone(),
         )?;
         if store.stored_compaction_plan()?.as_ref() != Some(&plan) {
             return Err(StoreError::InvalidCompactionPlan);
         }
+        store.pruned_plan = Some(plan);
         Ok(store)
     }
 
@@ -409,6 +411,7 @@ impl Store {
             index,
             event_witness: None,
             pruned: pruned_trial,
+            pruned_plan: None,
         })
     }
 
@@ -506,6 +509,10 @@ impl Store {
 
     pub(crate) fn membership(&self) -> &Membership {
         &self.membership
+    }
+
+    pub(crate) fn authenticated_compaction_plan(&self) -> Option<&CompactionPlan> {
+        self.pruned_plan.as_ref()
     }
 
     pub(crate) fn event_order(&self) -> &[EventId] {
