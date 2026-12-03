@@ -126,11 +126,12 @@ pub struct CompactionPlan {
     pub acknowledgements: Vec<Vec<u8>>,
     pub anchor_wire: Vec<u8>,
     pub anchor_peer: PeerId,
+    pub prefix_hash_states: Vec<recovery::PrefixHashState>,
     pub seal_wire: Vec<u8>,
 }
 
 impl CompactionPlan {
-    pub const VERSION: u8 = 2;
+    pub const VERSION: u8 = 3;
 
     fn unsigned_digest(&self) -> Result<ContentHash, StoreError> {
         let mut unsigned = self.clone();
@@ -203,6 +204,8 @@ pub fn seal_compaction_plan(
         acknowledgements,
         anchor_wire: anchor_wire.to_vec(),
         anchor_peer,
+        prefix_hash_states: recovery::prefix_hash_states(store, roster)
+            .map_err(CompactionReadinessError::Recovery)?,
         seal_wire: Vec::new(),
     };
     let mut plan = plan;
@@ -261,6 +264,11 @@ pub fn verify_sealed_compaction_plan(
     recovery::verify_anchor_at_frontier(
         roster, store, &plan.anchor_wire, plan.anchor_peer,
     ).map_err(CompactionReadinessError::Recovery)?;
+    if recovery::prefix_hash_states(store, roster)
+        .map_err(CompactionReadinessError::Recovery)? != plan.prefix_hash_states
+    {
+        return Err(CompactionReadinessError::ChangedDuringReview);
+    }
     Ok(Some(plan))
 }
 
@@ -324,6 +332,9 @@ pub fn verify_pruned_compaction_proof(
     ).map_err(CompactionReadinessError::Agreement)?;
     recovery::verify_anchor_frontier_signature(
         roster, external_anchor_wire, plan.anchor_peer, &plan.frontier,
+    ).map_err(CompactionReadinessError::Recovery)?;
+    recovery::verify_compaction_hash_states(
+        roster, &plan.prefix_hash_states, external_anchor_wire, plan.anchor_peer, &plan.frontier,
     ).map_err(CompactionReadinessError::Recovery)?;
     Ok(())
 }
@@ -901,6 +912,30 @@ mod tests {
         };
         let tail_wire = roster.sign_event(&writer, &tail).unwrap();
         roster.receive(&mut pruned, &tail_wire).unwrap();
+        let mut divergent = Store::open(
+            folder.path().join("divergent.db"), roster.membership().clone(),
+        ).unwrap();
+        roster.receive(&mut divergent, &wire).unwrap();
+        let mut other_tail = tail.clone();
+        other_tail.object = [139; 16];
+        let other_wire = roster.sign_event(&writer, &other_tail).unwrap();
+        roster.receive(&mut divergent, &other_wire).unwrap();
+        let divergent_anchor = recovery::sign_anchor(&roster, &mut divergent, &writer).unwrap();
+        assert!(matches!(
+            recovery::verify_remote_author(&roster, &mut pruned, &divergent_anchor, writer_id),
+            Err(RecoveryError::Diverged(id)) if id == tail.id
+        ));
+        roster.receive(&mut second, &tail_wire).unwrap();
+        let next_anchor = recovery::sign_anchor(&roster, &mut second, &reader).unwrap();
+        assert_eq!(
+            recovery::sign_anchor(&roster, &mut pruned, &reader).unwrap(), next_anchor,
+        );
+        recovery::verify_anchor(&roster, &mut pruned, &next_anchor, reader_id).unwrap();
+        recovery::verify_anchor_advance(
+            &roster, &mut pruned, &current_anchor, &next_anchor, reader_id,
+        ).unwrap();
+        let writer_anchor = recovery::sign_anchor(&roster, &mut second, &writer).unwrap();
+        recovery::verify_remote_author(&roster, &mut pruned, &writer_anchor, writer_id).unwrap();
         pruned.verify_event_witness().unwrap();
         let tail_name = format!(
             "{}.witness",

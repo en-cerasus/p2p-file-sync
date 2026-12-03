@@ -9,7 +9,7 @@ name = "p2p_sync_core"
 crate-type = ["rlib", "staticlib", "cdylib"]
 
 [dependencies]
-sha2 = "0.10.9"
+sha2 = { version = "0.10.9", features = ["compress"] }
 rusqlite = { version = "0.40.1", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 postcard = { version = "1", default-features = false, features = ["alloc"] }

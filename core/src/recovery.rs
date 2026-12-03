@@ -5,7 +5,7 @@
 
 use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use sha2::{compress256, digest::generic_array::GenericArray};
 
 use crate::{
     auth::{AuthError, Roster},
@@ -14,6 +14,101 @@ use crate::{
 };
 
 const HASH_DOMAIN: &[u8] = b"p2p-file-sync/recovery-prefix/v1\0";
+const SHA256_IV: [u32; 8] = [
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+];
+
+/// Signed in the compaction plan so a prefix digest can continue after its
+/// event wires have been removed from the local journal.
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+pub struct PrefixHashState {
+    pub peer: PeerId,
+    pub sequence: u64,
+    words: [u32; 8],
+    pending: Vec<u8>,
+    length: u64,
+}
+
+impl PrefixHashState {
+    fn new(roster: &Roster, peer: PeerId) -> Result<Self, RecoveryError> {
+        let mut result = Self {
+            peer,
+            sequence: 0,
+            words: SHA256_IV,
+            pending: Vec::new(),
+            length: 0,
+        };
+        result.update(HASH_DOMAIN)?;
+        result.update(&roster.membership().share)?;
+        result.update(&roster.membership().generation.to_be_bytes())?;
+        result.update(&peer)?;
+        Ok(result)
+    }
+
+    fn valid(&self) -> bool {
+        self.pending.len() < 64
+            && self.length % 64 == self.pending.len() as u64
+            && self.length <= u64::MAX / 8
+    }
+
+    fn update(&mut self, input: &[u8]) -> Result<(), RecoveryError> {
+        if !self.valid() {
+            return Err(RecoveryError::InvalidAnchor);
+        }
+        self.length = self
+            .length
+            .checked_add(input.len() as u64)
+            .filter(|length| *length <= u64::MAX / 8)
+            .ok_or(RecoveryError::InvalidAnchor)?;
+        let mut remaining = input;
+        if !self.pending.is_empty() {
+            let take = remaining.len().min(64 - self.pending.len());
+            self.pending.extend_from_slice(&remaining[..take]);
+            remaining = &remaining[take..];
+            if self.pending.len() == 64 {
+                compress256(
+                    &mut self.words,
+                    &[GenericArray::clone_from_slice(&self.pending)],
+                );
+                self.pending.clear();
+            }
+        }
+        for block in remaining.chunks_exact(64) {
+            compress256(&mut self.words, &[GenericArray::clone_from_slice(block)]);
+        }
+        self.pending
+            .extend_from_slice(remaining.chunks_exact(64).remainder());
+        Ok(())
+    }
+
+    fn append_event(&mut self, wire: &[u8]) -> Result<(), RecoveryError> {
+        self.update(&(wire.len() as u64).to_be_bytes())?;
+        self.update(wire)?;
+        self.sequence = self
+            .sequence
+            .checked_add(1)
+            .ok_or(RecoveryError::InvalidAnchor)?;
+        Ok(())
+    }
+
+    fn digest(&self) -> Result<[u8; 32], RecoveryError> {
+        if !self.valid() {
+            return Err(RecoveryError::InvalidAnchor);
+        }
+        let mut copy = self.clone();
+        let bit_length = self.length * 8;
+        copy.update(&[0x80])?;
+        let zeros = (56 + 64 - copy.pending.len()) % 64;
+        copy.update(&vec![0; zeros])?;
+        copy.update(&bit_length.to_be_bytes())?;
+        debug_assert!(copy.pending.is_empty());
+        let mut result = [0; 32];
+        for (chunk, word) in result.chunks_exact_mut(4).zip(copy.words) {
+            chunk.copy_from_slice(&word.to_be_bytes());
+        }
+        Ok(result)
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 struct Prefix {
@@ -92,19 +187,25 @@ pub fn verify_anchor(
         return Err(RecoveryError::WrongScope);
     }
     store.refresh()?;
+    let anchor = parse_signed_anchor(roster, wire, trusted_peer)?;
     if let Some(plan) = store.authenticated_compaction_plan() {
-        if plan.anchor_peer != trusted_peer || plan.anchor_wire != wire {
+        if plan.anchor_peer != trusted_peer {
             return Err(RecoveryError::InvalidAnchor);
         }
-        verify_anchor_frontier_signature(roster, wire, trusted_peer, &plan.frontier)?;
-        if let Some((&peer, &sequence)) = plan.frontier.iter().find(|(peer, sequence)| {
-            store.replica().clock().get(*peer).copied().unwrap_or(0) < **sequence
-        }) {
-            return Err(RecoveryError::Behind(EventId { peer, sequence }));
+        if plan.anchor_wire == wire {
+            return Ok(());
         }
-        return Ok(());
+        for (&peer, &sequence) in &plan.frontier {
+            if anchor
+                .prefixes
+                .iter()
+                .find(|prefix| prefix.peer == peer)
+                .is_none_or(|prefix| prefix.sequence < sequence)
+            {
+                return Err(RecoveryError::InvalidAnchor);
+            }
+        }
     }
-    let anchor = parse_signed_anchor(roster, wire, trusted_peer)?;
     for prefix in anchor.prefixes {
         let id = EventId {
             peer: prefix.peer,
@@ -139,9 +240,10 @@ pub fn verify_anchor_at_frontier(
     let anchor = parse_signed_anchor(roster, wire, trusted_peer)?;
     let frontier = store.replica().clock();
     if anchor.prefixes.len() != frontier.len()
-        || anchor.prefixes.iter().any(|prefix| {
-            frontier.get(&prefix.peer) != Some(&prefix.sequence)
-        })
+        || anchor
+            .prefixes
+            .iter()
+            .any(|prefix| frontier.get(&prefix.peer) != Some(&prefix.sequence))
     {
         return Err(RecoveryError::AnchorNotAtFrontier);
     }
@@ -168,9 +270,10 @@ pub fn verify_anchor_frontier_signature(
 ) -> Result<(), RecoveryError> {
     let anchor = parse_signed_anchor(roster, wire, trusted_peer)?;
     if anchor.prefixes.len() != frontier.len()
-        || anchor.prefixes.iter().any(|prefix| {
-            frontier.get(&prefix.peer) != Some(&prefix.sequence)
-        })
+        || anchor
+            .prefixes
+            .iter()
+            .any(|prefix| frontier.get(&prefix.peer) != Some(&prefix.sequence))
     {
         return Err(RecoveryError::AnchorNotAtFrontier);
     }
@@ -191,14 +294,26 @@ pub fn verify_remote_author(
     }
     let anchor = parse_signed_anchor(roster, wire, trusted_peer)?;
     store.refresh()?;
-    let local = store.replica().clock().get(&trusted_peer).copied().unwrap_or(0);
-    let remote = anchor.prefixes.iter().find(|prefix| prefix.peer == trusted_peer);
+    let local = store
+        .replica()
+        .clock()
+        .get(&trusted_peer)
+        .copied()
+        .unwrap_or(0);
+    let remote = anchor
+        .prefixes
+        .iter()
+        .find(|prefix| prefix.peer == trusted_peer);
     let remote_sequence = remote.map_or(0, |prefix| prefix.sequence);
-    let id = EventId { peer: trusted_peer, sequence: local };
+    let id = EventId {
+        peer: trusted_peer,
+        sequence: local,
+    };
     if remote_sequence < local {
         return Err(RecoveryError::RemoteBehind(id));
     }
-    if local != 0 && remote_sequence == local
+    if local != 0
+        && remote_sequence == local
         && prefix_digest(store, roster, trusted_peer, local)? != remote.unwrap().digest
     {
         return Err(RecoveryError::Diverged(id));
@@ -264,12 +379,41 @@ fn prefix_digest(
     peer: PeerId,
     sequence: u64,
 ) -> Result<[u8; 32], RecoveryError> {
-    let mut hash = Sha256::new();
-    hash.update(HASH_DOMAIN);
-    hash.update(roster.membership().share);
-    hash.update(roster.membership().generation.to_be_bytes());
-    hash.update(peer);
-    for number in 1..=sequence {
+    prefix_hash_state(store, roster, peer, sequence)?.digest()
+}
+
+pub(crate) fn prefix_hash_state(
+    store: &Store,
+    roster: &Roster,
+    peer: PeerId,
+    sequence: u64,
+) -> Result<PrefixHashState, RecoveryError> {
+    let (mut hash, start) = if let Some(plan) = store.authenticated_compaction_plan() {
+        if let Some(saved) = plan
+            .prefix_hash_states
+            .iter()
+            .find(|state| state.peer == peer)
+        {
+            if sequence < saved.sequence {
+                return Err(RecoveryError::InvalidAnchor);
+            }
+            if sequence == saved.sequence {
+                return Ok(saved.clone());
+            }
+            (
+                saved.clone(),
+                saved
+                    .sequence
+                    .checked_add(1)
+                    .ok_or(RecoveryError::InvalidAnchor)?,
+            )
+        } else {
+            (PrefixHashState::new(roster, peer)?, 1)
+        }
+    } else {
+        (PrefixHashState::new(roster, peer)?, 1)
+    };
+    for number in start..=sequence {
         let id = EventId {
             peer,
             sequence: number,
@@ -277,8 +421,69 @@ fn prefix_digest(
         let wire = store
             .signed_event(id)
             .ok_or(RecoveryError::MissingSignedEvent(id))?;
-        hash.update((wire.len() as u64).to_be_bytes());
-        hash.update(wire);
+        hash.append_event(wire)?;
     }
-    Ok(hash.finalize().into())
+    Ok(hash)
+}
+
+pub(crate) fn prefix_hash_states(
+    store: &Store,
+    roster: &Roster,
+) -> Result<Vec<PrefixHashState>, RecoveryError> {
+    store
+        .replica()
+        .clock()
+        .iter()
+        .map(|(&peer, &sequence)| prefix_hash_state(store, roster, peer, sequence))
+        .collect()
+}
+
+pub(crate) fn verify_compaction_hash_states(
+    roster: &Roster,
+    states: &[PrefixHashState],
+    wire: &[u8],
+    trusted_peer: PeerId,
+    frontier: &VersionVector,
+) -> Result<(), RecoveryError> {
+    let anchor = parse_signed_anchor(roster, wire, trusted_peer)?;
+    if states.len() != frontier.len() || anchor.prefixes.len() != states.len() {
+        return Err(RecoveryError::InvalidAnchor);
+    }
+    for (state, prefix) in states.iter().zip(anchor.prefixes.iter()) {
+        if state.peer != prefix.peer
+            || state.sequence != prefix.sequence
+            || frontier.get(&state.peer) != Some(&state.sequence)
+            || state.digest()? != prefix.digest
+        {
+            return Err(RecoveryError::InvalidAnchor);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod hash_tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+
+    #[test]
+    fn resumable_sha256_matches_library_across_block_boundaries() {
+        for size in [0, 1, 55, 56, 63, 64, 65, 127, 128, 129, 4097] {
+            let bytes: Vec<_> = (0..size).map(|index| (index * 37 % 251) as u8).collect();
+            let mut hash = PrefixHashState {
+                peer: [0; 32],
+                sequence: 0,
+                words: SHA256_IV,
+                pending: Vec::new(),
+                length: 0,
+            };
+            for chunk in bytes.chunks(17) {
+                hash.update(chunk).unwrap();
+            }
+            assert_eq!(
+                hash.digest().unwrap().as_slice(),
+                Sha256::digest(&bytes).as_slice()
+            );
+        }
+    }
 }
