@@ -834,6 +834,11 @@ impl Sender {
     }
 
     fn check_generation(&self) -> Result<(), HostError> {
+        if self.generation_marker.parent().ok_or(HostError::Configuration)?
+            .join("rejoin-switch.json").try_exists().map_err(HostError::Io)?
+        {
+            return Err(HostError::RejoinIncomplete);
+        }
         check_generation(
             &self.generation_marker,
             self.roster.membership().generation,

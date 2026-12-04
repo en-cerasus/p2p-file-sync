@@ -248,6 +248,7 @@ fn lagging_writer_archives_old_state_from_pruned_peer_over_tls() {
     let switch_marker = first_state.join(&share).join("rejoin-switch.json");
     std::fs::write(&switch_marker, b"in progress").unwrap();
     assert!(matches!(Sender::open(&first_config, &first_state), Err(HostError::RejoinIncomplete)));
+    assert!(matches!(first.acknowledge_history(&first_source), Err(HostError::RejoinIncomplete)));
     std::fs::remove_file(switch_marker).unwrap();
 }
 
