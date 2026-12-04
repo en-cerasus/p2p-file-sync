@@ -8,6 +8,145 @@ use p2p_sync_core::{
 };
 
 #[test]
+fn lagging_writer_archives_old_state_from_pruned_peer_over_tls() {
+    let root = tempfile::tempdir().unwrap();
+    let setup = root.path().join("setup");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_p2p-send"))
+        .arg("setup").arg(&setup)
+        .args(["127.0.0.1:8788", "127.0.0.1:8788", "1", "2"])
+        .output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let first_config = setup.join("sender/server.json");
+    let second_config = setup.join("writer-2/server.json");
+    let direct_config = setup.join("writer-2/direct.json");
+    let mut first_settings: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&first_config).unwrap()).unwrap();
+    first_settings["bind"] = "127.0.0.1:0".into();
+    std::fs::write(&first_config, first_settings.to_string()).unwrap();
+    let first_state = root.path().join("first-state");
+    let second_state = root.path().join("second-state");
+    let lagging_state = root.path().join("lagging-state");
+    drop(Sender::open(&second_config, &lagging_state).unwrap());
+    let mut first = Sender::open(&first_config, &first_state).unwrap();
+    let mut second = Sender::open(&second_config, &second_state).unwrap();
+    let first_source = root.path().join("first-source");
+    let second_source = root.path().join("second-source");
+    let lagging_source = root.path().join("lagging-source");
+    for path in [&first_source, &second_source, &lagging_source] {
+        std::fs::create_dir(path).unwrap();
+    }
+    std::fs::write(first_source.join("song.tja"), b"signed chart").unwrap();
+    let first_peer = first.publish(&first_source.join("song.tja")).unwrap().peer;
+    let first_hex: String = first_peer.iter().map(|byte| format!("{byte:02x}")).collect();
+    let second_peer: String = first_settings["members"].as_object().unwrap().iter()
+        .find(|(peer, role)| peer.as_str() != first_hex && role.as_str() == Some("writer"))
+        .unwrap().0.clone();
+    let mut direct: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&direct_config).unwrap()).unwrap();
+    let listener = first.bind().unwrap();
+    direct["address"] = listener.local_addr().unwrap().to_string().into();
+    direct["event_peer"] = first_hex.clone().into();
+    direct.as_object_mut().unwrap().remove("fallback_peers");
+    std::fs::write(&direct_config, direct.to_string()).unwrap();
+    std::thread::scope(|threads| {
+        let server = threads.spawn(|| first.serve(listener.accept().unwrap().0).unwrap());
+        assert_eq!(second.catch_up(&direct_config).unwrap(), 1);
+        server.join().unwrap();
+    });
+    std::fs::write(second_source.join("song.tja"), b"signed chart").unwrap();
+    first.acknowledge_history(&first_source).unwrap();
+    second.acknowledge_history(&second_source).unwrap();
+    let receiver_direct = setup.join("receiver/direct.json");
+    let receiver_state = root.path().join("receiver-state");
+    let receiver_destination = root.path().join("receiver-destination");
+    std::fs::create_dir(&receiver_destination).unwrap();
+    let mut receiver_settings: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&receiver_direct).unwrap()).unwrap();
+    let listener = first.bind().unwrap();
+    receiver_settings["address"] = listener.local_addr().unwrap().to_string().into();
+    receiver_settings["event_peer"] = first_hex.clone().into();
+    receiver_settings.as_object_mut().unwrap().remove("fallback_peers");
+    std::fs::write(&receiver_direct, receiver_settings.to_string()).unwrap();
+    std::thread::scope(|threads| {
+        let server = threads.spawn(|| first.serve(listener.accept().unwrap().0).unwrap());
+        pull_from_config(&receiver_direct, &receiver_state, &receiver_destination).unwrap();
+        server.join().unwrap();
+    });
+    p2p_sync_core::host::acknowledge_receiver_history(
+        &receiver_direct, &receiver_state, &receiver_destination,
+    ).unwrap();
+    let listener = first.bind().unwrap();
+    receiver_settings["address"] = listener.local_addr().unwrap().to_string().into();
+    std::fs::write(&receiver_direct, receiver_settings.to_string()).unwrap();
+    std::thread::scope(|threads| {
+        let server = threads.spawn(|| first.serve(listener.accept().unwrap().0).unwrap());
+        pull_from_config(&receiver_direct, &receiver_state, &receiver_destination).unwrap();
+        server.join().unwrap();
+    });
+    let listener = first.bind().unwrap();
+    direct["address"] = listener.local_addr().unwrap().to_string().into();
+    std::fs::write(&direct_config, direct.to_string()).unwrap();
+    std::thread::scope(|threads| {
+        let server = threads.spawn(|| first.serve(listener.accept().unwrap().0).unwrap());
+        second.exchange_history_acknowledgements(&direct_config).unwrap();
+        server.join().unwrap();
+    });
+    let share = first_settings["share"].as_str().unwrap().to_owned();
+    let first_db = first_state.join(&share).join("1/sync.db");
+    let count: i64 = rusqlite::Connection::open(&first_db).unwrap()
+        .query_row("SELECT COUNT(*) FROM history_ack", [], |row| row.get(0)).unwrap();
+    assert_eq!(count, 3, "the first peer must retain every member acknowledgement");
+    let second_anchor = root.path().join("second-anchor.bin");
+    second.export_recovery_anchor(&second_anchor).unwrap();
+    let first_anchor = root.path().join("first-anchor.bin");
+    first.export_recovery_anchor(&first_anchor).unwrap();
+    first_settings["recovery_anchor"] = serde_json::json!({
+        "file": second_anchor, "peer": second_peer,
+    });
+    std::fs::write(&first_config, first_settings.to_string()).unwrap();
+    drop(first);
+    let mut first = Sender::open(&first_config, &first_state).unwrap();
+    let plan = first.seal_compaction_plan(&first_source).unwrap();
+    drop(first);
+    rusqlite::Connection::open(&first_db).unwrap().execute(
+        "DELETE FROM journal WHERE position <= ?1", [plan.journal_tip],
+    ).unwrap();
+    let mut first = Sender::open(&first_config, &first_state).unwrap();
+    let mut second_settings: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&second_config).unwrap()).unwrap();
+    second_settings["recovery_anchor"] = serde_json::json!({
+        "file": first_anchor, "peer": first_hex,
+    });
+    std::fs::write(&second_config, second_settings.to_string()).unwrap();
+    assert!(matches!(
+        Sender::open(&second_config, &lagging_state),
+        Err(HostError::Recovery(RecoveryError::Behind(_)))
+    ));
+    std::fs::write(lagging_source.join("offline.tja"), b"unsent chart").unwrap();
+    let old_db = lagging_state.join(&share).join("1/sync.db");
+    let original_db = std::fs::read(&old_db).unwrap();
+    let listener = first.bind().unwrap();
+    direct["address"] = listener.local_addr().unwrap().to_string().into();
+    std::fs::write(&direct_config, direct.to_string()).unwrap();
+    let archive = root.path().join("saved-old-state");
+    let report = std::thread::scope(|threads| {
+        let server = threads.spawn(|| first.serve(listener.accept().unwrap().0).unwrap());
+        let report = Sender::archive_rejoin_from_peer(
+            &second_config, &lagging_state, &direct_config, &lagging_source, &archive,
+        ).unwrap();
+        server.join().unwrap();
+        report
+    });
+    assert!(report.local_frontier.is_empty());
+    assert_eq!(report.baseline_frontier.len(), 1);
+    assert!(report.database.bytes > 0);
+    assert_eq!(std::fs::read(&old_db).unwrap(), original_db);
+    assert_eq!(std::fs::read(lagging_source.join("offline.tja")).unwrap(), b"unsent chart");
+    assert_eq!(std::fs::read(archive.join("source-all/source/offline.tja")).unwrap(), b"unsent chart");
+    assert!(archive.join("old-sync.db").is_file());
+}
+
+#[test]
 fn rejoin_archive_command_preserves_old_state_when_peer_has_no_compact_baseline() {
     let root = tempfile::tempdir().unwrap();
     let setup = root.path().join("setup");
