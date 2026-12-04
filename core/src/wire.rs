@@ -9,7 +9,7 @@ use crate::{
     chunks::{Manifest, CHUNK_BYTES, MAX_CHUNKS},
     compaction::{self, AgreementError, CandidateError, RejoinBundle},
     recovery::{self, RecoveryError},
-    replica::{ContentHash, EntryKind, EventId, PeerId, VersionVector},
+    replica::{ContentHash, EventId, PeerId, VersionVector},
     store::Store,
 };
 
@@ -241,18 +241,9 @@ pub fn pull_manifest(
     store: &Store,
     event: EventId,
 ) -> Result<Manifest, WireError> {
-    if store.signed_event(event).is_none() {
-        return Err(WireError::UnavailableContent);
-    }
-    let Some(EntryKind::File(expected)) = store
-        .replica()
-        .get(event)
-        .and_then(|event| event.change.entry())
-        .map(|entry| &entry.kind)
-    else {
-        return Err(WireError::UnavailableContent);
-    };
-    write_frame(stream, GET_MANIFEST, expected)?;
+    let expected = store.authenticated_file_hash(event)
+        .ok_or(WireError::UnavailableContent)?;
+    write_frame(stream, GET_MANIFEST, &expected)?;
     let (kind, length) = read_header(stream)?;
     let response = match kind {
         MANIFEST => read_body(stream, length, MAX_MANIFEST_BYTES)?,
@@ -269,7 +260,7 @@ pub fn pull_manifest(
     }
     Manifest::new(
         Blob {
-            hash: *expected,
+            hash: expected,
             length: u64::from_be_bytes(*length),
         },
         hashes,

@@ -435,15 +435,8 @@ fn fetch_content(
     completed: &BlobStore,
     event: EventId,
 ) -> Result<crate::blob::Blob, SyncError> {
-    let Some(&EntryKind::File(hash)) = store
-        .replica()
-        .get(event)
-        .filter(|_| store.signed_event(event).is_some())
-        .and_then(|event| event.change.entry())
-        .map(|entry| &entry.kind)
-    else {
-        return Err(SyncError::Wire(WireError::UnavailableContent));
-    };
+    let hash = store.authenticated_file_hash(event)
+        .ok_or(SyncError::Wire(WireError::UnavailableContent))?;
     match completed.open_candidate(hash) {
         Ok(file) => {
             let length = file.metadata().map_err(SyncError::Content)?.len();

@@ -1144,6 +1144,18 @@ mod tests {
         ).unwrap();
         assert_eq!(ReplicaSnapshot::capture(staged.replica()), ReplicaSnapshot::capture(first.replica()));
         assert_eq!(staged.protections().count(), 0);
+        let file_hash = crate::sha256(bytes);
+        assert!(pruned.has_signed_content(file_hash));
+        assert_eq!(staged.authenticated_file_hash(event.id), Some(file_hash));
+        let request = [b"P2P1".as_slice(), &[3], &32_u32.to_be_bytes(), file_hash.as_slice()].concat();
+        let mut server_stream = SplitStream { input: Cursor::new(request.clone()), output: Vec::new() };
+        crate::wire::ShareSession::default().serve_next(
+            &mut server_stream, &mut pruned, &contents, &roster,
+        ).unwrap();
+        let mut client_stream = SplitStream { input: Cursor::new(server_stream.output), output: Vec::new() };
+        assert_eq!(crate::wire::pull_manifest(&mut client_stream, &staged, event.id)
+            .unwrap().file().hash, file_hash);
+        assert_eq!(client_stream.output, request);
         let mut forged = bundle.clone();
         for event in forged.snapshot.replica.heads.iter_mut()
             .chain(forged.snapshot.replica.anchors.iter_mut())

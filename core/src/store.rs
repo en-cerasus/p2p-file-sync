@@ -621,7 +621,29 @@ impl Store {
                 .get(id)
                 .and_then(|event| event.change.entry())
                 .is_some_and(|entry| entry.kind == EntryKind::File(hash))
+        }) || self.pruned_plan.as_ref().is_some_and(|_| {
+            self.index.replica.objects().any(|object| {
+                self.index.replica.heads(object).any(|event| {
+                    event.change.entry().is_some_and(|entry| entry.kind == EntryKind::File(hash))
+                })
+            })
         })
+    }
+
+    /// Permit a file event from retained signed history or a current head
+    /// authenticated by the compact baseline. Superseded unsigned events do
+    /// not gain content access merely because their hash is still cached.
+    pub(crate) fn authenticated_file_hash(&self, id: EventId) -> Option<ContentHash> {
+        let event = self.index.replica.get(id)?;
+        let EntryKind::File(hash) = &event.change.entry()?.kind else { return None };
+        if self.signed_event(id).is_some() || self.pruned_plan.as_ref().is_some_and(|plan| {
+            id.sequence <= plan.frontier.get(&id.peer).copied().unwrap_or(0)
+                && self.index.replica.heads(event.object).any(|head| head.id == id)
+        }) {
+            Some(*hash)
+        } else {
+            None
+        }
     }
 
     /// Original signed event for forwarding to another peer.
