@@ -19,7 +19,7 @@ use crate::{
     store::{encode, Store, StoreError},
 };
 
-pub const ACK_VERSION: u8 = 3;
+pub const ACK_VERSION: u8 = 4;
 pub const MAX_ACK_PEERS: usize = 1024;
 const CANDIDATE_DOMAIN: &[u8] = b"p2p-file-sync/history-candidate/v1\0";
 
@@ -159,7 +159,7 @@ pub enum RejoinError {
 }
 
 impl CompactionPlan {
-    pub const VERSION: u8 = 3;
+    pub const VERSION: u8 = 4;
 
     fn unsigned_digest(&self) -> Result<ContentHash, StoreError> {
         let mut unsigned = self.clone();
@@ -284,6 +284,8 @@ pub fn verify_sealed_compaction_plan(
         roster, plan.acknowledgements.iter().map(Vec::as_slice),
         &plan.frontier, plan.checkpoint,
     ).map_err(CompactionReadinessError::Agreement)?;
+    verify_shared_snapshot_agreement(roster, &plan.acknowledgements, &snapshot)
+        .map_err(CompactionReadinessError::Agreement)?;
     if store.stored_history_acks().map_err(CompactionReadinessError::Store)?
         != plan.acknowledgements
     {
@@ -358,6 +360,8 @@ pub fn verify_pruned_compaction_proof(
         roster, plan.acknowledgements.iter().map(Vec::as_slice),
         &plan.frontier, plan.checkpoint,
     ).map_err(CompactionReadinessError::Agreement)?;
+    verify_shared_snapshot_agreement(roster, &plan.acknowledgements, snapshot)
+        .map_err(CompactionReadinessError::Agreement)?;
     recovery::verify_anchor_frontier_signature(
         roster, external_anchor_wire, plan.anchor_peer, &plan.frontier,
     ).map_err(CompactionReadinessError::Recovery)?;
@@ -481,6 +485,8 @@ pub fn verify_compaction_readiness(
     if snapshot.restore_replica(roster)
         .map_err(|_| CompactionReadinessError::ChangedDuringReview)?
         .clock() != &local.frontier
+        || shared_snapshot_digest_from_snapshot(roster, &snapshot)
+            .map_err(CompactionReadinessError::Store)? != local.shared_snapshot_digest
     {
         return Err(CompactionReadinessError::ChangedDuringReview);
     }
@@ -568,6 +574,8 @@ pub fn sign_reconciled_history_ack(
         peer: key.verifying_key().to_bytes(),
         frontier,
         checkpoint,
+        shared_snapshot_digest: shared_snapshot_digest(store.replica())
+            .map_err(ReadinessError::Store)?,
     };
     roster
         .sign_history_ack(key, &acknowledgement)
@@ -640,6 +648,7 @@ pub fn sign_local_history_ack(
         peer: key.verifying_key().to_bytes(),
         frontier,
         checkpoint,
+        shared_snapshot_digest: shared_snapshot_digest(store.replica())?,
     };
     Ok(roster.sign_history_ack(key, &acknowledgement)?)
 }
@@ -652,6 +661,7 @@ pub struct HistoryAcknowledgement {
     pub peer: PeerId,
     pub frontier: VersionVector,
     pub checkpoint: ContentHash,
+    pub shared_snapshot_digest: ContentHash,
 }
 
 impl HistoryAcknowledgement {
@@ -667,6 +677,36 @@ impl HistoryAcknowledgement {
     pub fn matches_candidate(&self, frontier: &VersionVector, checkpoint: ContentHash) -> bool {
         &self.frontier == frontier && self.checkpoint == checkpoint
     }
+}
+
+fn shared_snapshot_digest(replica: &Replica) -> Result<ContentHash, StoreError> {
+    Ok(crate::sha256(&encode(&ReplicaSnapshot::capture(replica))?))
+}
+
+fn shared_snapshot_digest_from_snapshot(
+    roster: &Roster,
+    snapshot: &LocalHistorySnapshot,
+) -> Result<ContentHash, StoreError> {
+    let replica = snapshot.restore_replica(roster)
+        .map_err(|_| StoreError::InvalidCompactionPlan)?;
+    shared_snapshot_digest(&replica)
+}
+
+fn verify_shared_snapshot_agreement(
+    roster: &Roster,
+    wires: &[Vec<u8>],
+    snapshot: &LocalHistorySnapshot,
+) -> Result<(), AgreementError> {
+    let digest = shared_snapshot_digest_from_snapshot(roster, snapshot)
+        .map_err(AgreementError::Store)?;
+    for wire in wires {
+        let ack = roster.verify_history_ack(wire)
+            .map_err(AgreementError::Authentication)?;
+        if ack.shared_snapshot_digest != digest {
+            return Err(AgreementError::WrongCandidate);
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -691,7 +731,10 @@ pub fn receive_history_ack(
         .map_err(AgreementError::Authentication)?;
     let (frontier, checkpoint) =
         local_history_candidate(roster, store).map_err(AgreementError::Candidate)?;
-    if !acknowledgement.matches_candidate(&frontier, checkpoint) {
+    if !acknowledgement.matches_candidate(&frontier, checkpoint)
+        || acknowledgement.shared_snapshot_digest != shared_snapshot_digest(store.replica())
+            .map_err(AgreementError::Store)?
+    {
         return Err(AgreementError::WrongCandidate);
     }
     store
@@ -713,7 +756,16 @@ pub fn verify_stored_history_agreement(
         wires.iter().map(Vec::as_slice),
         &frontier,
         checkpoint,
-    )
+    )?;
+    let digest = shared_snapshot_digest(store.replica()).map_err(AgreementError::Store)?;
+    for wire in wires {
+        if roster.verify_history_ack(&wire)
+            .map_err(AgreementError::Authentication)?.shared_snapshot_digest != digest
+        {
+            return Err(AgreementError::WrongCandidate);
+        }
+    }
+    Ok(())
 }
 
 /// Require one matching signature from every member in the current roster.
@@ -725,6 +777,7 @@ pub fn verify_checkpoint_agreement<'a>(
     checkpoint: ContentHash,
 ) -> Result<(), AgreementError> {
     let mut confirmed = BTreeSet::new();
+    let mut shared_digest = None;
     for wire in wires {
         let acknowledgement = roster
             .verify_history_ack(wire)
@@ -732,6 +785,10 @@ pub fn verify_checkpoint_agreement<'a>(
         if !acknowledgement.matches_candidate(frontier, checkpoint) {
             return Err(AgreementError::WrongCandidate);
         }
+        if shared_digest.is_some_and(|digest| digest != acknowledgement.shared_snapshot_digest) {
+            return Err(AgreementError::WrongCandidate);
+        }
+        shared_digest = Some(acknowledgement.shared_snapshot_digest);
         if !confirmed.insert(acknowledgement.peer) {
             return Err(AgreementError::DuplicatePeer);
         }
@@ -1015,6 +1072,22 @@ mod tests {
         let bundle = pruned.export_rejoin_bundle().unwrap();
         let restored = verify_rejoin_bundle(&roster, &bundle, writer_id, &current_anchor).unwrap();
         assert_eq!(ReplicaSnapshot::capture(&restored), ReplicaSnapshot::capture(first.replica()));
+        let mut forged = bundle.clone();
+        for event in forged.snapshot.replica.heads.iter_mut()
+            .chain(forged.snapshot.replica.anchors.iter_mut())
+        {
+            if let Change::Create(entry) = &mut event.change {
+                entry.kind = EntryKind::File([222; 32]);
+            }
+        }
+        forged.plan.snapshot_digest = crate::sha256(&encode(&forged.snapshot).unwrap());
+        forged.plan.seal_wire = roster.sign_compaction_plan_digest(
+            &writer, &forged.plan.unsigned_digest().unwrap(),
+        ).unwrap();
+        assert!(matches!(
+            verify_rejoin_bundle(&roster, &forged, writer_id, &current_anchor),
+            Err(CompactionReadinessError::Agreement(AgreementError::WrongCandidate))
+        ));
         let ready_preview = preview_rejoin(
             &roster, &mut second, &root, &bundle, writer_id, &current_anchor,
         ).unwrap();
@@ -1798,6 +1871,7 @@ mod tests {
             peer,
             frontier,
             checkpoint: first_hash,
+            shared_snapshot_digest: shared_snapshot_digest(first.replica()).unwrap(),
         };
         assert!(ack.matches_candidate(
             &local_history_candidate(&roster, &mut first).unwrap().0,
@@ -1874,6 +1948,7 @@ mod tests {
             peer: reader_id,
             frontier: [(writer_id, 2)].into(),
             checkpoint: [75; 32],
+            shared_snapshot_digest: [77; 32],
         };
         let wire = roster.sign_history_ack(&reader, &acknowledgement).unwrap();
         let mut writer_ack = acknowledgement.clone();
