@@ -93,3 +93,5 @@
 2026-12-04: `p2p-send verify-rejoin-ready <server.json> <state-dir> <folder> <archive-dir> <staged-db> <staged-files-dir>` を追加した。切り替え直前に、旧状態アーカイブの署名・本体・DB整合性、旧DBの再スナップショット、共有元全ファイルの内容、新DBの端末署名と外部アンカー、取得済みファイルとキャッシュを再検証する。3ピアTLS結合試験で正常状態を受け付け、退避後の共有元編集と取得済みファイルの破損を拒否した。現用DBと共有元の置き換えは引き続き行わない。
 
 2026-12-04: `p2p-send prepare-rejoin-source-swap <server.json> <state-dir> <folder> <archive-dir> <staged-db> <staged-files-dir> <new-sibling-dir>` を追加した。切り替え前の全照合を通した取得済みファイルを、現用共有元と同じ親ディレクトリに新規コピーし、全ファイルのSHA-256と構成を再確認する。出力先は既存・別の親を拒否し、現用DBと共有元は変更しない。3ピアTLS結合試験で新しい譜面を隣に用意し、旧共有元の未送信譜面の保全と再実行の拒否を確認した。現用状態への切り替えとiOS実機試験は未実施。
+
+2026-12-04: `p2p-send prepare-rejoin-state-swap <server.json> <state-dir> <folder> <archive-dir> <staged-db> <staged-files-dir> <new-sibling-dir>` を追加した。新DBをSQLiteスナップショットとして現用世代ディレクトリの隣にコピーし、現行ファイルの本体だけをSHA-256検証付きで別キャッシュに複製する。コピー先のDBを外部アンカーと全ピア署名で再起動し、共有状態と未処理ファイルが元の復帰用DBに一致することを確認する。3ピアTLS結合試験で旧DBの保全と再実行拒否を確認した。現用ディレクトリの切り替え、停止途中からの復旧、iOS実機試験は未実施。

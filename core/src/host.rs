@@ -668,6 +668,84 @@ impl Sender {
         Ok(report.files.len())
     }
 
+    /// Build a complete replacement generation directory beside the active
+    /// one, without changing the active database or its cache.
+    pub fn prepare_rejoin_state_swap(
+        configuration: &Path,
+        state_root: &Path,
+        source: &Path,
+        archive: &Path,
+        staged_db: &Path,
+        staged_files: &Path,
+        output: &Path,
+    ) -> Result<usize, HostError> {
+        Self::verify_rejoin_ready(
+            configuration, state_root, source, archive, staged_db, staged_files,
+        )?;
+        let sender = Self::open_internal(configuration, state_root, true)?;
+        let (anchor_path, _owner) = sender.recovery_anchor.as_ref()
+            .ok_or(HostError::Configuration)?;
+        let owner_anchor = read_bounded(anchor_path, MAX_RECOVERY_ANCHOR_BYTES)?;
+        let active = sender.write_lock.parent().ok_or(HostError::Configuration)?;
+        let parent = fs::canonicalize(active.parent().ok_or(HostError::Configuration)?)
+            .map_err(HostError::Io)?;
+        let output_parent = fs::canonicalize(
+            output.parent().ok_or(HostError::Configuration)?,
+        ).map_err(HostError::Io)?;
+        if parent != output_parent || output.try_exists().map_err(HostError::Io)? {
+            return Err(HostError::Configuration);
+        }
+        let output = parent.join(output.file_name().ok_or(HostError::Configuration)?);
+        let mut staged = Store::open_pruned_verified(
+            staged_db, &sender.roster, sender.signer.verifying_key().to_bytes(), &owner_anchor,
+        ).map_err(HostError::Store)?;
+        staged.refresh().map_err(HostError::Store)?;
+        let expected = crate::replica::ReplicaSnapshot::capture(staged.replica());
+        fs::create_dir(&output).map_err(HostError::Io)?;
+        staged.snapshot_database(&output.join("sync.db")).map_err(HostError::Store)?;
+        let copied = BlobStore::open(output.join("files")).map_err(HostError::Io)?;
+        let original = BlobStore::open_existing(staged_files.join("files"))
+            .map_err(HostError::Io)?;
+        let mut hashes = BTreeSet::new();
+        for object in staged.replica().objects() {
+            let heads: Vec<_> = staged.replica().heads(object).collect();
+            if heads.len() != 1 {
+                return Err(HostError::RejoinIncomplete);
+            }
+            if let Some(EntryKind::File(hash)) = heads[0].change.entry().map(|entry| &entry.kind) {
+                hashes.insert(*hash);
+            }
+        }
+        for hash in &hashes {
+            let candidate = original.open_candidate(*hash).map_err(HostError::Io)?;
+            let length = candidate.metadata().map_err(HostError::Io)?.len();
+            drop(candidate);
+            copied.put(Blob { hash: *hash, length },
+                original.open_verified(Blob { hash: *hash, length }).map_err(HostError::Io)?,
+            ).map_err(HostError::Io)?;
+        }
+        let mut check = Store::open_pruned_verified(
+            output.join("sync.db"), &sender.roster,
+            sender.signer.verifying_key().to_bytes(), &owner_anchor,
+        ).map_err(HostError::Store)?;
+        check.refresh().map_err(HostError::Store)?;
+        if crate::replica::ReplicaSnapshot::capture(check.replica()) != expected
+            || !check.pending_files().map_err(|_| HostError::RejoinIncomplete)?.is_empty()
+        {
+            return Err(HostError::RejoinIncomplete);
+        }
+        for hash in &hashes {
+            let file = copied.open_candidate(*hash).map_err(HostError::Io)?;
+            let length = file.metadata().map_err(HostError::Io)?.len();
+            drop(file);
+            copied.open_verified(Blob { hash: *hash, length }).map_err(HostError::Io)?;
+        }
+        Self::verify_rejoin_ready(
+            configuration, state_root, source, archive, staged_db, staged_files,
+        )?;
+        Ok(hashes.len())
+    }
+
     fn lock_state(&self) -> Result<File, HostError> {
         let file = self.open_state_lock()?;
         file.lock().map_err(HostError::Io)?;
