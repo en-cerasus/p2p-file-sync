@@ -91,3 +91,5 @@
 2026-12-04: `p2p-send fetch-rejoin-files <server.json> <state-dir> <direct.json> <folder> <staged-db> <new-output-dir>` を追加した。端末署名で認証済みの復帰用DBを開き、別領域のキャッシュと同期先に圧縮済み相手から現行ファイル本体を取得する。保存先には計画ハッシュの結び付けを残し、同じ保存先から再試行できる。完了時に物理ファイルを共有スナップショットと照合し、不一致なら成功にしない。3ピアTLS結合試験で譜面の受信、SHA-256一致、再試行、旧DBと未送信ファイルの保全を確認した。現用DB・共有元への切り替えとiOS実機は未検証。
 
 2026-12-04: `p2p-send verify-rejoin-ready <server.json> <state-dir> <folder> <archive-dir> <staged-db> <staged-files-dir>` を追加した。切り替え直前に、旧状態アーカイブの署名・本体・DB整合性、旧DBの再スナップショット、共有元全ファイルの内容、新DBの端末署名と外部アンカー、取得済みファイルとキャッシュを再検証する。3ピアTLS結合試験で正常状態を受け付け、退避後の共有元編集と取得済みファイルの破損を拒否した。現用DBと共有元の置き換えは引き続き行わない。
+
+2026-12-04: `p2p-send prepare-rejoin-source-swap <server.json> <state-dir> <folder> <archive-dir> <staged-db> <staged-files-dir> <new-sibling-dir>` を追加した。切り替え前の全照合を通した取得済みファイルを、現用共有元と同じ親ディレクトリに新規コピーし、全ファイルのSHA-256と構成を再確認する。出力先は既存・別の親を拒否し、現用DBと共有元は変更しない。3ピアTLS結合試験で新しい譜面を隣に用意し、旧共有元の未送信譜面の保全と再実行の拒否を確認した。現用状態への切り替えとiOS実機試験は未実施。

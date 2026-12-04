@@ -629,6 +629,45 @@ impl Sender {
         Ok((hashes.len(), total_bytes))
     }
 
+    /// Copy the verified incoming tree beside the active source directory.
+    /// The copy is independently hashed and remains inert until activation.
+    pub fn prepare_rejoin_source_swap(
+        configuration: &Path,
+        state_root: &Path,
+        source: &Path,
+        archive: &Path,
+        staged_db: &Path,
+        staged_files: &Path,
+        output: &Path,
+    ) -> Result<usize, HostError> {
+        Self::verify_rejoin_ready(
+            configuration, state_root, source, archive, staged_db, staged_files,
+        )?;
+        let source = fs::canonicalize(source).map_err(HostError::Io)?;
+        let parent = source.parent().ok_or(HostError::Configuration)?;
+        let output_parent = fs::canonicalize(
+            output.parent().ok_or(HostError::Configuration)?,
+        ).map_err(HostError::Io)?;
+        if output_parent != parent {
+            return Err(HostError::Configuration);
+        }
+        let output = output_parent.join(output.file_name().ok_or(HostError::Configuration)?);
+        if output.try_exists().map_err(HostError::Io)? {
+            return Err(HostError::Configuration);
+        }
+        let staged_destination = staged_files.join("destination");
+        let report = crate::source_review::archive(
+            &staged_destination, &crate::replica::Replica::default(), &output, None,
+        ).map_err(HostError::Io)?;
+        crate::source_review::verify_source_matches_full_archive(
+            &staged_destination, &output,
+        ).map_err(HostError::Io)?;
+        Self::verify_rejoin_ready(
+            configuration, state_root, &source, archive, staged_db, staged_files,
+        )?;
+        Ok(report.files.len())
+    }
+
     fn lock_state(&self) -> Result<File, HostError> {
         let file = self.open_state_lock()?;
         file.lock().map_err(HostError::Io)?;

@@ -193,6 +193,17 @@ fn lagging_writer_archives_old_state_from_pruned_peer_over_tls() {
         p2p_sync_core::sha256(&std::fs::read(staged_files.join("destination/song.tja")).unwrap()),
         p2p_sync_core::sha256(b"signed chart"),
     );
+    let prepared_source = root.path().join("prepared-source-swap");
+    assert_eq!(Sender::prepare_rejoin_source_swap(
+        &second_config, &lagging_state, &lagging_source,
+        &archive, &staged_db, &staged_files, &prepared_source,
+    ).unwrap(), 1);
+    assert_eq!(std::fs::read(prepared_source.join("source/song.tja")).unwrap(), b"signed chart");
+    assert!(Sender::prepare_rejoin_source_swap(
+        &second_config, &lagging_state, &lagging_source,
+        &archive, &staged_db, &staged_files, &prepared_source,
+    ).is_err());
+    assert_eq!(std::fs::read(lagging_source.join("offline.tja")).unwrap(), b"unsent chart");
     let listener = first.bind().unwrap();
     direct["address"] = listener.local_addr().unwrap().to_string().into();
     std::fs::write(&direct_config, direct.to_string()).unwrap();
