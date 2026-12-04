@@ -433,6 +433,27 @@ impl Sender {
         ).map_err(HostError::RejoinArchive)
     }
 
+    /// Verify a completed old-state archive and write a new compact database
+    /// outside the active state and source directories. No switch occurs.
+    pub fn stage_rejoin_database(
+        configuration: &Path,
+        state_root: &Path,
+        source: &Path,
+        archive: &Path,
+        output: &Path,
+    ) -> Result<(), HostError> {
+        let sender = Self::open_internal(configuration, state_root, true)?;
+        let (anchor_path, owner) = sender.recovery_anchor.as_ref()
+            .ok_or(HostError::Configuration)?;
+        let owner_anchor = read_bounded(anchor_path, MAX_RECOVERY_ANCHOR_BYTES)?;
+        let _lock = sender.lock_state()?;
+        let source = sender.validate_source_root(source)?;
+        rejoin::stage_database_from_archive(
+            &sender.roster, &sender.signer, &source, state_root,
+            archive, output, *owner, &owner_anchor,
+        ).map_err(HostError::RejoinArchive)
+    }
+
     fn lock_state(&self) -> Result<File, HostError> {
         let file = self.open_state_lock()?;
         file.lock().map_err(HostError::Io)?;

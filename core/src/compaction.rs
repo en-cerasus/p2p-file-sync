@@ -389,6 +389,56 @@ pub fn verify_rejoin_bundle(
         .map_err(|_| CompactionReadinessError::ChangedDuringReview)
 }
 
+/// Build a receiver-owned compact baseline in a new state directory. The
+/// sender's local protections and file table are deliberately not inherited.
+/// The peer-held owner anchor must match the exact agreed frontier.
+pub(crate) fn prepare_local_rejoin_baseline(
+    roster: &Roster,
+    bundle: &RejoinBundle,
+    key: &SigningKey,
+    owner_anchor_wire: &[u8],
+) -> Result<(CompactionPlan, LocalHistorySnapshot), CompactionReadinessError> {
+    let owner = bundle.plan.owner;
+    let local_peer = key.verifying_key().to_bytes();
+    if local_peer == owner {
+        return Err(CompactionReadinessError::AnchorIsLocalPeer);
+    }
+    let incoming = verify_rejoin_bundle(
+        roster, bundle, owner, &bundle.plan.anchor_wire,
+    )?;
+    recovery::verify_compaction_hash_states(
+        roster, &bundle.plan.prefix_hash_states, owner_anchor_wire,
+        owner, &bundle.plan.frontier,
+    ).map_err(CompactionReadinessError::Recovery)?;
+    let snapshot = LocalHistorySnapshot {
+        version: LocalHistorySnapshot::VERSION,
+        share: roster.membership().share,
+        generation: roster.membership().generation,
+        replica: ReplicaSnapshot::capture(&incoming),
+        protections: Vec::new(),
+    };
+    let mut plan = CompactionPlan {
+        version: CompactionPlan::VERSION,
+        share: roster.membership().share,
+        generation: roster.membership().generation,
+        owner: local_peer,
+        frontier: bundle.plan.frontier.clone(),
+        checkpoint: bundle.plan.checkpoint,
+        snapshot_digest: crate::sha256(&encode(&snapshot).map_err(CompactionReadinessError::Store)?),
+        journal_tip: 0,
+        acknowledgements: bundle.plan.acknowledgements.clone(),
+        anchor_wire: owner_anchor_wire.to_vec(),
+        anchor_peer: owner,
+        prefix_hash_states: bundle.plan.prefix_hash_states.clone(),
+        seal_wire: Vec::new(),
+    };
+    plan.seal_wire = roster.sign_compaction_plan_digest(
+        key, &plan.unsigned_digest().map_err(CompactionReadinessError::Store)?,
+    ).map_err(CompactionReadinessError::Authentication)?;
+    verify_pruned_compaction_proof(roster, &plan, &snapshot, local_peer, owner_anchor_wire)?;
+    Ok((plan, snapshot))
+}
+
 /// Inspect a lagging peer before changing its database or files. Every local
 /// event beyond the signed baseline and every physical difference is reported
 /// for later isolation; a partial old history is never treated as agreement.
@@ -1072,6 +1122,28 @@ mod tests {
         let bundle = pruned.export_rejoin_bundle().unwrap();
         let restored = verify_rejoin_bundle(&roster, &bundle, writer_id, &current_anchor).unwrap();
         assert_eq!(ReplicaSnapshot::capture(&restored), ReplicaSnapshot::capture(first.replica()));
+        let owner_anchor = recovery::sign_anchor(&roster, &mut first, &writer).unwrap();
+        assert!(prepare_local_rejoin_baseline(
+            &roster, &bundle, &reader, &stale_owner_anchor,
+        ).is_err());
+        let (local_plan, local_snapshot) = prepare_local_rejoin_baseline(
+            &roster, &bundle, &reader, &owner_anchor,
+        ).unwrap();
+        assert!(local_snapshot.protections.is_empty());
+        let staged_path = folder.path().join("staged-rejoin.db");
+        Store::stage_rejoin_database(
+            &staged_path, &roster, &local_plan, &local_snapshot,
+            reader_id, &owner_anchor,
+        ).unwrap();
+        assert!(Store::stage_rejoin_database(
+            &staged_path, &roster, &local_plan, &local_snapshot,
+            reader_id, &owner_anchor,
+        ).is_err());
+        let staged = Store::open_pruned_verified(
+            &staged_path, &roster, reader_id, &owner_anchor,
+        ).unwrap();
+        assert_eq!(ReplicaSnapshot::capture(staged.replica()), ReplicaSnapshot::capture(first.replica()));
+        assert_eq!(staged.protections().count(), 0);
         let mut forged = bundle.clone();
         for event in forged.snapshot.replica.heads.iter_mut()
             .chain(forged.snapshot.replica.anchors.iter_mut())

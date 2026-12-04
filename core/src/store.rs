@@ -160,6 +160,54 @@ impl Store {
         Ok(store)
     }
 
+    /// Create a separate, empty database that starts at a verified rejoin
+    /// baseline. Existing database paths are never opened for writing here.
+    pub(crate) fn stage_rejoin_database(
+        path: &Path,
+        roster: &Roster,
+        plan: &CompactionPlan,
+        snapshot: &LocalHistorySnapshot,
+        local_peer: PeerId,
+        owner_anchor_wire: &[u8],
+    ) -> Result<(), StoreError> {
+        compaction::verify_pruned_compaction_proof(
+            roster, plan, snapshot, local_peer, owner_anchor_wire,
+        ).map_err(|_| StoreError::InvalidCompactionPlan)?;
+        let snapshot_bytes = postcard::to_allocvec(snapshot)?;
+        if snapshot_bytes.len() > MAX_SNAPSHOT_BYTES {
+            return Err(StoreError::InvalidHistorySnapshot);
+        }
+        let plan_bytes = encode(plan)?;
+        let file = OpenOptions::new().write(true).create_new(true).open(path)
+            .map_err(StoreError::Io)?;
+        drop(file);
+        drop(Self::open(path, roster.membership().clone())?);
+        let mut connection = Connection::open(path)?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO history_snapshot (id, journal_tip, digest, payload) VALUES (1, 0, ?1, ?2)",
+            params![plan.snapshot_digest.as_slice(), snapshot_bytes],
+        )?;
+        tx.execute(
+            "INSERT INTO compaction_plan (id, digest, payload) VALUES (1, ?1, ?2)",
+            params![crate::sha256(&plan_bytes).as_slice(), plan_bytes],
+        )?;
+        for wire in &plan.acknowledgements {
+            let ack = roster.verify_history_ack(wire)
+                .map_err(|_| StoreError::InvalidHistoryAck)?;
+            tx.execute(
+                "INSERT INTO history_ack (peer, wire) VALUES (?1, ?2)",
+                params![ack.peer.as_slice(), wire],
+            )?;
+        }
+        tx.commit()?;
+        drop(connection);
+        drop(Self::open_pruned_verified(
+            path, roster, local_peer, owner_anchor_wire,
+        )?);
+        Ok(())
+    }
+
     /// Exercise compact-baseline startup without changing the on-disk journal.
     /// The saved snapshot is checked against complete history before the live
     /// index is replaced. A later ordinary `open` still replays all records.

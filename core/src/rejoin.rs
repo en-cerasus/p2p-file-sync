@@ -9,12 +9,13 @@ use std::{
 };
 
 use rusqlite::{Connection, OpenFlags};
+use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{
     auth::Roster,
-    compaction::{self, RejoinBundle, RejoinError},
+    compaction::{self, CompactionReadinessError, RejoinBundle, RejoinError},
     replica::{PeerId, Replica, VersionVector},
     source_review,
     store::{Store, StoreError},
@@ -52,10 +53,52 @@ impl RejoinStateArchiveReport {
 #[derive(Debug)]
 pub enum RejoinStateArchiveError {
     Review(RejoinError),
+    Proof(CompactionReadinessError),
     Store(StoreError),
     Io(io::Error),
     InvalidArchive,
     UnsafeDestination,
+}
+
+/// Build and re-open a new receiver-owned baseline database from a fully
+/// verified old-state archive. The active state and source are read only.
+pub fn stage_database_from_archive(
+    roster: &Roster,
+    key: &SigningKey,
+    source_root: &Path,
+    state_root: &Path,
+    archive: &Path,
+    output: &Path,
+    expected_owner: PeerId,
+    owner_anchor_wire: &[u8],
+) -> Result<(), RejoinStateArchiveError> {
+    let source_root = fs::canonicalize(source_root).map_err(RejoinStateArchiveError::Io)?;
+    let state_root = fs::canonicalize(state_root).map_err(RejoinStateArchiveError::Io)?;
+    let archive = fs::canonicalize(archive).map_err(RejoinStateArchiveError::Io)?;
+    let parent = output.parent().ok_or(RejoinStateArchiveError::UnsafeDestination)?;
+    let parent = fs::canonicalize(parent).map_err(RejoinStateArchiveError::Io)?;
+    let name = output.file_name().ok_or(RejoinStateArchiveError::UnsafeDestination)?;
+    let output = parent.join(name);
+    if output.starts_with(&source_root) || output.starts_with(&state_root)
+        || output.starts_with(&archive) || output.try_exists().map_err(RejoinStateArchiveError::Io)?
+    {
+        return Err(RejoinStateArchiveError::UnsafeDestination);
+    }
+    let bundle_bytes = read_bounded(&archive.join("bundle.bin"), MAX_BUNDLE_BYTES)?;
+    let (bundle, trailing) = postcard::take_from_bytes::<RejoinBundle>(&bundle_bytes)
+        .map_err(|_| RejoinStateArchiveError::InvalidArchive)?;
+    if !trailing.is_empty() || bundle.plan.owner != expected_owner {
+        return Err(RejoinStateArchiveError::InvalidArchive);
+    }
+    verify_old_state_archive(
+        roster, &archive, expected_owner, &bundle.plan.anchor_wire,
+    )?;
+    let (plan, snapshot) = compaction::prepare_local_rejoin_baseline(
+        roster, &bundle, key, owner_anchor_wire,
+    ).map_err(RejoinStateArchiveError::Proof)?;
+    Store::stage_rejoin_database(
+        &output, roster, &plan, &snapshot, key.verifying_key().to_bytes(), owner_anchor_wire,
+    ).map_err(RejoinStateArchiveError::Store)
 }
 
 /// Save a consistent SQLite copy, all cached bodies and event witnesses, and

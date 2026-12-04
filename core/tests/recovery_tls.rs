@@ -144,6 +144,21 @@ fn lagging_writer_archives_old_state_from_pruned_peer_over_tls() {
     assert_eq!(std::fs::read(lagging_source.join("offline.tja")).unwrap(), b"unsent chart");
     assert_eq!(std::fs::read(archive.join("source-all/source/offline.tja")).unwrap(), b"unsent chart");
     assert!(archive.join("old-sync.db").is_file());
+    let staged_db = root.path().join("staged-rejoin.db");
+    Sender::stage_rejoin_database(
+        &second_config, &lagging_state, &lagging_source, &archive, &staged_db,
+    ).unwrap();
+    assert!(staged_db.is_file());
+    let staged = rusqlite::Connection::open(&staged_db).unwrap();
+    let snapshot_count: i64 = staged.query_row(
+        "SELECT COUNT(*) FROM history_snapshot", [], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(snapshot_count, 1);
+    assert!(Sender::stage_rejoin_database(
+        &second_config, &lagging_state, &lagging_source, &archive, &staged_db,
+    ).is_err());
+    assert_eq!(std::fs::read(&old_db).unwrap(), original_db);
+    assert_eq!(std::fs::read(lagging_source.join("offline.tja")).unwrap(), b"unsent chart");
 }
 
 #[test]
