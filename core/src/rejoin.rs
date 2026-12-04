@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 use crate::{
     auth::Roster,
     compaction::{self, RejoinBundle, RejoinError},
-    replica::{PeerId, VersionVector},
+    replica::{PeerId, Replica, VersionVector},
     source_review,
     store::{Store, StoreError},
 };
@@ -39,13 +39,14 @@ pub struct RejoinStateArchiveReport {
     pub baseline_frontier: Vec<(String, u64)>,
     pub database: ArchivedStateFile,
     pub bundle: ArchivedStateFile,
+    pub source_all_manifest: ArchivedStateFile,
     pub source_manifest: ArchivedStateFile,
     pub blobs: Vec<ArchivedStateFile>,
     pub witnesses: Vec<ArchivedStateFile>,
 }
 
 impl RejoinStateArchiveReport {
-    pub const VERSION: u8 = 1;
+    pub const VERSION: u8 = 2;
 }
 
 #[derive(Debug)]
@@ -58,7 +59,7 @@ pub enum RejoinStateArchiveError {
 }
 
 /// Save a consistent SQLite copy, all cached bodies and event witnesses, and
-/// physical source differences. The host must hold its state lock and stop
+/// the entire supported physical source tree. The host must hold its state lock and stop
 /// source edits for the duration. An incomplete output remains clearly
 /// incomplete because report.json is written only after every copy verifies.
 pub fn archive_old_state(
@@ -132,6 +133,12 @@ pub fn archive_old_state(
     }
     write_new(&output.join("bundle.bin"), &bundle_bytes)?;
     let bundle_file = file_digest(&output.join("bundle.bin"), "bundle.bin")?;
+    source_review::archive(
+        &source_root, &Replica::default(), &output.join("source-all"), None,
+    ).map_err(RejoinStateArchiveError::Io)?;
+    let source_all_manifest = file_digest(
+        &output.join("source-all/manifest.json"), "manifest.json",
+    )?;
     compaction::archive_rejoin_source_differences(
         roster,
         store,
@@ -160,6 +167,7 @@ pub fn archive_old_state(
         baseline_frontier: readable_frontier(&preview.baseline_frontier),
         database,
         bundle: bundle_file,
+        source_all_manifest,
         source_manifest,
         blobs,
         witnesses,
@@ -200,6 +208,11 @@ pub fn verify_old_state_archive(
     )?;
     verify_file(&archive.join("bundle.bin"), &report.bundle, "bundle.bin")?;
     verify_file(
+        &archive.join("source-all/manifest.json"),
+        &report.source_all_manifest,
+        "manifest.json",
+    )?;
+    verify_file(
         &archive.join("source-differences/manifest.json"),
         &report.source_manifest,
         "manifest.json",
@@ -216,6 +229,8 @@ pub fn verify_old_state_archive(
         return Err(RejoinStateArchiveError::InvalidArchive);
     }
     source_review::verify_archive(&archive.join("source-differences"))
+        .map_err(RejoinStateArchiveError::Io)?;
+    source_review::verify_archive(&archive.join("source-all"))
         .map_err(RejoinStateArchiveError::Io)?;
     verify_flat(&archive.join("files"), &report.blobs)?;
     if report.witnesses.is_empty() {

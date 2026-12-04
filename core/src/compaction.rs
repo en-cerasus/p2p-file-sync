@@ -1145,11 +1145,18 @@ mod tests {
             hash: crate::sha256(bytes), length: bytes.len() as u64,
         }).is_ok());
         assert_eq!(std::fs::read(state_archive_path.join("source-differences/source/offline.tja")).unwrap(), b"local unsent edit");
+        assert_eq!(std::fs::read(state_archive_path.join("source-all/source/song.tja")).unwrap(), bytes);
+        assert_eq!(std::fs::read(state_archive_path.join("source-all/source/offline.tja")).unwrap(), b"local unsent edit");
         assert_eq!(
             crate::rejoin::verify_old_state_archive(
                 &roster, &state_archive_path, writer_id, &current_anchor,
             ).unwrap(), state_archive,
         );
+        std::fs::write(state_archive_path.join("source-all/source/song.tja"), b"changed archive").unwrap();
+        assert!(crate::rejoin::verify_old_state_archive(
+            &roster, &state_archive_path, writer_id, &current_anchor,
+        ).is_err());
+        std::fs::write(state_archive_path.join("source-all/source/song.tja"), bytes).unwrap();
         let saved_blob = std::fs::read_dir(state_archive_path.join("files"))
             .unwrap().next().unwrap().unwrap().path();
         let original_saved_blob = std::fs::read(&saved_blob).unwrap();
