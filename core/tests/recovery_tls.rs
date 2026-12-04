@@ -169,6 +169,22 @@ fn lagging_writer_archives_old_state_from_pruned_peer_over_tls() {
         ).unwrap();
         server.join().unwrap();
     });
+    assert_eq!(Sender::verify_rejoin_ready(
+        &second_config, &lagging_state, &lagging_source,
+        &archive, &staged_db, &staged_files,
+    ).unwrap(), (1, b"signed chart".len() as u64));
+    std::fs::write(lagging_source.join("offline.tja"), b"changed after archive").unwrap();
+    assert!(Sender::verify_rejoin_ready(
+        &second_config, &lagging_state, &lagging_source,
+        &archive, &staged_db, &staged_files,
+    ).is_err());
+    std::fs::write(lagging_source.join("offline.tja"), b"unsent chart").unwrap();
+    std::fs::write(staged_files.join("destination/song.tja"), b"damaged staging").unwrap();
+    assert!(Sender::verify_rejoin_ready(
+        &second_config, &lagging_state, &lagging_source,
+        &archive, &staged_db, &staged_files,
+    ).is_err());
+    std::fs::write(staged_files.join("destination/song.tja"), b"signed chart").unwrap();
     assert_eq!(
         std::fs::read(staged_files.join("destination/song.tja")).unwrap(),
         b"signed chart",

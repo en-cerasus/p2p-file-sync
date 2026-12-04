@@ -547,6 +547,88 @@ impl Sender {
         Ok(report)
     }
 
+    /// Recheck every staged and archived input immediately before a future
+    /// active-state transition. This has no write path into the active state.
+    pub fn verify_rejoin_ready(
+        configuration: &Path,
+        state_root: &Path,
+        source: &Path,
+        archive: &Path,
+        staged_db: &Path,
+        staged_files: &Path,
+    ) -> Result<(usize, u64), HostError> {
+        let mut sender = Self::open_internal(configuration, state_root, true)?;
+        let (anchor_path, owner) = sender.recovery_anchor.as_ref()
+            .ok_or(HostError::Configuration)?;
+        let owner_anchor = read_bounded(anchor_path, MAX_RECOVERY_ANCHOR_BYTES)?;
+        let _lock = sender.lock_state()?;
+        let source = sender.validate_source_root(source)?;
+        let state_root = fs::canonicalize(state_root).map_err(HostError::Io)?;
+        let archive = fs::canonicalize(archive).map_err(HostError::Io)?;
+        let staged_db = fs::canonicalize(staged_db).map_err(HostError::Io)?;
+        let staged_files = fs::canonicalize(staged_files).map_err(HostError::Io)?;
+        if staged_db.starts_with(&source) || staged_db.starts_with(&state_root)
+            || staged_db.starts_with(&archive)
+            || staged_files.starts_with(&source) || staged_files.starts_with(&state_root)
+        {
+            return Err(HostError::Configuration);
+        }
+        let (old_report, bundle) = rejoin::verify_archive_for_owner(
+            &sender.roster, &archive, *owner,
+        ).map_err(HostError::RejoinArchive)?;
+        recovery::verify_compaction_hash_states(
+            &sender.roster, &bundle.plan.prefix_hash_states, &owner_anchor,
+            *owner, &bundle.plan.frontier,
+        ).map_err(HostError::Recovery)?;
+        rejoin::verify_current_database_against_archive(&mut sender.store, &old_report)
+            .map_err(HostError::RejoinArchive)?;
+        crate::source_review::verify_source_matches_full_archive(
+            &source, &archive.join("source-all"),
+        ).map_err(HostError::Io)?;
+        let mut staged = Store::open_pruned_verified(
+            &staged_db, &sender.roster, sender.signer.verifying_key().to_bytes(), &owner_anchor,
+        ).map_err(HostError::Store)?;
+        staged.refresh().map_err(HostError::Store)?;
+        let plan = staged.authenticated_compaction_plan().ok_or(HostError::Configuration)?;
+        if plan.anchor_peer != *owner || plan.frontier != bundle.plan.frontier
+            || plan.checkpoint != bundle.plan.checkpoint
+            || plan.prefix_hash_states != bundle.plan.prefix_hash_states
+            || plan.acknowledgements != bundle.plan.acknowledgements
+            || fs::read(staged_files.join("baseline.bind")).map_err(HostError::Io)?
+                != crate::sha256(&crate::store::encode(plan).map_err(HostError::Store)?)
+            || !staged.pending_files().map_err(|_| HostError::RejoinIncomplete)?.is_empty()
+        {
+            return Err(HostError::RejoinIncomplete);
+        }
+        let destination = staged_files.join("destination");
+        if !crate::source_review::candidates(&destination, staged.replica())
+            .map_err(HostError::Io)?.is_empty()
+        {
+            return Err(HostError::RejoinIncomplete);
+        }
+        let completed = BlobStore::open_existing(staged_files.join("files"))
+            .map_err(HostError::Io)?;
+        let mut hashes = BTreeSet::new();
+        for object in staged.replica().objects() {
+            let heads: Vec<_> = staged.replica().heads(object).collect();
+            if heads.len() != 1 {
+                return Err(HostError::RejoinIncomplete);
+            }
+            if let Some(EntryKind::File(hash)) = heads[0].change.entry().map(|entry| &entry.kind) {
+                hashes.insert(*hash);
+            }
+        }
+        let mut total_bytes = 0_u64;
+        for hash in &hashes {
+            let file = completed.open_candidate(*hash).map_err(HostError::Io)?;
+            let length = file.metadata().map_err(HostError::Io)?.len();
+            drop(file);
+            completed.open_verified(Blob { hash: *hash, length }).map_err(HostError::Io)?;
+            total_bytes = total_bytes.checked_add(length).ok_or(HostError::Configuration)?;
+        }
+        Ok((hashes.len(), total_bytes))
+    }
+
     fn lock_state(&self) -> Result<File, HostError> {
         let file = self.open_state_lock()?;
         file.lock().map_err(HostError::Io)?;

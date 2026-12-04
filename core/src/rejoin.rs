@@ -58,6 +58,40 @@ pub enum RejoinStateArchiveError {
     Io(io::Error),
     InvalidArchive,
     UnsafeDestination,
+    ChangedSinceArchive,
+}
+
+/// Authenticate an archive using the other-peer witness in its signed plan.
+/// A caller must separately verify the sending peer's configured anchor.
+pub fn verify_archive_for_owner(
+    roster: &Roster,
+    archive: &Path,
+    expected_owner: PeerId,
+) -> Result<(RejoinStateArchiveReport, RejoinBundle), RejoinStateArchiveError> {
+    let bytes = read_bounded(&archive.join("bundle.bin"), MAX_BUNDLE_BYTES)?;
+    let (bundle, trailing) = postcard::take_from_bytes::<RejoinBundle>(&bytes)
+        .map_err(|_| RejoinStateArchiveError::InvalidArchive)?;
+    if !trailing.is_empty() || bundle.plan.owner != expected_owner {
+        return Err(RejoinStateArchiveError::InvalidArchive);
+    }
+    let report = verify_old_state_archive(
+        roster, archive, expected_owner, &bundle.plan.anchor_wire,
+    )?;
+    Ok((report, bundle))
+}
+
+/// Refuse activation when the active old database changed after the backup.
+pub fn verify_current_database_against_archive(
+    store: &mut Store,
+    report: &RejoinStateArchiveReport,
+) -> Result<(), RejoinStateArchiveError> {
+    let temporary = tempfile::tempdir().map_err(RejoinStateArchiveError::Io)?;
+    let copy = temporary.path().join("old-sync.db");
+    store.snapshot_database(&copy).map_err(RejoinStateArchiveError::Store)?;
+    if file_digest(&copy, "old-sync.db")? != report.database {
+        return Err(RejoinStateArchiveError::ChangedSinceArchive);
+    }
+    Ok(())
 }
 
 /// Build and re-open a new receiver-owned baseline database from a fully
@@ -84,15 +118,7 @@ pub fn stage_database_from_archive(
     {
         return Err(RejoinStateArchiveError::UnsafeDestination);
     }
-    let bundle_bytes = read_bounded(&archive.join("bundle.bin"), MAX_BUNDLE_BYTES)?;
-    let (bundle, trailing) = postcard::take_from_bytes::<RejoinBundle>(&bundle_bytes)
-        .map_err(|_| RejoinStateArchiveError::InvalidArchive)?;
-    if !trailing.is_empty() || bundle.plan.owner != expected_owner {
-        return Err(RejoinStateArchiveError::InvalidArchive);
-    }
-    verify_old_state_archive(
-        roster, &archive, expected_owner, &bundle.plan.anchor_wire,
-    )?;
+    let (_, bundle) = verify_archive_for_owner(roster, &archive, expected_owner)?;
     let (plan, snapshot) = compaction::prepare_local_rejoin_baseline(
         roster, &bundle, key, owner_anchor_wire,
     ).map_err(RejoinStateArchiveError::Proof)?;

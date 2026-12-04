@@ -349,6 +349,40 @@ pub fn verify_archive(output: &Path) -> io::Result<SourceArchiveReport> {
     Ok(report)
 }
 
+/// Check that the supported physical source tree still matches a complete
+/// archive made with an empty replica. This reads the source without copying
+/// or following symbolic links, so edits after archiving block activation.
+pub(crate) fn verify_source_matches_full_archive(root: &Path, archive: &Path) -> io::Result<()> {
+    let report = verify_archive(archive)?;
+    if report.recovery_origin.is_some()
+        || candidates(root, &Replica::default())? != report.candidates
+    {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "source changed after archive"));
+    }
+    let root = open_root(root)?;
+    for entry in &report.files {
+        validate_archive_path(&entry.path)?;
+        let (name, parents) = entry.path.split_last().expect("validated path");
+        let mut directory = root.try_clone()?;
+        for parent in parents {
+            directory = directory.open_dir_nofollow(parent)?;
+        }
+        let mut options = OpenOptions::new();
+        options.read(true).follow(FollowSymlinks::No);
+        let mut file = directory.open_with(name, &options)?;
+        let length = file.metadata()?.len();
+        if length != entry.bytes {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "source size changed"));
+        }
+        let hash = Manifest::build(&mut file, length)?.file().hash;
+        let expected: String = hash.iter().map(|byte| format!("{byte:02x}")).collect();
+        if expected != entry.sha256 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "source content changed"));
+        }
+    }
+    Ok(())
+}
+
 /// Reopen one verified manifest entry without following links and cache the
 /// exact bytes that will be referenced by a signed recovery revision.
 pub(crate) fn cache_archived_file(output: &Path, entry: &ArchivedSourceFile,
