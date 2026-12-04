@@ -454,6 +454,99 @@ impl Sender {
         ).map_err(HostError::RejoinArchive)
     }
 
+    /// Pull current baseline files into a separate resumable destination.
+    /// The staged database must already carry this peer's verified plan.
+    pub fn fetch_rejoin_files(
+        configuration: &Path,
+        state_root: &Path,
+        peers: &Path,
+        source: &Path,
+        staged_db: &Path,
+        output: &Path,
+    ) -> Result<crate::sync::SyncReport, HostError> {
+        let sender = Self::open_internal(configuration, state_root, true)?;
+        let (anchor_path, owner) = sender.recovery_anchor.as_ref()
+            .ok_or(HostError::Configuration)?;
+        let owner_anchor = read_bounded(anchor_path, MAX_RECOVERY_ANCHOR_BYTES)?;
+        let _lock = sender.lock_state()?;
+        let source = sender.validate_source_root(source)?;
+        let state_root = fs::canonicalize(state_root).map_err(HostError::Io)?;
+        let staged_db = fs::canonicalize(staged_db).map_err(HostError::Io)?;
+        if staged_db.starts_with(&source) || staged_db.starts_with(&state_root) {
+            return Err(HostError::Configuration);
+        }
+        let mut staged = Store::open_pruned_verified(
+            &staged_db, &sender.roster, sender.signer.verifying_key().to_bytes(), &owner_anchor,
+        ).map_err(HostError::Store)?;
+        let plan = staged.authenticated_compaction_plan().ok_or(HostError::Configuration)?;
+        if plan.anchor_peer != *owner {
+            return Err(HostError::Configuration);
+        }
+        let marker = crate::sha256(
+            &crate::store::encode(plan).map_err(HostError::Store)?,
+        );
+        let parent = fs::canonicalize(output.parent().ok_or(HostError::Configuration)?)
+            .map_err(HostError::Io)?;
+        let output = parent.join(output.file_name().ok_or(HostError::Configuration)?);
+        if output.starts_with(&source) || output.starts_with(&state_root)
+            || output == staged_db || output == parent
+        {
+            return Err(HostError::Configuration);
+        }
+        match fs::create_dir(&output) {
+            Ok(()) => {
+                let mut file = OpenOptions::new().write(true).create_new(true)
+                    .open(output.join("baseline.bind")).map_err(HostError::Io)?;
+                file.write_all(&marker).map_err(HostError::Io)?;
+                file.sync_all().map_err(HostError::Io)?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                if !fs::symlink_metadata(&output).map_err(HostError::Io)?.is_dir()
+                    || fs::read(output.join("baseline.bind")).map_err(HostError::Io)? != marker
+                {
+                    return Err(HostError::Configuration);
+                }
+            }
+            Err(error) => return Err(HostError::Io(error)),
+        }
+        let destination = output.join("destination");
+        fs::create_dir_all(&destination).map_err(HostError::Io)?;
+        let completed = BlobStore::open(output.join("files")).map_err(HostError::Io)?;
+        let chunks = BlobStore::open(output.join("chunks")).map_err(HostError::Io)?;
+        let config: Config = serde_json::from_slice(&read_bounded(peers, MAX_CONFIG_BYTES)?)
+            .map_err(|_| HostError::Configuration)?;
+        let peer = config.endpoints()?.into_iter().next().ok_or(HostError::Configuration)?;
+        if peer.event_peer != Some(*owner) {
+            return Err(HostError::Configuration);
+        }
+        let (roots, credentials) = read_credentials(
+            peers, &config.ca_der, &config.certificate_der, &config.private_key_der,
+        )?;
+        if build_roster(&config.share, config.generation, config.members)?.membership()
+            != sender.roster.membership()
+        {
+            return Err(HostError::Configuration);
+        }
+        let client = Client::with_baseline(
+            roots, credentials, sender.roster.membership().share,
+            sender.roster.membership().generation, sender.baseline_digest,
+        ).map_err(HostError::Tls)?;
+        let report = direct::pull_with_identity(
+            &client, &peer, Duration::from_secs(15), &mut staged,
+            &sender.roster, Destination {
+                root: &destination, chunks: &chunks, completed: &completed,
+            }, &sender.signer,
+        ).map_err(HostError::Direct)?;
+        if report.files.iter().any(|(_, result)| !matches!(
+            result, FileResult::Published | FileResult::Present | FileResult::Updated
+        )) || !crate::source_review::candidates(&destination, staged.replica())
+            .map_err(HostError::Io)?.is_empty()
+        {
+            return Err(HostError::RejoinIncomplete);
+        }
+        Ok(report)
+    }
+
     fn lock_state(&self) -> Result<File, HostError> {
         let file = self.open_state_lock()?;
         file.lock().map_err(HostError::Io)?;
@@ -1766,6 +1859,7 @@ pub enum HostError {
     HistoryAgreement(AgreementError),
     CompactionReadiness(compaction::CompactionReadinessError),
     RejoinArchive(RejoinStateArchiveError),
+    RejoinIncomplete,
     InactiveGeneration,
     RecoveryReviewRequired,
     #[cfg(target_os = "ios")]

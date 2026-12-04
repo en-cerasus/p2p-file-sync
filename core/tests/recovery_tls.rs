@@ -157,6 +157,37 @@ fn lagging_writer_archives_old_state_from_pruned_peer_over_tls() {
     assert!(Sender::stage_rejoin_database(
         &second_config, &lagging_state, &lagging_source, &archive, &staged_db,
     ).is_err());
+    let listener = first.bind().unwrap();
+    direct["address"] = listener.local_addr().unwrap().to_string().into();
+    std::fs::write(&direct_config, direct.to_string()).unwrap();
+    let staged_files = root.path().join("staged-files");
+    std::thread::scope(|threads| {
+        let server = threads.spawn(|| first.serve(listener.accept().unwrap().0).unwrap());
+        Sender::fetch_rejoin_files(
+            &second_config, &lagging_state, &direct_config, &lagging_source,
+            &staged_db, &staged_files,
+        ).unwrap();
+        server.join().unwrap();
+    });
+    assert_eq!(
+        std::fs::read(staged_files.join("destination/song.tja")).unwrap(),
+        b"signed chart",
+    );
+    assert_eq!(
+        p2p_sync_core::sha256(&std::fs::read(staged_files.join("destination/song.tja")).unwrap()),
+        p2p_sync_core::sha256(b"signed chart"),
+    );
+    let listener = first.bind().unwrap();
+    direct["address"] = listener.local_addr().unwrap().to_string().into();
+    std::fs::write(&direct_config, direct.to_string()).unwrap();
+    std::thread::scope(|threads| {
+        let server = threads.spawn(|| first.serve(listener.accept().unwrap().0).unwrap());
+        Sender::fetch_rejoin_files(
+            &second_config, &lagging_state, &direct_config, &lagging_source,
+            &staged_db, &staged_files,
+        ).unwrap();
+        server.join().unwrap();
+    });
     assert_eq!(std::fs::read(&old_db).unwrap(), original_db);
     assert_eq!(std::fs::read(lagging_source.join("offline.tja")).unwrap(), b"unsent chart");
 }

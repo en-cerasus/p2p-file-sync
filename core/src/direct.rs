@@ -69,6 +69,24 @@ pub fn pull(
     )
 }
 
+/// Pull on a direct connection while proving this registered peer's identity
+/// in later generations. No reader file confirmation is emitted.
+pub(crate) fn pull_with_identity(
+    client: &Client,
+    peer: &PeerEndpoint,
+    timeout: Duration,
+    store: &mut Store,
+    roster: &Roster,
+    destination: Destination<'_>,
+    identity: &PeerSigningKey,
+) -> Result<SyncReport, DirectError> {
+    let (stream, history_capable) = connect(client, peer, timeout)?;
+    pull_authenticated_stream(
+        stream, store, roster, destination, None, Some(identity),
+        peer.event_peer, history_capable, &|| false,
+    )
+}
+
 pub(crate) fn pull_with_reader(
     client: &Client,
     peer: &PeerEndpoint,
