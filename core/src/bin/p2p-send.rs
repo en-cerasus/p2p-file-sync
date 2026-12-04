@@ -102,6 +102,7 @@ fn run() -> Result<(), String> {
                 | "verify-rejoin-ready"
                 | "prepare-rejoin-source-swap"
                 | "prepare-rejoin-state-swap"
+                | "verify-rejoin-switch-ready"
         )
     ) || (mode == Some("publish") && args.len() < 4)
         || (matches!(mode, Some("publish-tree" | "refresh-tree" | "acknowledge-history" | "compaction-readiness" | "seal-compaction-plan" | "verify-compaction-plan")) && args.len() != 4)
@@ -135,6 +136,7 @@ fn run() -> Result<(), String> {
         || (mode == Some("verify-rejoin-ready") && args.len() != 7)
         || (mode == Some("prepare-rejoin-source-swap") && args.len() != 8)
         || (mode == Some("prepare-rejoin-state-swap") && args.len() != 8)
+        || (mode == Some("verify-rejoin-switch-ready") && args.len() != 9)
         || (mode == Some("conflicts") && args.len() != 3)
         || (mode == Some("resolve") && args.len() < 5)
         || (mode == Some("history") && args.len() != 3)
@@ -152,7 +154,7 @@ fn run() -> Result<(), String> {
                 )
                 .replace(
                     "p2p-send catch-up <server.json> <state-dir> <direct.json>",
-                    "p2p-send catch-up <server.json> <state-dir> <direct.json>\n       p2p-send exchange-history-acks <server.json> <state-dir> <direct.json>\n       p2p-send archive-rejoin-state <server.json> <state-dir> <direct.json> <folder> <new-output-dir>\n       p2p-send stage-rejoin-database <server.json> <state-dir> <folder> <archive-dir> <new-output-db>\n       p2p-send fetch-rejoin-files <server.json> <state-dir> <direct.json> <folder> <staged-db> <new-output-dir>\n       p2p-send verify-rejoin-ready <server.json> <state-dir> <folder> <archive-dir> <staged-db> <staged-files-dir>\n       p2p-send prepare-rejoin-source-swap <server.json> <state-dir> <folder> <archive-dir> <staged-db> <staged-files-dir> <new-sibling-dir>\n       p2p-send prepare-rejoin-state-swap <server.json> <state-dir> <folder> <archive-dir> <staged-db> <staged-files-dir> <new-sibling-dir>",
+                    "p2p-send catch-up <server.json> <state-dir> <direct.json>\n       p2p-send exchange-history-acks <server.json> <state-dir> <direct.json>\n       p2p-send archive-rejoin-state <server.json> <state-dir> <direct.json> <folder> <new-output-dir>\n       p2p-send stage-rejoin-database <server.json> <state-dir> <folder> <archive-dir> <new-output-db>\n       p2p-send fetch-rejoin-files <server.json> <state-dir> <direct.json> <folder> <staged-db> <new-output-dir>\n       p2p-send verify-rejoin-ready <server.json> <state-dir> <folder> <archive-dir> <staged-db> <staged-files-dir>\n       p2p-send prepare-rejoin-source-swap <server.json> <state-dir> <folder> <archive-dir> <staged-db> <staged-files-dir> <new-sibling-dir>\n       p2p-send prepare-rejoin-state-swap <server.json> <state-dir> <folder> <archive-dir> <staged-db> <staged-files-dir> <new-sibling-dir>\n       p2p-send verify-rejoin-switch-ready <server.json> <state-dir> <folder> <archive-dir> <staged-db> <staged-files-dir> <prepared-source-dir> <prepared-state-dir>",
                 ),
         );
     }
@@ -285,6 +287,15 @@ fn run() -> Result<(), String> {
             Path::new(&args[7]),
         ).map_err(|error| format!("Could not prepare rejoin state: {error:?}"))?;
         println!("Prepared verified database and {files} cached body/bodies beside the active state. Active state and files were not replaced.");
+        return Ok(());
+    }
+    if mode == Some("verify-rejoin-switch-ready") {
+        let files = Sender::verify_rejoin_switch_ready(
+            Path::new(&args[1]), Path::new(&args[2]), Path::new(&args[3]),
+            Path::new(&args[4]), Path::new(&args[5]), Path::new(&args[6]),
+            Path::new(&args[7]), Path::new(&args[8]),
+        ).map_err(|error| format!("Rejoin switch is not ready: {error:?}"))?;
+        println!("Verified both replacement directories and {files} cached body/bodies. Active state and files were not replaced.");
         return Ok(());
     }
     let mut sender = Sender::open(Path::new(&args[1]), Path::new(&args[2]))

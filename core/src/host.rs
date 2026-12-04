@@ -196,6 +196,7 @@ pub struct Sender {
     generation_marker: PathBuf,
     recovery_review_marker: PathBuf,
     recovery_anchor: Option<(PathBuf, PeerId)>,
+    _session_lock: File,
 }
 
 impl Sender {
@@ -272,6 +273,13 @@ impl Sender {
             }
         }
         let share_root = state_root.join(config.share.to_ascii_lowercase());
+        fs::create_dir_all(&share_root).map_err(HostError::Io)?;
+        let session_lock = OpenOptions::new().read(true).write(true).create(true)
+            .truncate(false).open(share_root.join("rejoin-run.lock")).map_err(HostError::Io)?;
+        session_lock.try_lock_shared().map_err(|_| HostError::RejoinIncomplete)?;
+        if share_root.join("rejoin-switch.json").try_exists().map_err(HostError::Io)? {
+            return Err(HostError::RejoinIncomplete);
+        }
         let generation_marker = share_root.join("active-generation");
         let root = share_root.join(config.generation.to_string());
         fs::create_dir_all(&root).map_err(HostError::Io)?;
@@ -353,6 +361,7 @@ impl Sender {
             generation_marker,
             recovery_review_marker: root.join("recovery-review-required"),
             recovery_anchor,
+            _session_lock: session_lock,
         };
         if recovery_only {
             if recovery_behind {
@@ -743,6 +752,77 @@ impl Sender {
         Self::verify_rejoin_ready(
             configuration, state_root, source, archive, staged_db, staged_files,
         )?;
+        Ok(hashes.len())
+    }
+
+    /// Recheck both inert replacement directories against the signed staged
+    /// state and the archived active state before any rename is attempted.
+    pub fn verify_rejoin_switch_ready(
+        configuration: &Path,
+        state_root: &Path,
+        source: &Path,
+        archive: &Path,
+        staged_db: &Path,
+        staged_files: &Path,
+        prepared_source: &Path,
+        prepared_state: &Path,
+    ) -> Result<usize, HostError> {
+        Self::verify_rejoin_ready(
+            configuration, state_root, source, archive, staged_db, staged_files,
+        )?;
+        let sender = Self::open_internal(configuration, state_root, true)?;
+        let (anchor_path, _) = sender.recovery_anchor.as_ref()
+            .ok_or(HostError::Configuration)?;
+        let anchor = read_bounded(anchor_path, MAX_RECOVERY_ANCHOR_BYTES)?;
+        let source = fs::canonicalize(source).map_err(HostError::Io)?;
+        let prepared_source = fs::canonicalize(prepared_source).map_err(HostError::Io)?;
+        let active_state = fs::canonicalize(sender.write_lock.parent()
+            .ok_or(HostError::Configuration)?).map_err(HostError::Io)?;
+        let prepared_state = fs::canonicalize(prepared_state).map_err(HostError::Io)?;
+        if prepared_source.parent() != source.parent()
+            || prepared_state.parent() != active_state.parent()
+            || prepared_source == source || prepared_state == active_state
+        {
+            return Err(HostError::Configuration);
+        }
+        crate::source_review::verify_source_matches_full_archive(
+            &staged_files.join("destination"), &prepared_source,
+        ).map_err(HostError::Io)?;
+        let mut staged = Store::open_pruned_verified(
+            staged_db, &sender.roster, sender.signer.verifying_key().to_bytes(), &anchor,
+        ).map_err(HostError::Store)?;
+        let mut prepared = Store::open_pruned_verified(
+            prepared_state.join("sync.db"), &sender.roster,
+            sender.signer.verifying_key().to_bytes(), &anchor,
+        ).map_err(HostError::Store)?;
+        staged.refresh().map_err(HostError::Store)?;
+        prepared.refresh().map_err(HostError::Store)?;
+        if prepared.authenticated_compaction_plan() != staged.authenticated_compaction_plan()
+            || prepared.event_order() != staged.event_order()
+            || crate::replica::ReplicaSnapshot::capture(prepared.replica())
+                != crate::replica::ReplicaSnapshot::capture(staged.replica())
+            || !prepared.pending_files().map_err(|_| HostError::RejoinIncomplete)?.is_empty()
+        {
+            return Err(HostError::RejoinIncomplete);
+        }
+        let cache = BlobStore::open_existing(prepared_state.join("files"))
+            .map_err(HostError::Io)?;
+        let mut hashes = BTreeSet::new();
+        for object in prepared.replica().objects() {
+            let heads: Vec<_> = prepared.replica().heads(object).collect();
+            if heads.len() != 1 {
+                return Err(HostError::RejoinIncomplete);
+            }
+            if let Some(EntryKind::File(hash)) = heads[0].change.entry().map(|entry| &entry.kind) {
+                hashes.insert(*hash);
+            }
+        }
+        for hash in &hashes {
+            let file = cache.open_candidate(*hash).map_err(HostError::Io)?;
+            let length = file.metadata().map_err(HostError::Io)?.len();
+            drop(file);
+            cache.open_verified(Blob { hash: *hash, length }).map_err(HostError::Io)?;
+        }
         Ok(hashes.len())
     }
 

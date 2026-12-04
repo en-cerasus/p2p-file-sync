@@ -217,6 +217,20 @@ fn lagging_writer_archives_old_state_from_pruned_peer_over_tls() {
         &second_config, &lagging_state, &lagging_source,
         &archive, &staged_db, &staged_files, &prepared_state,
     ).is_err());
+    assert_eq!(Sender::verify_rejoin_switch_ready(
+        &second_config, &lagging_state, &lagging_source,
+        &archive, &staged_db, &staged_files, &prepared_source, &prepared_state,
+    ).unwrap(), 1);
+    let cached = prepared_state.join("files").join(
+        p2p_sync_core::sha256(b"signed chart").iter()
+            .map(|byte| format!("{byte:02x}")).collect::<String>(),
+    );
+    std::fs::write(&cached, b"tampered chart").unwrap();
+    assert!(Sender::verify_rejoin_switch_ready(
+        &second_config, &lagging_state, &lagging_source,
+        &archive, &staged_db, &staged_files, &prepared_source, &prepared_state,
+    ).is_err());
+    std::fs::write(&cached, b"signed chart").unwrap();
     assert_eq!(std::fs::read(&old_db).unwrap(), original_db);
     let listener = first.bind().unwrap();
     direct["address"] = listener.local_addr().unwrap().to_string().into();
@@ -231,6 +245,10 @@ fn lagging_writer_archives_old_state_from_pruned_peer_over_tls() {
     });
     assert_eq!(std::fs::read(&old_db).unwrap(), original_db);
     assert_eq!(std::fs::read(lagging_source.join("offline.tja")).unwrap(), b"unsent chart");
+    let switch_marker = first_state.join(&share).join("rejoin-switch.json");
+    std::fs::write(&switch_marker, b"in progress").unwrap();
+    assert!(matches!(Sender::open(&first_config, &first_state), Err(HostError::RejoinIncomplete)));
+    std::fs::remove_file(switch_marker).unwrap();
 }
 
 #[test]
