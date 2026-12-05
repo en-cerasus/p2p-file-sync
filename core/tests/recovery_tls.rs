@@ -250,6 +250,51 @@ fn lagging_writer_archives_old_state_from_pruned_peer_over_tls() {
     assert!(matches!(Sender::open(&first_config, &first_state), Err(HostError::RejoinIncomplete)));
     assert!(matches!(first.acknowledge_history(&first_source), Err(HostError::RejoinIncomplete)));
     std::fs::remove_file(switch_marker).unwrap();
+    let run_lock = std::fs::OpenOptions::new().read(true).write(true)
+        .open(lagging_state.join(&share).join("rejoin-run.lock")).unwrap();
+    run_lock.lock_shared().unwrap();
+    let activate = std::process::Command::new(env!("CARGO_BIN_EXE_p2p-send"))
+        .arg("activate-rejoin-switch")
+        .args([&second_config, &lagging_state, &lagging_source, &archive,
+            &staged_db, &staged_files, &prepared_source, &prepared_state])
+        .output().unwrap();
+    assert!(!activate.status.success());
+    let marker = lagging_state.join(&share).join("rejoin-switch.json");
+    assert!(marker.is_file());
+    assert!(matches!(Sender::resume_rejoin_switch(&second_config, &lagging_state),
+        Err(HostError::RejoinIncomplete)));
+    drop(run_lock);
+    let original_marker = std::fs::read(&marker).unwrap();
+    let mut changed_marker: serde_json::Value = serde_json::from_slice(&original_marker).unwrap();
+    changed_marker["old_state"] = serde_json::json!(root.path().join("outside-state"));
+    std::fs::write(&marker, changed_marker.to_string()).unwrap();
+    assert!(matches!(Sender::resume_rejoin_switch(&second_config, &lagging_state),
+        Err(HostError::Configuration)));
+    std::fs::write(&marker, &original_marker).unwrap();
+    let switch: serde_json::Value = serde_json::from_slice(&original_marker).unwrap();
+    let old_source = std::path::PathBuf::from(switch["old_source"].as_str().unwrap());
+    let old_state = std::path::PathBuf::from(switch["old_state"].as_str().unwrap());
+    std::fs::rename(&lagging_source, &old_source).unwrap();
+    std::fs::rename(lagging_state.join(&share).join("1"), &old_state).unwrap();
+    std::fs::rename(prepared_source.join("source"), &lagging_source).unwrap();
+    assert!(matches!(Sender::open(&second_config, &lagging_state),
+        Err(HostError::RejoinIncomplete)));
+    std::fs::write(old_source.join("offline.tja"), b"damaged backup").unwrap();
+    assert!(Sender::resume_rejoin_switch(&second_config, &lagging_state).is_err());
+    assert!(marker.is_file());
+    std::fs::write(old_source.join("offline.tja"), b"unsent chart").unwrap();
+    let resume = std::process::Command::new(env!("CARGO_BIN_EXE_p2p-send"))
+        .arg("resume-rejoin-switch").arg(&second_config).arg(&lagging_state)
+        .output().unwrap();
+    assert!(resume.status.success(), "{}", String::from_utf8_lossy(&resume.stderr));
+    assert_eq!(std::fs::read(old_source.join("offline.tja")).unwrap(), b"unsent chart");
+    assert!(old_state.join("sync.db").is_file());
+    assert_eq!(std::fs::read(lagging_source.join("song.tja")).unwrap(), b"signed chart");
+    assert!(!lagging_source.join("offline.tja").exists());
+    assert!(!lagging_state.join(&share).join("rejoin-switch.json").exists());
+    if let Err(error) = Sender::open(&second_config, &lagging_state) {
+        panic!("rejoined host did not reopen: {error:?}");
+    }
 }
 
 #[test]
