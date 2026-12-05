@@ -1203,6 +1203,18 @@ fn receiver_anchor_rejects_restored_old_database_before_touching_destination() {
         pull_from_config(&receiver_config, &state, &destination),
         Err(HostError::Configuration)
     ));
+    let destination_anchor = destination.join("receiver-anchor.bin");
+    std::fs::copy(&anchor, &destination_anchor).unwrap();
+    receiver["recovery_anchor"]["file"] = destination_anchor.to_string_lossy().into_owned().into();
+    std::fs::write(&receiver_config, receiver.to_string()).unwrap();
+    assert!(matches!(
+        pull_from_config(&receiver_config, &state, &destination),
+        Err(HostError::Configuration)
+    ));
+    assert!(matches!(
+        p2p_sync_core::host::recover_receiver_from_anchor(&receiver_config, &state, &destination),
+        Err(HostError::Configuration)
+    ));
     receiver["recovery_anchor"]["file"] = "../receiver-anchor.bin".into();
     std::fs::write(&receiver_config, receiver.to_string()).unwrap();
 

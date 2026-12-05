@@ -189,6 +189,7 @@ pub(crate) struct RecoveryAnchorConfig {
 fn verify_receiver_anchor(
     configuration: &Path,
     state_root: &Path,
+    destination: &Path,
     roster: &Roster,
     store: &mut Store,
     anchor: Option<&RecoveryAnchorConfig>,
@@ -201,7 +202,9 @@ fn verify_receiver_anchor(
     }
     let directory = configuration.parent().ok_or(HostError::Configuration)?;
     let path = fs::canonicalize(directory.join(&anchor.file)).map_err(HostError::Io)?;
-    if path.starts_with(fs::canonicalize(state_root).map_err(HostError::Io)?) {
+    if path.starts_with(fs::canonicalize(state_root).map_err(HostError::Io)?)
+        || path.starts_with(fs::canonicalize(destination).map_err(HostError::Io)?)
+    {
         return Err(HostError::Configuration);
     }
     let wire = read_bounded(&path, MAX_RECOVERY_ANCHOR_BYTES)?;
@@ -2533,7 +2536,7 @@ fn open_local_receiver(
     )?;
     check_generation(&layout.share_root.join("active-generation"), layout.generation, digest, false)?;
     store.enable_event_witness(layout.witness).map_err(HostError::Store)?;
-    verify_receiver_anchor(configuration, state_root, &layout.roster, &mut store,
+    verify_receiver_anchor(configuration, state_root, &layout.destination, &layout.roster, &mut store,
                            layout.recovery_anchor.as_ref(), layout.own_peer)?;
     store.refresh().map_err(HostError::Store)?;
     Ok((store, completed, layout.destination))
@@ -3540,7 +3543,7 @@ pub fn recover_receiver_from_anchor_cancellable(
     )?;
     check_generation(&share_root.join("active-generation"), config.generation, baseline_digest, false)?;
     store.enable_event_witness(witness).map_err(HostError::Store)?;
-    match verify_receiver_anchor(configuration, state_root, &roster, &mut store,
+    match verify_receiver_anchor(configuration, state_root, &destination, &roster, &mut store,
         Some(anchor), Some(reader.verifying_key().to_bytes())) {
         Ok(()) => return Ok(0),
         Err(HostError::Recovery(RecoveryError::Behind(_))) => {}
@@ -3569,7 +3572,7 @@ pub fn recover_receiver_from_anchor_cancellable(
     if !succeeded {
         return Err(HostError::Direct(first_error.expect("at least one configured peer")));
     }
-    verify_receiver_anchor(configuration, state_root, &roster, &mut store,
+    verify_receiver_anchor(configuration, state_root, &destination, &roster, &mut store,
         Some(anchor), Some(reader.verifying_key().to_bytes()))?;
     activate_generation(&share_root.join("active-generation"), config.generation, baseline_digest)?;
     Ok(added)
@@ -3686,7 +3689,7 @@ pub(crate) fn pull_with_originals(
         None,
     )?;
     store.enable_event_witness(witness).map_err(HostError::Store)?;
-    verify_receiver_anchor(configuration, share_root.parent().ok_or(HostError::Configuration)?,
+    verify_receiver_anchor(configuration, share_root.parent().ok_or(HostError::Configuration)?, &destination,
         &roster, &mut store,
         config.recovery_anchor.as_ref(),
         reader.as_ref().map(|key| key.verifying_key().to_bytes()))?;
