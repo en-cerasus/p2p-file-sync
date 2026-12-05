@@ -187,6 +187,40 @@ fn lagging_writer_archives_old_state_from_pruned_peer_over_tls() {
     let mut first = Sender::open(&first_config, &first_state).unwrap();
     assert!(old_first_state.join("sync.db").is_file());
     assert_eq!(plan.journal_tip, original_journal);
+    receiver_settings["recovery_anchor"] = serde_json::json!({
+        "file": first_anchor, "peer": first_hex,
+    });
+    let listener = first.bind().unwrap();
+    receiver_settings["address"] = listener.local_addr().unwrap().to_string().into();
+    std::fs::write(&receiver_direct, receiver_settings.to_string()).unwrap();
+    let receiver_file = receiver_destination.join("song.tja");
+    let before_receiver_file = std::fs::read(&receiver_file).unwrap();
+    let receiver_preview = std::thread::scope(|threads| {
+        let server = threads.spawn(|| first.serve(listener.accept().unwrap().0).unwrap());
+        let preview = p2p_sync_core::host::preview_receiver_rejoin(
+            &receiver_direct, &receiver_state, &receiver_destination,
+        ).unwrap();
+        server.join().unwrap();
+        preview
+    });
+    assert!(receiver_preview.local_prefix_verified);
+    assert!(receiver_preview.differing_paths.is_empty());
+    assert_eq!(std::fs::read(&receiver_file).unwrap(), before_receiver_file);
+    std::fs::write(&receiver_file, b"local receiver edit").unwrap();
+    let listener = first.bind().unwrap();
+    receiver_settings["address"] = listener.local_addr().unwrap().to_string().into();
+    std::fs::write(&receiver_direct, receiver_settings.to_string()).unwrap();
+    let changed_preview = std::thread::scope(|threads| {
+        let server = threads.spawn(|| first.serve(listener.accept().unwrap().0).unwrap());
+        let preview = p2p_sync_core::host::preview_receiver_rejoin(
+            &receiver_direct, &receiver_state, &receiver_destination,
+        ).unwrap();
+        server.join().unwrap();
+        preview
+    });
+    assert_eq!(changed_preview.differing_paths, vec![vec!["song.tja".to_owned()]]);
+    assert_eq!(std::fs::read(&receiver_file).unwrap(), b"local receiver edit");
+    std::fs::write(&receiver_file, before_receiver_file).unwrap();
     let mut second_settings: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&second_config).unwrap()).unwrap();
     second_settings["recovery_anchor"] = serde_json::json!({

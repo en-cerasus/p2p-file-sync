@@ -2449,6 +2449,7 @@ pub enum HostError {
     HistoryReadiness(ReadinessError),
     HistoryAgreement(AgreementError),
     CompactionReadiness(compaction::CompactionReadinessError),
+    RejoinReview(compaction::RejoinError),
     RejoinArchive(RejoinStateArchiveError),
     RejoinIncomplete,
     InactiveGeneration,
@@ -3327,6 +3328,72 @@ pub fn recover_receiver_from_anchor(
     destination: &Path,
 ) -> Result<usize, HostError> {
     recover_receiver_from_anchor_cancellable(configuration, state_root, destination, &|| false)
+}
+
+/// Inspect a receiver against a pinned peer's signed compact baseline. This
+/// leaves the destination and active receiver state in place; callers must
+/// keep both stable until a later backup and switch operation is complete.
+pub fn preview_receiver_rejoin(
+    configuration: &Path,
+    state_root: &Path,
+    destination: &Path,
+) -> Result<compaction::RejoinPreview, HostError> {
+    let layout = local_receiver_layout(configuration, state_root, destination)?;
+    if !layout.state.join("sync.db").is_file() {
+        return Err(HostError::Configuration);
+    }
+    let config: Config = serde_json::from_slice(&read_bounded(configuration, MAX_CONFIG_BYTES)?)
+        .map_err(|_| HostError::Configuration)?;
+    let anchor = config.recovery_anchor.as_ref().ok_or(HostError::Configuration)?;
+    let peer = config.endpoints()?.into_iter().next().ok_or(HostError::Configuration)?;
+    let owner = hex::<32>(&anchor.peer)?;
+    if peer.event_peer != Some(owner) || layout.own_peer == Some(owner) {
+        return Err(HostError::Configuration);
+    }
+    let directory = configuration.parent().ok_or(HostError::Configuration)?;
+    let anchor_path = fs::canonicalize(directory.join(&anchor.file)).map_err(HostError::Io)?;
+    if anchor_path.starts_with(fs::canonicalize(state_root).map_err(HostError::Io)?)
+        || anchor_path.starts_with(&layout.destination)
+    {
+        return Err(HostError::Configuration);
+    }
+    let anchor_wire = read_bounded(&anchor_path, MAX_RECOVERY_ANCHOR_BYTES)?;
+    let key_path = config.event_key.as_ref().ok_or(HostError::Configuration)?;
+    let seed: [u8; 32] = read_bounded(&directory.join(key_path), 32)?
+        .try_into().map_err(|_| HostError::Configuration)?;
+    let signer = PeerSigningKey::from_bytes(&seed);
+    if !layout.roster.is_reader(signer.verifying_key().as_bytes())
+        || layout.own_peer != Some(signer.verifying_key().to_bytes())
+    {
+        return Err(HostError::Configuration);
+    }
+    let completed = BlobStore::open_existing(layout.state.join("files")).map_err(HostError::Io)?;
+    let (mut store, baseline_digest) = open_host_store(
+        &layout.state, &completed, &layout.roster, directory,
+        layout.migration.as_ref(), None,
+    )?;
+    check_generation(&layout.share_root.join("active-generation"), layout.generation, baseline_digest, false)?;
+    store.enable_event_witness(&layout.witness).map_err(HostError::Store)?;
+    match verify_receiver_anchor(configuration, state_root, &layout.destination,
+        &layout.roster, &mut store, Some(anchor), layout.own_peer) {
+        Ok(()) | Err(HostError::Recovery(RecoveryError::Behind(_))) => {}
+        Err(error) => return Err(error),
+    }
+    let (roots, credentials) = read_credentials(
+        configuration, &config.ca_der, &config.certificate_der, &config.private_key_der,
+    )?;
+    let client = Client::with_baseline(
+        roots, credentials, layout.roster.membership().share,
+        layout.roster.membership().generation, baseline_digest,
+    ).map_err(HostError::Tls)?;
+    let bundle = direct::fetch_rejoin_bundle(
+        &client, &peer, Duration::from_secs(15), &layout.roster, owner,
+        &anchor_wire, &signer,
+    ).map_err(HostError::Direct)?;
+    compaction::preview_rejoin(
+        &layout.roster, &mut store, &layout.destination, &bundle, owner,
+        &bundle.plan.anchor_wire,
+    ).map_err(HostError::RejoinReview)
 }
 
 /// Register a receiver's first external anchor from its pinned primary peer.
