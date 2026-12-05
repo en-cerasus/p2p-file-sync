@@ -108,10 +108,38 @@ fn lagging_writer_archives_old_state_from_pruned_peer_over_tls() {
     let mut first = Sender::open(&first_config, &first_state).unwrap();
     let plan = first.seal_compaction_plan(&first_source).unwrap();
     drop(first);
-    rusqlite::Connection::open(&first_db).unwrap().execute(
-        "DELETE FROM journal WHERE position <= ?1", [plan.journal_tip],
-    ).unwrap();
+    let prepared_compaction = first_state.join(&share).join("prepared-compaction");
+    std::fs::write(first_source.join("song.tja"), b"changed after agreement").unwrap();
+    let changed = std::process::Command::new(env!("CARGO_BIN_EXE_p2p-send"))
+        .arg("stage-verified-compaction")
+        .args([&first_config, &first_state, &first_source, &prepared_compaction])
+        .output().unwrap();
+    assert!(!changed.status.success());
+    assert!(!prepared_compaction.exists());
+    std::fs::write(first_source.join("song.tja"), b"signed chart").unwrap();
+    let stage = std::process::Command::new(env!("CARGO_BIN_EXE_p2p-send"))
+        .arg("stage-verified-compaction")
+        .args([&first_config, &first_state, &first_source, &prepared_compaction])
+        .output().unwrap();
+    assert!(stage.status.success(), "{}", String::from_utf8_lossy(&stage.stderr));
+    let repeated = std::process::Command::new(env!("CARGO_BIN_EXE_p2p-send"))
+        .arg("stage-verified-compaction")
+        .args([&first_config, &first_state, &first_source, &prepared_compaction])
+        .output().unwrap();
+    assert!(!repeated.status.success());
+    assert!(prepared_compaction.join("compaction-ready.bin").is_file());
+    let original_journal: i64 = rusqlite::Connection::open(&first_db).unwrap()
+        .query_row("SELECT COUNT(*) FROM journal", [], |row| row.get(0)).unwrap();
+    let compact_journal: i64 = rusqlite::Connection::open(prepared_compaction.join("sync.db"))
+        .unwrap().query_row("SELECT COUNT(*) FROM journal", [], |row| row.get(0)).unwrap();
+    assert!(original_journal > 0);
+    assert_eq!(compact_journal, 0);
+    let old_first_state = first_state.join(&share).join("old-before-compaction");
+    std::fs::rename(first_state.join(&share).join("1"), &old_first_state).unwrap();
+    std::fs::rename(&prepared_compaction, first_state.join(&share).join("1")).unwrap();
     let mut first = Sender::open(&first_config, &first_state).unwrap();
+    assert!(old_first_state.join("sync.db").is_file());
+    assert_eq!(plan.journal_tip, original_journal);
     let mut second_settings: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&second_config).unwrap()).unwrap();
     second_settings["recovery_anchor"] = serde_json::json!({

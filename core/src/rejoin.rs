@@ -333,7 +333,7 @@ pub fn verify_old_state_archive(
     Ok(report)
 }
 
-fn copy_flat(
+pub(crate) fn copy_flat(
     source: &Path,
     destination: &Path,
 ) -> Result<Vec<ArchivedStateFile>, RejoinStateArchiveError> {

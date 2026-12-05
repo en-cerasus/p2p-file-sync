@@ -1600,6 +1600,98 @@ impl Sender {
         Ok(plan)
     }
 
+    /// Compact an independently copied generation directory. The active
+    /// journal, cache, witness files and source remain unchanged.
+    pub fn stage_verified_compaction(
+        &mut self,
+        root: &Path,
+        output: &Path,
+    ) -> Result<compaction::CompactionPlan, HostError> {
+        let _lock = self.lock_state()?;
+        self.ensure_source_review_complete()?;
+        let root = self.validate_source_root(root)?;
+        let (anchor_path, anchor_peer) = self.recovery_anchor.as_ref()
+            .ok_or(HostError::CompactionReadiness(
+                compaction::CompactionReadinessError::MissingExternalAnchor,
+            ))?;
+        let anchor = read_bounded(anchor_path, MAX_RECOVERY_ANCHOR_BYTES)?;
+        let plan = compaction::verify_sealed_compaction_plan(
+            &self.roster, &mut self.store, self.signer.verifying_key().to_bytes(),
+        ).map_err(HostError::CompactionReadiness)?
+            .ok_or(HostError::CompactionReadiness(
+                compaction::CompactionReadinessError::MissingPlan,
+            ))?;
+        let ready = compaction::verify_compaction_readiness(
+            &self.roster, &mut self.store, &self.signer, &root,
+            &self.completed, &anchor, *anchor_peer,
+        ).map_err(HostError::CompactionReadiness)?;
+        if plan.anchor_wire != anchor || plan.anchor_peer != *anchor_peer
+            || plan.frontier != ready.frontier || plan.checkpoint != ready.checkpoint
+            || plan.snapshot_digest != ready.snapshot_digest
+        {
+            return Err(HostError::CompactionReadiness(
+                compaction::CompactionReadinessError::ChangedDuringReview,
+            ));
+        }
+        let state = fs::canonicalize(self.write_lock.parent()
+            .ok_or(HostError::Configuration)?).map_err(HostError::Io)?;
+        let parent = fs::canonicalize(output.parent().ok_or(HostError::Configuration)?)
+            .map_err(HostError::Io)?;
+        let name = output.file_name().and_then(|name| name.to_str())
+            .ok_or(HostError::Configuration)?;
+        if state.parent() != Some(parent.as_path()) || name.parse::<u64>().is_ok()
+            || output.try_exists().map_err(HostError::Io)?
+        {
+            return Err(HostError::Configuration);
+        }
+        let output = parent.join(name);
+        fs::create_dir(&output).map_err(HostError::Io)?;
+        self.store.snapshot_database(&output.join("sync.db"))
+            .map_err(HostError::Store)?;
+        rejoin::copy_flat(&state.join("files"), &output.join("files"))
+            .map_err(HostError::RejoinArchive)?;
+        let witness = self.store.event_witness_path().ok_or(HostError::Configuration)?;
+        rejoin::copy_flat(witness, &output.join("witness"))
+            .map_err(HostError::RejoinArchive)?;
+        let mut staged = Store::open(output.join("sync.db"), self.roster.membership().clone())
+            .map_err(HostError::Store)?;
+        staged.enable_event_witness(output.join("witness"))
+            .map_err(HostError::Store)?;
+        let staged_blobs = BlobStore::open_existing(output.join("files"))
+            .map_err(HostError::Io)?;
+        let staged_plan = compaction::prune_verified_history(
+            &self.roster, &mut staged, &self.signer, &root,
+            &staged_blobs, &anchor, *anchor_peer,
+        ).map_err(HostError::CompactionReadiness)?;
+        if staged_plan != plan {
+            return Err(HostError::RejoinIncomplete);
+        }
+        drop(staged);
+        let mut verified = Store::open_pruned_verified(
+            output.join("sync.db"), &self.roster,
+            self.signer.verifying_key().to_bytes(), &anchor,
+        ).map_err(HostError::Store)?;
+        verified.enable_event_witness(output.join("witness"))
+            .map_err(HostError::Store)?;
+        verified.verify_event_witness().map_err(HostError::Store)?;
+        if crate::replica::ReplicaSnapshot::capture(verified.replica())
+                != crate::replica::ReplicaSnapshot::capture(self.store.replica())
+            || !crate::source_review::candidates(&root, verified.replica())
+                .map_err(HostError::Io)?.is_empty()
+        {
+            return Err(HostError::RejoinIncomplete);
+        }
+        let current = compaction::verify_sealed_compaction_plan(
+            &self.roster, &mut self.store, self.signer.verifying_key().to_bytes(),
+        ).map_err(HostError::CompactionReadiness)?;
+        if current.as_ref() != Some(&plan) {
+            return Err(HostError::RejoinIncomplete);
+        }
+        let marker = crate::sha256(&crate::store::encode(&plan).map_err(HostError::Store)?);
+        write_bundle_file(&output, "compaction-ready.bin", &marker)?;
+        Ok(plan)
+    }
+
     /// Explicitly exchange previously issued proofs with a configured peer.
     /// This is separate from the regular sync session for older app versions.
     pub fn exchange_history_acknowledgements(
