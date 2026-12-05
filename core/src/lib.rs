@@ -403,6 +403,54 @@ pub unsafe extern "C" fn p2p_sync_recover_receiver_v1(
     }
 }
 
+/// Preview a pinned peer's signed compact baseline and local destination
+/// differences without replacing active receiver data. The callback receives
+/// one UTF-8 JSON object and must copy it before returning.
+///
+/// # Safety
+/// Path buffers must remain readable for this call. The callback must not
+/// unwind, and `context` must remain valid until it returns.
+#[no_mangle]
+pub unsafe extern "C" fn p2p_sync_preview_receiver_rejoin_v1(
+    config: *const u8, config_len: usize,
+    state: *const u8, state_len: usize,
+    destination: *const u8, destination_len: usize,
+    callback: Option<OriginalsCallback>,
+    context: *mut std::ffi::c_void,
+) -> i32 {
+    let paths = [
+        (config, config_len), (state, state_len), (destination, destination_len),
+    ];
+    let Some(paths) = paths.map(|(path, len)| unsafe { borrowed_text(path, len, 32_768) })
+        .into_iter().collect::<Option<Vec<_>>>() else {
+        return INVALID_ARGUMENT;
+    };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let preview = host::preview_receiver_rejoin(
+            std::path::Path::new(paths[0]),
+            std::path::Path::new(paths[1]),
+            std::path::Path::new(paths[2]),
+        ).map_err(host_error_code)?;
+        serde_json::to_vec(&serde_json::json!({
+            "local_frontier_peers": preview.local_frontier.len(),
+            "baseline_frontier_peers": preview.baseline_frontier.len(),
+            "local_later_events": preview.local_events_after_baseline.len(),
+            "differing_paths": preview.differing_paths,
+            "local_prefix_verified": preview.local_prefix_verified,
+        })).map_err(|_| 6)
+    }));
+    match result {
+        Ok(Ok(json)) => {
+            if let Some(callback) = callback {
+                callback(context, json.as_ptr(), json.len());
+            }
+            OK
+        }
+        Ok(Err(code)) => code,
+        Err(_) => 6,
+    }
+}
+
 /// Refresh a pinned receiver anchor before iOS resumes pending file changes.
 /// This call never changes files in the destination directory.
 ///

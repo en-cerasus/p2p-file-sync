@@ -206,6 +206,29 @@ fn lagging_writer_archives_old_state_from_pruned_peer_over_tls() {
     assert!(receiver_preview.local_prefix_verified);
     assert!(receiver_preview.differing_paths.is_empty());
     assert_eq!(std::fs::read(&receiver_file).unwrap(), before_receiver_file);
+    extern "C" fn save_preview(context: *mut std::ffi::c_void, data: *const u8, len: usize) {
+        let output = unsafe { &mut *context.cast::<Vec<u8>>() };
+        output.extend_from_slice(unsafe { std::slice::from_raw_parts(data, len) });
+    }
+    let listener = first.bind().unwrap();
+    receiver_settings["address"] = listener.local_addr().unwrap().to_string().into();
+    std::fs::write(&receiver_direct, receiver_settings.to_string()).unwrap();
+    let mut preview_json = Vec::<u8>::new();
+    std::thread::scope(|threads| {
+        let server = threads.spawn(|| first.serve(listener.accept().unwrap().0).unwrap());
+        let [config, state, destination] =
+            [&receiver_direct, &receiver_state, &receiver_destination]
+                .map(|path| path.to_str().unwrap().as_bytes());
+        assert_eq!(unsafe { p2p_sync_core::p2p_sync_preview_receiver_rejoin_v1(
+            config.as_ptr(), config.len(), state.as_ptr(), state.len(),
+            destination.as_ptr(), destination.len(), Some(save_preview),
+            (&mut preview_json as *mut Vec<u8>).cast(),
+        ) }, 0);
+        server.join().unwrap();
+    });
+    let preview_value: serde_json::Value = serde_json::from_slice(&preview_json).unwrap();
+    assert_eq!(preview_value["local_prefix_verified"], true);
+    assert_eq!(preview_value["differing_paths"].as_array().unwrap().len(), 0);
     std::fs::write(&receiver_file, b"local receiver edit").unwrap();
     let listener = first.bind().unwrap();
     receiver_settings["address"] = listener.local_addr().unwrap().to_string().into();

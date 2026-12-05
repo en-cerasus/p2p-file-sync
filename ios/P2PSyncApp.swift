@@ -199,6 +199,52 @@ private actor SyncRunner {
             cancellation.cancel()
         }
     }
+
+    func runRejoinPreview(folder: URL, cancellation: SyncCore.Cancellation,
+                          onRoute: @escaping @Sendable (String) -> Void = { _ in }) async throws -> SyncCore.RejoinPreview {
+        guard !running else { throw Failure.busy }
+        try Task.checkCancellation()
+        running = true
+        defer { running = false }
+        return try await withTaskCancellationHandler {
+            try await Task.detached(priority: .utility) {
+                guard folder.startAccessingSecurityScopedResource() else {
+                    throw Failure.permissionUnavailable
+                }
+                defer { folder.stopAccessingSecurityScopedResource() }
+                let manager = FileManager.default
+                let state = try manager.url(for: .applicationSupportDirectory, in: .userDomainMask,
+                                            appropriateFor: nil, create: true)
+                    .appendingPathComponent("P2PSync", isDirectory: true)
+                let destination = try manager.url(for: .documentDirectory, in: .userDomainMask,
+                                                  appropriateFor: nil, create: true)
+                    .appendingPathComponent("P2PSync", isDirectory: true)
+                try manager.createDirectory(at: destination, withIntermediateDirectories: true)
+                let rtc = folder.appendingPathComponent("rtc.json")
+                let bridgeStop = SyncCore.Cancellation()
+                defer { bridgeStop.cancel() }
+                if manager.fileExists(atPath: rtc.path) {
+                    let ready = BridgeReady()
+                    Task.detached(priority: .utility) {
+                        try? SyncCore.runRTCBridge(configuration: rtc, cancellation: bridgeStop) { status in
+                            if status == "ready" { ready.finish(connected: true) }
+                            if status == "failed" { ready.finish(connected: false) }
+                            if status.hasPrefix("route:") || status == "relay-limit" { onRoute(status) }
+                        }
+                        ready.finish(connected: false)
+                    }
+                    guard await waitForBridge(ready, cancellation: cancellation) else {
+                        throw SyncCore.CoreError.rtcFailed(5)
+                    }
+                }
+                return try SyncCore.previewReceiverRejoin(
+                    configuration: folder.appendingPathComponent("direct.json"),
+                    state: state, destination: destination)
+            }.value
+        } onCancel: {
+            cancellation.cancel()
+        }
+    }
 }
 
 @MainActor
@@ -251,6 +297,8 @@ struct DirectSyncView: View {
                 Button("同期を開始") { Task { await sync() } }
                     .disabled(configFolder == nil)
                 Button("履歴だけを復旧") { Task { await recoverHistory() } }
+                    .disabled(configFolder == nil)
+                Button("復帰前の差分を確認") { Task { await previewRejoin() } }
                     .disabled(configFolder == nil)
             }
             .disabled(syncing)
@@ -499,6 +547,46 @@ struct DirectSyncView: View {
             result = pullFailureMessage(status)
         } catch {
             result = "履歴を復旧できませんでした。接続先と設定を確認してください。"
+        }
+    }
+
+    private func previewRejoin() async {
+        guard let configFolder, !syncing, phase == .active, !pickingFolder else { return }
+        automaticSync = false
+        syncing = true
+        stopping = false
+        result = "復帰基準と同期先を確認中…"
+        rtcRouteStatus = ""
+        let cancellation = SyncCore.Cancellation()
+        syncCancellation = cancellation
+        let executionTime = SyncExecutionTime(cancellation: cancellation)
+        defer {
+            executionTime.end()
+            syncing = false
+            syncCancellation = nil
+            stopping = false
+        }
+        do {
+            let preview = try await SyncRunner.shared.runRejoinPreview(
+                folder: configFolder, cancellation: cancellation) { route in
+                    Task { @MainActor in rtcRouteStatus = rtcStatusText(route) }
+                }
+            if cancellation.isCancelled() {
+                result = "確認を中断しました。同期先は切り替えていません。"
+                return
+            }
+            let paths = preview.differing_paths.prefix(5).map { $0.joined(separator: "/") }
+            let sample = paths.isEmpty ? "" : "\n差分の例: " + paths.joined(separator: "、")
+            result = "署名済みの復帰基準を確認しました。同期先との差分 \(preview.differing_paths.count) 件、基準より後のローカル履歴 \(preview.local_later_events) 件。\(sample)\n現在のファイルと同期状態は切り替えていません。"
+        } catch SyncRunner.Failure.busy {
+            result = "別の同期が進行中です。"
+        } catch SyncRunner.Failure.permissionUnavailable {
+            self.configFolder = nil
+            result = "接続設定フォルダーを開けませんでした。もう一度選択してください。"
+        } catch SyncCore.CoreError.rejoinPreviewFailed(let status) {
+            result = pullFailureMessage(status)
+        } catch {
+            result = "復帰基準を確認できませんでした。接続先と設定を確認してください。"
         }
     }
 

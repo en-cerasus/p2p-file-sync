@@ -23,6 +23,7 @@ enum SyncCore {
         case incompatibleABI(UInt32)
         case hashingFailed(Int32)
         case pullFailed(Int32)
+        case rejoinPreviewFailed(Int32)
         case pullFailedAfterRecovery(Int32, UInt64, UInt64)
         case missingOriginalsReport
         case writerFailed(Int32)
@@ -119,6 +120,14 @@ enum SyncCore {
         let historyBytes: UInt64
         let historyMissing: UInt64
         let historyAckStatus: Int32
+    }
+
+    struct RejoinPreview: Decodable, Sendable {
+        let local_frontier_peers: Int
+        let baseline_frontier_peers: Int
+        let local_later_events: Int
+        let differing_paths: [[String]]
+        let local_prefix_verified: Bool
     }
 
     private struct PendingFile: Codable {
@@ -1088,5 +1097,34 @@ enum SyncCore {
         }
         guard status == P2P_SYNC_OK else { throw CoreError.pullFailed(status) }
         return added
+    }
+
+    static func previewReceiverRejoin(configuration: URL, state: URL,
+                                      destination: URL) throws -> RejoinPreview {
+        let config = Array(configuration.path.utf8)
+        let storage = Array(state.path.utf8)
+        let output = Array(destination.path.utf8)
+        var context = PullContext(cancellation: Cancellation(), json: nil)
+        let status = withUnsafeMutablePointer(to: &context) { pointer in
+            config.withUnsafeBufferPointer { configBytes in
+                storage.withUnsafeBufferPointer { stateBytes in
+                    output.withUnsafeBufferPointer { outputBytes in
+                        p2p_sync_preview_receiver_rejoin_v1(
+                            configBytes.baseAddress, configBytes.count,
+                            stateBytes.baseAddress, stateBytes.count,
+                            outputBytes.baseAddress, outputBytes.count,
+                            { context, data, length in
+                                guard let context, let data else { return }
+                                context.assumingMemoryBound(to: PullContext.self).pointee.json =
+                                    Data(bytes: data, count: length)
+                            }, UnsafeMutableRawPointer(pointer)
+                        )
+                    }
+                }
+            }
+        }
+        guard status == P2P_SYNC_OK else { throw CoreError.rejoinPreviewFailed(status) }
+        guard let json = context.json else { throw CoreError.missingOriginalsReport }
+        return try JSONDecoder().decode(RejoinPreview.self, from: json)
     }
 }
