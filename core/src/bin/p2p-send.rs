@@ -106,6 +106,8 @@ fn run() -> Result<(), String> {
                 | "verify-rejoin-switch-ready"
                 | "activate-rejoin-switch"
                 | "resume-rejoin-switch"
+                | "activate-staged-compaction"
+                | "resume-staged-compaction"
         )
     ) || (mode == Some("publish") && args.len() < 4)
         || (matches!(mode, Some("publish-tree" | "refresh-tree" | "acknowledge-history" | "compaction-readiness" | "seal-compaction-plan" | "verify-compaction-plan")) && args.len() != 4)
@@ -143,6 +145,8 @@ fn run() -> Result<(), String> {
         || (mode == Some("verify-rejoin-switch-ready") && args.len() != 9)
         || (mode == Some("activate-rejoin-switch") && args.len() != 9)
         || (mode == Some("resume-rejoin-switch") && args.len() != 3)
+        || (mode == Some("activate-staged-compaction") && args.len() != 5)
+        || (mode == Some("resume-staged-compaction") && args.len() != 3)
         || (mode == Some("conflicts") && args.len() != 3)
         || (mode == Some("resolve") && args.len() < 5)
         || (mode == Some("history") && args.len() != 3)
@@ -156,7 +160,7 @@ fn run() -> Result<(), String> {
             "Usage: p2p-send setup <new-dir> <bind-ip:port> <peer-ip:port> [receivers] [writers]\n       p2p-send publish <server.json> <state-dir> <file> [file ...]\n       p2p-send publish-tree <server.json> <state-dir> <folder>\n       p2p-send refresh-tree <server.json> <state-dir> <folder>\n       p2p-send review-recovered-source <server.json> <state-dir> <folder>\n       p2p-send archive-recovered-source <server.json> <state-dir> <folder> <new-output-dir>\n       p2p-send verify-recovered-source-archive <archive-dir>\n       p2p-send preview-recovered-source-archive <server.json> <state-dir> <archive-dir>\n       p2p-send adopt-recovered-source-file <server.json> <state-dir> <archive-dir> <shared/path>\n       p2p-send adopt-recovered-source-directory <server.json> <state-dir> <archive-dir> <shared/path>\n       p2p-send resume-tree-refresh <server.json> <state-dir> <folder>\n       p2p-send update <server.json> <state-dir> <shared/path> <source>\n       p2p-send delete <server.json> <state-dir> <shared/path>\n       p2p-send move <server.json> <state-dir> <old/path> <new/path>\n       p2p-send conflicts <server.json> <state-dir>\n       p2p-send history <server.json> <state-dir>\n       p2p-send restore <server.json> <state-dir> <archive-id> <reviewed-current-id>\n       p2p-send catch-up <server.json> <state-dir> <direct.json>\n       p2p-send pull <direct.json> <receiver-state-dir> <destination>\n       p2p-send recover-receiver-from-anchor <direct.json> <receiver-state-dir> <destination>\n       p2p-send register-receiver-recovery-anchor <direct.json> <receiver-state-dir> <destination> <new-output-file>\n       p2p-send refresh-receiver-recovery-anchor <direct.json> <receiver-state-dir> <destination>\n       p2p-send rtc-bridge <rtc.json>\n       p2p-send export-recovery-anchor <server.json> <state-dir> <new-output-file>\n       p2p-send fetch-recovery-anchor <server.json> <state-dir> <direct.json> <trusted-peer-id> <new-output-file>\n       p2p-send register-recovery-anchor <server.json> <state-dir> <direct.json> <trusted-peer-id> <new-output-file>\n       p2p-send recover-from-anchor <server.json> <state-dir> <direct.json>\n       p2p-send refresh-recovery-anchor <server.json> <state-dir> <direct.json>\n       p2p-send archive-isolated-generation <old-server.json> <old-state-dir> <next-server.json> <administrator-public-key> <bundle-dir> <new-output-dir>\n       p2p-send verify-isolated-archive <old-server.json> <next-server.json> <administrator-public-key> <bundle-dir> <archive-dir>\n       p2p-send import-confirmations <server.json> <server-state-dir> <direct.json> <receiver-state-dir> <destination>\n       p2p-send prepare-generation <server.json> <state-dir> <next-server.json> <administrator-seed-file> <new-dir>\n       p2p-send verify-generation <previous-server.json> <next-server.json> <administrator-public-key> <bundle-dir>\n       p2p-send resolve <server.json> <state-dir> <chosen-id> <other-id> [other-id ...]\n       p2p-send serve <server.json> <state-dir>\n       p2p-send serve-peer <server.json> <state-dir> <direct.json> <interval-seconds> [receiver-state-dir destination]\n       p2p-send serve-tree <server.json> <state-dir> <folder> <interval-seconds>"
                 .replace(
                     "p2p-send refresh-tree <server.json> <state-dir> <folder>",
-                    "p2p-send refresh-tree <server.json> <state-dir> <folder>\n       p2p-send acknowledge-history <server.json> <state-dir> <folder>\n       p2p-send compaction-readiness <server.json> <state-dir> <folder>\n       p2p-send seal-compaction-plan <server.json> <state-dir> <folder>\n       p2p-send verify-compaction-plan <server.json> <state-dir> <folder>\n       p2p-send stage-verified-compaction <server.json> <state-dir> <folder> <new-sibling-dir>",
+                    "p2p-send refresh-tree <server.json> <state-dir> <folder>\n       p2p-send acknowledge-history <server.json> <state-dir> <folder>\n       p2p-send compaction-readiness <server.json> <state-dir> <folder>\n       p2p-send seal-compaction-plan <server.json> <state-dir> <folder>\n       p2p-send verify-compaction-plan <server.json> <state-dir> <folder>\n       p2p-send stage-verified-compaction <server.json> <state-dir> <folder> <new-sibling-dir>\n       p2p-send activate-staged-compaction <server.json> <state-dir> <folder> <prepared-state-dir>\n       p2p-send resume-staged-compaction <server.json> <state-dir>",
                 )
                 .replace(
                     "p2p-send catch-up <server.json> <state-dir> <direct.json>",
@@ -320,6 +324,21 @@ fn run() -> Result<(), String> {
         ).map_err(|error| format!("Could not resume rejoin switch: {error:?}"))?;
         println!("Completed rejoin switch. Old source: {}. Old state: {}.",
             old_source.display(), old_state.display());
+        return Ok(());
+    }
+    if mode == Some("activate-staged-compaction") {
+        let old_state = Sender::activate_staged_compaction(
+            Path::new(&args[1]), Path::new(&args[2]),
+            Path::new(&args[3]), Path::new(&args[4]),
+        ).map_err(|error| format!("Could not activate staged compaction: {error:?}"))?;
+        println!("Activated compact state. Old generation retained at {}.", old_state.display());
+        return Ok(());
+    }
+    if mode == Some("resume-staged-compaction") {
+        let old_state = Sender::resume_staged_compaction(
+            Path::new(&args[1]), Path::new(&args[2]),
+        ).map_err(|error| format!("Could not resume staged compaction: {error:?}"))?;
+        println!("Completed compact state switch. Old generation retained at {}.", old_state.display());
         return Ok(());
     }
     let mut sender = Sender::open(Path::new(&args[1]), Path::new(&args[2]))

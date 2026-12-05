@@ -167,6 +167,18 @@ struct RejoinSwitch {
     staged_files: PathBuf,
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct CompactionSwitch {
+    version: u8,
+    configuration: PathBuf,
+    state_root: PathBuf,
+    source: PathBuf,
+    state: PathBuf,
+    old_state: PathBuf,
+    prepared_state: PathBuf,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RecoveryAnchorConfig {
@@ -292,7 +304,9 @@ impl Sender {
         let session_lock = OpenOptions::new().read(true).write(true).create(true)
             .truncate(false).open(share_root.join("rejoin-run.lock")).map_err(HostError::Io)?;
         session_lock.try_lock_shared().map_err(|_| HostError::RejoinIncomplete)?;
-        if share_root.join("rejoin-switch.json").try_exists().map_err(HostError::Io)? {
+        if share_root.join("rejoin-switch.json").try_exists().map_err(HostError::Io)?
+            || share_root.join("compaction-switch.json").try_exists().map_err(HostError::Io)?
+        {
             return Err(HostError::RejoinIncomplete);
         }
         let generation_marker = share_root.join("active-generation");
@@ -450,6 +464,7 @@ impl Sender {
         let source = sender.validate_source_root(source)?;
         let share_root = sender.generation_marker.parent().ok_or(HostError::Configuration)?;
         let generation_root = sender.write_lock.parent().ok_or(HostError::Configuration)?;
+        ensure_sender_generation_exclusive(generation_root)?;
         rejoin::archive_old_state(
             &sender.roster, &mut sender.store, &source, share_root,
             &generation_root.join("files"), output, &bundle, owner,
@@ -588,6 +603,9 @@ impl Sender {
         let _lock = sender.lock_state()?;
         let source = sender.validate_source_root(source)?;
         let state_root = fs::canonicalize(state_root).map_err(HostError::Io)?;
+        ensure_sender_generation_exclusive(
+            sender.write_lock.parent().ok_or(HostError::Configuration)?,
+        )?;
         let archive = fs::canonicalize(archive).map_err(HostError::Io)?;
         let staged_db = fs::canonicalize(staged_db).map_err(HostError::Io)?;
         let staged_files = fs::canonicalize(staged_files).map_err(HostError::Io)?;
@@ -948,6 +966,8 @@ impl Sender {
     fn check_generation(&self) -> Result<(), HostError> {
         if self.generation_marker.parent().ok_or(HostError::Configuration)?
             .join("rejoin-switch.json").try_exists().map_err(HostError::Io)?
+            || self.generation_marker.parent().ok_or(HostError::Configuration)?
+                .join("compaction-switch.json").try_exists().map_err(HostError::Io)?
         {
             return Err(HostError::RejoinIncomplete);
         }
@@ -1635,6 +1655,7 @@ impl Sender {
         }
         let state = fs::canonicalize(self.write_lock.parent()
             .ok_or(HostError::Configuration)?).map_err(HostError::Io)?;
+        ensure_sender_generation_exclusive(&state)?;
         let parent = fs::canonicalize(output.parent().ok_or(HostError::Configuration)?)
             .map_err(HostError::Io)?;
         let name = output.file_name().and_then(|name| name.to_str())
@@ -1690,6 +1711,85 @@ impl Sender {
         let marker = crate::sha256(&crate::store::encode(&plan).map_err(HostError::Store)?);
         write_bundle_file(&output, "compaction-ready.bin", &marker)?;
         Ok(plan)
+    }
+
+    /// Activate a verified compact generation while retaining the old one.
+    /// The durable marker allows the operation to resume after interruption.
+    pub fn activate_staged_compaction(
+        configuration: &Path,
+        state_root: &Path,
+        source: &Path,
+        prepared_state: &Path,
+    ) -> Result<PathBuf, HostError> {
+        let mut sender = Self::open(configuration, state_root)?;
+        sender.verify_compaction_plan(source)?;
+        let source = sender.validate_source_root(source)?;
+        let state = fs::canonicalize(sender.write_lock.parent()
+            .ok_or(HostError::Configuration)?).map_err(HostError::Io)?;
+        let prepared_state = fs::canonicalize(prepared_state).map_err(HostError::Io)?;
+        if prepared_state.parent() != state.parent() || prepared_state == state {
+            return Err(HostError::Configuration);
+        }
+        let mut random = [0_u8; 16];
+        getrandom::fill(&mut random)
+            .map_err(|error| HostError::Io(std::io::Error::other(error.to_string())))?;
+        let id: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+        let old_state = state.with_file_name(format!(
+            "{}.compaction-old-{id}",
+            state.file_name().and_then(|name| name.to_str()).ok_or(HostError::Configuration)?,
+        ));
+        if old_state.try_exists().map_err(HostError::Io)? {
+            return Err(HostError::Configuration);
+        }
+        let plan = CompactionSwitch {
+            version: 1,
+            configuration: fs::canonicalize(configuration).map_err(HostError::Io)?,
+            state_root: fs::canonicalize(state_root).map_err(HostError::Io)?,
+            source,
+            state,
+            old_state,
+            prepared_state,
+        };
+        let config: SenderConfig = serde_json::from_slice(
+            &read_bounded(configuration, MAX_CONFIG_BYTES)?,
+        ).map_err(|_| HostError::Configuration)?;
+        verify_compaction_switch(&plan, &config)?;
+        let _lock = sender.lock_state()?;
+        let bytes = serde_json::to_vec_pretty(&plan).map_err(|_| HostError::Configuration)?;
+        write_bundle_file(plan.state.parent().ok_or(HostError::Configuration)?,
+            "compaction-switch.json", &bytes)?;
+        drop(_lock);
+        drop(sender);
+        Self::resume_staged_compaction(configuration, state_root)
+    }
+
+    pub fn resume_staged_compaction(
+        configuration: &Path,
+        state_root: &Path,
+    ) -> Result<PathBuf, HostError> {
+        let config: SenderConfig = serde_json::from_slice(
+            &read_bounded(configuration, MAX_CONFIG_BYTES)?,
+        ).map_err(|_| HostError::Configuration)?;
+        let state_root = fs::canonicalize(state_root).map_err(HostError::Io)?;
+        let share_root = state_root.join(config.share.to_ascii_lowercase());
+        let marker = share_root.join("compaction-switch.json");
+        let plan: CompactionSwitch = serde_json::from_slice(&read_bounded(&marker, 32 * 1024)?)
+            .map_err(|_| HostError::Configuration)?;
+        validate_compaction_switch(&plan, configuration, &state_root,
+            &config.share, config.generation)?;
+        let session = OpenOptions::new().read(true).write(true).create(false)
+            .open(share_root.join("rejoin-run.lock")).map_err(HostError::Io)?;
+        session.try_lock().map_err(|_| HostError::RejoinIncomplete)?;
+        verify_compaction_switch(&plan, &config)?;
+        if !plan.old_state.try_exists().map_err(HostError::Io)? {
+            fs::rename(&plan.state, &plan.old_state).map_err(HostError::Io)?;
+        }
+        if !plan.state.try_exists().map_err(HostError::Io)? {
+            fs::rename(&plan.prepared_state, &plan.state).map_err(HostError::Io)?;
+        }
+        verify_compaction_switch(&plan, &config)?;
+        fs::remove_file(&marker).map_err(HostError::Io)?;
+        Ok(plan.old_state)
     }
 
     /// Explicitly exchange previously issued proofs with a configured peer.
@@ -2812,10 +2912,148 @@ fn read_sender_roster(configuration: &Path) -> Result<Roster, HostError> {
     build_roster(&config.share, config.generation, config.members)
 }
 
+/// A generation that contains receiver-owned subdirectories cannot be
+/// replaced by a sender-only staging tree without losing those states.
+fn ensure_sender_generation_exclusive(path: &Path) -> Result<(), HostError> {
+    for entry in fs::read_dir(path).map_err(HostError::Io)? {
+        let entry = entry.map_err(HostError::Io)?;
+        let name = entry.file_name();
+        let name = name.to_str().ok_or(HostError::Configuration)?;
+        let kind = entry.file_type().map_err(HostError::Io)?;
+        let allowed = match name {
+            "files" | "witness" => kind.is_dir(),
+            "sync.db" | "sync.db-wal" | "sync.db-shm" | "write.lock"
+            | "recovery-review-required" | "compaction-ready.bin" => kind.is_file(),
+            _ => false,
+        };
+        if !allowed {
+            return Err(HostError::Configuration);
+        }
+    }
+    Ok(())
+}
+
 fn sibling_path(path: &Path) -> Result<PathBuf, HostError> {
     Ok(fs::canonicalize(path.parent().ok_or(HostError::Configuration)?)
         .map_err(HostError::Io)?
         .join(path.file_name().ok_or(HostError::Configuration)?))
+}
+
+fn validate_compaction_switch(
+    plan: &CompactionSwitch,
+    configuration: &Path,
+    state_root: &Path,
+    share: &str,
+    generation: u64,
+) -> Result<(), HostError> {
+    let state_name = generation.to_string();
+    let backup_name = plan.old_state.file_name().and_then(|name| name.to_str())
+        .ok_or(HostError::Configuration)?;
+    let id = backup_name.strip_prefix(&format!("{state_name}.compaction-old-"))
+        .ok_or(HostError::Configuration)?;
+    if plan.version != 1 || id.len() != 32 || !id.bytes().all(|byte| byte.is_ascii_hexdigit())
+        || plan.configuration != fs::canonicalize(configuration).map_err(HostError::Io)?
+        || plan.state_root != state_root
+        || plan.state != state_root.join(share.to_ascii_lowercase()).join(&state_name)
+        || fs::canonicalize(&plan.source).map_err(HostError::Io)? != plan.source
+        || plan.source.starts_with(state_root) || state_root.starts_with(&plan.source)
+        || plan.configuration.starts_with(&plan.source)
+        || plan.prepared_state == plan.state || plan.prepared_state == plan.old_state
+        || plan.old_state.parent() != plan.state.parent()
+        || plan.prepared_state.parent() != plan.state.parent()
+    {
+        return Err(HostError::Configuration);
+    }
+    for path in [&plan.state, &plan.old_state, &plan.prepared_state] {
+        if sibling_path(path)? != *path {
+            return Err(HostError::Configuration);
+        }
+        match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Err(HostError::Configuration),
+        }
+    }
+    Ok(())
+}
+
+fn verify_compaction_switch(
+    plan: &CompactionSwitch,
+    config: &SenderConfig,
+) -> Result<(), HostError> {
+    let old_present = plan.old_state.try_exists().map_err(HostError::Io)?;
+    let state_present = plan.state.try_exists().map_err(HostError::Io)?;
+    let prepared_present = plan.prepared_state.try_exists().map_err(HostError::Io)?;
+    if (!old_present && !state_present)
+        || (old_present && state_present && prepared_present)
+        || (!prepared_present && !(old_present && state_present))
+    {
+        return Err(HostError::RejoinIncomplete);
+    }
+    let roster = read_sender_roster(&plan.configuration)?;
+    let anchor = config.recovery_anchor.as_ref().ok_or(HostError::Configuration)?;
+    let owner = hex::<32>(&anchor.peer)?;
+    let anchor_path = fs::canonicalize(plan.configuration.parent()
+        .ok_or(HostError::Configuration)?.join(&anchor.file)).map_err(HostError::Io)?;
+    if anchor_path.starts_with(&plan.state_root) {
+        return Err(HostError::Configuration);
+    }
+    let anchor_wire = read_bounded(&anchor_path, MAX_RECOVERY_ANCHOR_BYTES)?;
+    let seed: [u8; 32] = read_bounded(
+        &plan.configuration.parent().ok_or(HostError::Configuration)?.join(&config.event_key), 32,
+    )?.try_into().map_err(|_| HostError::Configuration)?;
+    let signer = PeerSigningKey::from_bytes(&seed);
+    let local_peer = signer.verifying_key().to_bytes();
+    let old_state = if old_present { &plan.old_state } else { &plan.state };
+    ensure_sender_generation_exclusive(old_state)?;
+    let mut old = Store::open(old_state.join("sync.db"), roster.membership().clone())
+        .map_err(HostError::Store)?;
+    let witness = plan.state.parent().ok_or(HostError::Configuration)?
+        .join("witness").join(config.generation.to_string()).join("sender");
+    old.enable_event_witness(&witness).map_err(HostError::Store)?;
+    let old_blobs = BlobStore::open_existing(old_state.join("files")).map_err(HostError::Io)?;
+    let sealed = compaction::verify_sealed_compaction_plan(&roster, &mut old, local_peer)
+        .map_err(HostError::CompactionReadiness)?
+        .ok_or(HostError::CompactionReadiness(
+            compaction::CompactionReadinessError::MissingPlan,
+        ))?;
+    let ready = compaction::verify_compaction_readiness(
+        &roster, &mut old, &signer, &plan.source,
+        &old_blobs, &anchor_wire, owner,
+    ).map_err(HostError::CompactionReadiness)?;
+    if sealed.anchor_wire != anchor_wire || sealed.anchor_peer != owner
+        || sealed.frontier != ready.frontier || sealed.checkpoint != ready.checkpoint
+        || sealed.snapshot_digest != ready.snapshot_digest
+    {
+        return Err(HostError::RejoinIncomplete);
+    }
+    let next_state = if prepared_present { &plan.prepared_state } else { &plan.state };
+    let mut next = Store::open_pruned_verified(
+        next_state.join("sync.db"), &roster, local_peer, &anchor_wire,
+    ).map_err(HostError::Store)?;
+    next.enable_event_witness(next_state.join("witness"))
+        .map_err(HostError::Store)?;
+    next.verify_event_witness().map_err(HostError::Store)?;
+    recovery::verify_anchor(&roster, &mut next, &anchor_wire, owner)
+        .map_err(HostError::Recovery)?;
+    if next.authenticated_compaction_plan() != Some(&sealed)
+        || crate::replica::ReplicaSnapshot::capture(next.replica())
+            != crate::replica::ReplicaSnapshot::capture(old.replica())
+        || !crate::source_review::candidates(&plan.source, next.replica())
+            .map_err(HostError::Io)?.is_empty()
+        || fs::read(next_state.join("compaction-ready.bin")).map_err(HostError::Io)?
+            != crate::sha256(&crate::store::encode(&sealed).map_err(HostError::Store)?)
+    {
+        return Err(HostError::RejoinIncomplete);
+    }
+    let cache = BlobStore::open_existing(next_state.join("files")).map_err(HostError::Io)?;
+    for hash in next.retained_recovery_contents().map_err(HostError::Store)? {
+        let file = cache.open_candidate(hash).map_err(HostError::Io)?;
+        let length = file.metadata().map_err(HostError::Io)?.len();
+        drop(file);
+        cache.open_verified(Blob { hash, length }).map_err(HostError::Io)?;
+    }
+    Ok(())
 }
 
 fn validate_rejoin_switch(
@@ -2915,6 +3153,7 @@ fn run_rejoin_switch(plan: &RejoinSwitch, config: &SenderConfig) -> Result<(), H
     let old_state = if plan.old_state.try_exists().map_err(HostError::Io)? {
         &plan.old_state
     } else { &plan.state };
+    ensure_sender_generation_exclusive(old_state)?;
     let mut old_store = Store::open(old_state.join("sync.db"), roster.membership().clone())
         .map_err(HostError::Store)?;
     rejoin::verify_current_database_against_archive(&mut old_store, &old_report)

@@ -117,6 +117,15 @@ fn lagging_writer_archives_old_state_from_pruned_peer_over_tls() {
     assert!(!changed.status.success());
     assert!(!prepared_compaction.exists());
     std::fs::write(first_source.join("song.tja"), b"signed chart").unwrap();
+    let unrelated_state = first_state.join(&share).join("1/receiver-owned-state");
+    std::fs::create_dir(&unrelated_state).unwrap();
+    let mixed = std::process::Command::new(env!("CARGO_BIN_EXE_p2p-send"))
+        .arg("stage-verified-compaction")
+        .args([&first_config, &first_state, &first_source, &prepared_compaction])
+        .output().unwrap();
+    assert!(!mixed.status.success());
+    assert!(!prepared_compaction.exists());
+    std::fs::remove_dir(&unrelated_state).unwrap();
     let stage = std::process::Command::new(env!("CARGO_BIN_EXE_p2p-send"))
         .arg("stage-verified-compaction")
         .args([&first_config, &first_state, &first_source, &prepared_compaction])
@@ -134,9 +143,47 @@ fn lagging_writer_archives_old_state_from_pruned_peer_over_tls() {
         .unwrap().query_row("SELECT COUNT(*) FROM journal", [], |row| row.get(0)).unwrap();
     assert!(original_journal > 0);
     assert_eq!(compact_journal, 0);
-    let old_first_state = first_state.join(&share).join("old-before-compaction");
+    std::fs::create_dir(&unrelated_state).unwrap();
+    let mixed_activate = std::process::Command::new(env!("CARGO_BIN_EXE_p2p-send"))
+        .arg("activate-staged-compaction")
+        .args([&first_config, &first_state, &first_source, &prepared_compaction])
+        .output().unwrap();
+    assert!(!mixed_activate.status.success());
+    assert!(!first_state.join(&share).join("compaction-switch.json").exists());
+    std::fs::remove_dir(&unrelated_state).unwrap();
+    let compaction_run_lock = std::fs::OpenOptions::new().read(true).write(true)
+        .open(first_state.join(&share).join("rejoin-run.lock")).unwrap();
+    compaction_run_lock.lock_shared().unwrap();
+    let activate_compaction = std::process::Command::new(env!("CARGO_BIN_EXE_p2p-send"))
+        .arg("activate-staged-compaction")
+        .args([&first_config, &first_state, &first_source, &prepared_compaction])
+        .output().unwrap();
+    assert!(!activate_compaction.status.success());
+    let compaction_marker = first_state.join(&share).join("compaction-switch.json");
+    assert!(compaction_marker.is_file());
+    drop(compaction_run_lock);
+    let compaction_plan: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(&compaction_marker).unwrap(),
+    ).unwrap();
+    let old_first_state = std::path::PathBuf::from(
+        compaction_plan["old_state"].as_str().unwrap(),
+    );
     std::fs::rename(first_state.join(&share).join("1"), &old_first_state).unwrap();
-    std::fs::rename(&prepared_compaction, first_state.join(&share).join("1")).unwrap();
+    assert!(matches!(Sender::open(&first_config, &first_state), Err(HostError::RejoinIncomplete)));
+    let staged_body = prepared_compaction.join("files").join(
+        p2p_sync_core::sha256(b"signed chart").iter()
+            .map(|byte| format!("{byte:02x}")).collect::<String>(),
+    );
+    std::fs::write(&staged_body, b"damaged compact cache").unwrap();
+    assert!(Sender::resume_staged_compaction(&first_config, &first_state).is_err());
+    assert!(compaction_marker.is_file());
+    std::fs::write(&staged_body, b"signed chart").unwrap();
+    let resume_compaction = std::process::Command::new(env!("CARGO_BIN_EXE_p2p-send"))
+        .arg("resume-staged-compaction").args([&first_config, &first_state])
+        .output().unwrap();
+    assert!(resume_compaction.status.success(), "{}",
+        String::from_utf8_lossy(&resume_compaction.stderr));
+    assert!(!compaction_marker.exists());
     let mut first = Sender::open(&first_config, &first_state).unwrap();
     assert!(old_first_state.join("sync.db").is_file());
     assert_eq!(plan.journal_tip, original_journal);
