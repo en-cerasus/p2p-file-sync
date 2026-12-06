@@ -245,6 +245,56 @@ private actor SyncRunner {
             cancellation.cancel()
         }
     }
+
+    func runRejoinArchive(folder: URL, cancellation: SyncCore.Cancellation,
+                          onRoute: @escaping @Sendable (String) -> Void = { _ in }) async throws -> URL {
+        guard !running else { throw Failure.busy }
+        try Task.checkCancellation()
+        running = true
+        defer { running = false }
+        return try await withTaskCancellationHandler {
+            try await Task.detached(priority: .utility) {
+                guard folder.startAccessingSecurityScopedResource() else {
+                    throw Failure.permissionUnavailable
+                }
+                defer { folder.stopAccessingSecurityScopedResource() }
+                let manager = FileManager.default
+                let state = try manager.url(for: .applicationSupportDirectory, in: .userDomainMask,
+                                            appropriateFor: nil, create: true)
+                    .appendingPathComponent("P2PSync", isDirectory: true)
+                let documents = try manager.url(for: .documentDirectory, in: .userDomainMask,
+                                                appropriateFor: nil, create: true)
+                let destination = documents.appendingPathComponent("P2PSync", isDirectory: true)
+                let backups = documents.appendingPathComponent("P2PSync Backups", isDirectory: true)
+                try manager.createDirectory(at: backups, withIntermediateDirectories: true)
+                let output = backups.appendingPathComponent(UUID().uuidString, isDirectory: true)
+                let rtc = folder.appendingPathComponent("rtc.json")
+                let bridgeStop = SyncCore.Cancellation()
+                defer { bridgeStop.cancel() }
+                if manager.fileExists(atPath: rtc.path) {
+                    let ready = BridgeReady()
+                    Task.detached(priority: .utility) {
+                        try? SyncCore.runRTCBridge(configuration: rtc, cancellation: bridgeStop) { status in
+                            if status == "ready" { ready.finish(connected: true) }
+                            if status == "failed" { ready.finish(connected: false) }
+                            if status.hasPrefix("route:") || status == "relay-limit" { onRoute(status) }
+                        }
+                        ready.finish(connected: false)
+                    }
+                    guard await waitForBridge(ready, cancellation: cancellation) else {
+                        throw SyncCore.CoreError.rtcFailed(5)
+                    }
+                }
+                if cancellation.isCancelled() { throw CancellationError() }
+                try SyncCore.archiveReceiverRejoin(
+                    configuration: folder.appendingPathComponent("direct.json"),
+                    state: state, destination: destination, output: output)
+                return output
+            }.value
+        } onCancel: {
+            cancellation.cancel()
+        }
+    }
 }
 
 @MainActor
@@ -276,6 +326,7 @@ struct DirectSyncView: View {
     @State private var syncing = false
     @State private var syncCancellation: SyncCore.Cancellation?
     @State private var stopping = false
+    @State private var archiving = false
     @State private var result = ""
     @State private var rtcRouteStatus = ""
     @State private var originals: [SyncCore.ProtectedOriginal] = []
@@ -300,6 +351,8 @@ struct DirectSyncView: View {
                     .disabled(configFolder == nil)
                 Button("復帰前の差分を確認") { Task { await previewRejoin() } }
                     .disabled(configFolder == nil)
+                Button("復帰前のデータを退避") { Task { await archiveRejoin() } }
+                    .disabled(configFolder == nil)
             }
             .disabled(syncing)
 
@@ -307,13 +360,14 @@ struct DirectSyncView: View {
                 .disabled(configFolder == nil || stopping)
 
             if syncing {
-                ProgressView(stopping ? "同期を中断しています…" : "同期中…")
+                ProgressView(archiving ? "旧データを退避中…" :
+                             (stopping ? "同期を中断しています…" : "同期中…"))
                 Button("同期を中断", role: .cancel) {
                     automaticSync = false
                     stopping = true
                     syncCancellation?.cancel()
                 }
-                .disabled(stopping)
+                .disabled(stopping || archiving)
             }
             if !result.isEmpty {
                 Text(result)
@@ -587,6 +641,45 @@ struct DirectSyncView: View {
             result = pullFailureMessage(status)
         } catch {
             result = "復帰基準を確認できませんでした。接続先と設定を確認してください。"
+        }
+    }
+
+    private func archiveRejoin() async {
+        guard let configFolder, !syncing, phase == .active, !pickingFolder else { return }
+        automaticSync = false
+        syncing = true
+        archiving = true
+        stopping = false
+        result = "復帰前のDBとファイルを退避中…"
+        rtcRouteStatus = ""
+        let cancellation = SyncCore.Cancellation()
+        syncCancellation = cancellation
+        let executionTime = SyncExecutionTime(cancellation: cancellation)
+        defer {
+            executionTime.end()
+            syncing = false
+            archiving = false
+            syncCancellation = nil
+            stopping = false
+        }
+        do {
+            let output = try await SyncRunner.shared.runRejoinArchive(
+                folder: configFolder, cancellation: cancellation) { route in
+                    Task { @MainActor in rtcRouteStatus = rtcStatusText(route) }
+                }
+            result = "旧DBと同期先を退避しました。「このiPhone内」→「P2P Sync」→「P2PSync Backups」→「\(output.lastPathComponent)」で確認できます。現在の同期先は切り替えていません。"
+        } catch SyncRunner.Failure.busy {
+            result = "別の同期が進行中です。"
+        } catch SyncRunner.Failure.permissionUnavailable {
+            self.configFolder = nil
+            result = "接続設定フォルダーを開けませんでした。もう一度選択してください。"
+        } catch SyncCore.CoreError.rejoinArchiveFailed(let status) {
+            result = status == 2
+                ? "復帰用の接続設定と保存済みの同期状態を確認してください。同期先は切り替えていません。"
+                : "退避を完了できませんでした。" + pullFailureMessage(status) +
+                    " 不完全なフォルダーがP2PSync Backupsに残る場合があります。"
+        } catch {
+            result = "退避を完了できませんでした。接続先と空き容量を確認してください。"
         }
     }
 

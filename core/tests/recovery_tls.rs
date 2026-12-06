@@ -265,6 +265,23 @@ fn lagging_writer_archives_old_state_from_pruned_peer_over_tls() {
     assert_eq!(std::fs::read(receiver_archive.join("source-differences/source/song.tja")).unwrap(),
         b"local receiver edit");
     assert_eq!(std::fs::read(&receiver_file).unwrap(), b"local receiver edit");
+    let listener = first.bind().unwrap();
+    receiver_settings["address"] = listener.local_addr().unwrap().to_string().into();
+    std::fs::write(&receiver_direct, receiver_settings.to_string()).unwrap();
+    let ffi_archive = root.path().join("receiver-ffi-archive");
+    std::thread::scope(|threads| {
+        let server = threads.spawn(|| first.serve(listener.accept().unwrap().0).unwrap());
+        let [config, state, destination, output] =
+            [&receiver_direct, &receiver_state, &receiver_destination, &ffi_archive]
+                .map(|path| path.to_str().unwrap().as_bytes());
+        assert_eq!(unsafe { p2p_sync_core::p2p_sync_archive_receiver_rejoin_v1(
+            config.as_ptr(), config.len(), state.as_ptr(), state.len(),
+            destination.as_ptr(), destination.len(), output.as_ptr(), output.len(),
+        ) }, 0);
+        server.join().unwrap();
+    });
+    assert_eq!(std::fs::read(ffi_archive.join("source-all/source/song.tja")).unwrap(),
+        b"local receiver edit");
     std::fs::write(&receiver_file, before_receiver_file).unwrap();
     let mut second_settings: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&second_config).unwrap()).unwrap();

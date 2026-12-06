@@ -451,6 +451,39 @@ pub unsafe extern "C" fn p2p_sync_preview_receiver_rejoin_v1(
     }
 }
 
+/// Save a verified receiver backup in a new directory before a later rejoin.
+/// The caller must coordinate destination reads and stop concurrent sync.
+///
+/// # Safety
+/// All path buffers must remain readable until the call returns.
+#[no_mangle]
+pub unsafe extern "C" fn p2p_sync_archive_receiver_rejoin_v1(
+    config: *const u8, config_len: usize,
+    state: *const u8, state_len: usize,
+    destination: *const u8, destination_len: usize,
+    output: *const u8, output_len: usize,
+) -> i32 {
+    let paths = [
+        (config, config_len), (state, state_len),
+        (destination, destination_len), (output, output_len),
+    ];
+    let Some(paths) = paths.map(|(path, len)| unsafe { borrowed_text(path, len, 32_768) })
+        .into_iter().collect::<Option<Vec<_>>>() else {
+        return INVALID_ARGUMENT;
+    };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        host::archive_receiver_rejoin(
+            std::path::Path::new(paths[0]), std::path::Path::new(paths[1]),
+            std::path::Path::new(paths[2]), std::path::Path::new(paths[3]),
+        ).map(|_| ()).map_err(host_error_code)
+    }));
+    match result {
+        Ok(Ok(())) => OK,
+        Ok(Err(code)) => code,
+        Err(_) => 6,
+    }
+}
+
 /// Refresh a pinned receiver anchor before iOS resumes pending file changes.
 /// This call never changes files in the destination directory.
 ///

@@ -24,6 +24,7 @@ enum SyncCore {
         case hashingFailed(Int32)
         case pullFailed(Int32)
         case rejoinPreviewFailed(Int32)
+        case rejoinArchiveFailed(Int32)
         case pullFailedAfterRecovery(Int32, UInt64, UInt64)
         case missingOriginalsReport
         case writerFailed(Int32)
@@ -1126,5 +1127,40 @@ enum SyncCore {
         guard status == P2P_SYNC_OK else { throw CoreError.rejoinPreviewFailed(status) }
         guard let json = context.json else { throw CoreError.missingOriginalsReport }
         return try JSONDecoder().decode(RejoinPreview.self, from: json)
+    }
+
+    static func archiveReceiverRejoin(configuration: URL, state: URL,
+                                      destination: URL, output: URL) throws {
+        let config = Array(configuration.path.utf8)
+        let storage = Array(state.path.utf8)
+        let target = Array(destination.path.utf8)
+        let archive = Array(output.path.utf8)
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        var coordinationError: NSError?
+        var operationError: Error?
+        coordinator.coordinate(readingItemAt: destination, options: [],
+                               error: &coordinationError) { coordinated in
+            guard coordinated.standardizedFileURL == destination.standardizedFileURL else {
+                operationError = CoreError.coordinatedPathChanged
+                return
+            }
+            let status = config.withUnsafeBufferPointer { configBytes in
+                storage.withUnsafeBufferPointer { stateBytes in
+                    target.withUnsafeBufferPointer { targetBytes in
+                        archive.withUnsafeBufferPointer { archiveBytes in
+                            p2p_sync_archive_receiver_rejoin_v1(
+                                configBytes.baseAddress, configBytes.count,
+                                stateBytes.baseAddress, stateBytes.count,
+                                targetBytes.baseAddress, targetBytes.count,
+                                archiveBytes.baseAddress, archiveBytes.count
+                            )
+                        }
+                    }
+                }
+            }
+            if status != P2P_SYNC_OK { operationError = CoreError.rejoinArchiveFailed(status) }
+        }
+        if let operationError { throw operationError }
+        if let coordinationError { throw coordinationError }
     }
 }

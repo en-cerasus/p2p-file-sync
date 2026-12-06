@@ -117,6 +117,14 @@ int32_t p2p_sync_preview_receiver_rejoin_v1(const uint8_t *config, size_t config
                                              const uint8_t *destination, size_t destination_len,
                                              p2p_sync_originals_callback callback, void *context);
 
+/* Create a new verified receiver backup before a compact-baseline switch.
+   The caller coordinates destination reads and ensures output does not exist.
+   The active database and destination files are not replaced. */
+int32_t p2p_sync_archive_receiver_rejoin_v1(const uint8_t *config, size_t config_len,
+                                             const uint8_t *state, size_t state_len,
+                                             const uint8_t *destination, size_t destination_len,
+                                             const uint8_t *output, size_t output_len);
+
 /* Check and advance a pinned receiver recovery anchor before iOS resumes
    pending file operations. Does not change destination files. */
 int32_t p2p_sync_receiver_anchor_preflight_v1(const uint8_t *config, size_t config_len,
