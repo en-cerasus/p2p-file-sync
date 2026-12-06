@@ -603,6 +603,34 @@ fn lagging_writer_archives_old_state_from_pruned_peer_over_tls() {
     assert_eq!(p2p_sync_core::host::recover_receiver_from_anchor_cancellable(
         &receiver_direct, &receiver_state, &receiver_destination, &|| false,
     ).unwrap(), 0);
+    let listener = first.bind().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    receiver_settings["address"] = listener.local_addr().unwrap().to_string().into();
+    std::fs::write(&receiver_direct, receiver_settings.to_string()).unwrap();
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let pulled = std::thread::scope(|threads| {
+        let server = threads.spawn(|| {
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        first.serve(stream).unwrap();
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock =>
+                        std::thread::sleep(std::time::Duration::from_millis(10)),
+                    Err(error) => panic!("receiver test listener failed: {error}"),
+                }
+            }
+        });
+        let result = p2p_sync_core::host::pull_detailed(
+            &receiver_direct, &receiver_state, &receiver_destination,
+        );
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        server.join().unwrap();
+        result
+    });
+    assert!(pulled.is_ok(), "compact receiver could not pull: {pulled:?}");
+    assert_eq!(std::fs::read(&receiver_file).unwrap(), b"signed chart");
 }
 
 #[test]
