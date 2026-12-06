@@ -23,6 +23,16 @@ use rustls::pki_types::{CertificateDer, CertificateSigningRequestDer};
 
 use crate::{auth::Role, host::{self, Sender}, invite::{Admission, Invitation, JoinRequest}};
 
+pub const DEFAULT_SIGNAL_URL: &str =
+    "wss://p2p-file-sync-signaling.daizusan0221.workers.dev/signal";
+
+fn synchronization_room(share: [u8; 16], authority: [u8; 32]) -> String {
+    let mut material = b"p2p-file-sync/sync-room/v1\0".to_vec();
+    material.extend_from_slice(&share);
+    material.extend_from_slice(&authority);
+    hex(&crate::sha256(&material)[..16])
+}
+
 /// A key is only displayed after its issuance record is durable. The record
 /// contains no bearer invite ID and is kept inside the private share folder.
 #[derive(Debug)]
@@ -31,6 +41,55 @@ pub struct IssuedInvitation {
     pub room: String,
     pub expires_at: u64,
     pub role: Role,
+}
+
+#[derive(Debug, Serialize)]
+pub struct StartedJoin {
+    pub share: String,
+    pub peer: String,
+    pub room: String,
+    pub signal_url: String,
+    pub manager_certificate_pin: String,
+    pub role: Role,
+    pub draft_directory: PathBuf,
+}
+
+/// Generate all joining-device private keys locally. The signed request is
+/// stored beside them for retry; no secret key material goes into the request.
+pub fn begin_join(key_text: &str, display_name: &str, output: &Path) -> Result<StartedJoin> {
+    let now = u64::try_from(OffsetDateTime::now_utc().unix_timestamp())?;
+    let (invitation, invitation_wire) = Invitation::parse_key(key_text, now)
+        .map_err(|error| anyhow::anyhow!("invalid shared key: {error:?}"))?;
+    let display_name: String = display_name.nfc().collect();
+    if display_name.is_empty() || display_name.chars().count() > 64
+        || display_name.chars().any(char::is_control) {
+        bail!("invalid device display name");
+    }
+    let parent = fs::canonicalize(output.parent().context("draft has no parent")?)?;
+    let output = parent.join(output.file_name().context("draft has no name")?);
+    if output.try_exists()? { bail!("join draft already exists"); }
+    let mut event_seed = [0; 32];
+    getrandom::fill(&mut event_seed).map_err(|error| anyhow::anyhow!("random device: {error}"))?;
+    let signer = SigningKey::from_bytes(&event_seed);
+    let peer = signer.verifying_key().to_bytes();
+    let tls_key = KeyPair::generate()?;
+    let csr = CertificateParams::new(vec!["p2p-sync.local".into()])?
+        .serialize_request(&tls_key)?;
+    let request = JoinRequest { invitation_wire, device: peer,
+        csr_der: csr.der().as_ref().to_vec(), display_name: display_name.clone() };
+    let request_wire = request.sign(&signer)
+        .map_err(|error| anyhow::anyhow!("could not sign join request: {error:?}"))?;
+    let staged = tempfile::Builder::new().prefix(".p2psync-join-").tempdir_in(&parent)?;
+    write_new(&staged.path().join("event-key.bin"), &event_seed)?;
+    write_new(&staged.path().join("private-key.der"), &tls_key.serialize_der())?;
+    write_new(&staged.path().join("join-request.bin"), &request_wire)?;
+    let result = StartedJoin { share: hex(&invitation.share), peer: hex(&peer),
+        room: invitation.signaling_room(), signal_url: invitation.signal_url,
+        manager_certificate_pin: hex(&invitation.manager_certificate_pin),
+        role: invitation.role, draft_directory: output.clone() };
+    write_new(&staged.path().join("join.json"), &serde_json::to_vec_pretty(&result)?)?;
+    fs::rename(staged.path(), &output)?;
+    Ok(result)
 }
 
 pub struct IssuedDeviceCertificate {
@@ -211,7 +270,7 @@ pub fn stage_join_generation(configuration: &Path, state_root: &Path, room: &str
         .tempdir_in(&generations)?;
     let staged = stage.path();
     for name in ["ca.der", "ca-key.der", "certificate.der", "private-key.der",
-        "event-key.bin", "authority-key.bin", "share.json"] {
+        "event-key.bin", "authority-key.bin", "share.json", "rtc.json"] {
         write_new(&staged.join(name), &fs::read(root.join(name))?)?;
     }
     write_new(&staged.join("previous-server.json"), &old_bytes)?;
@@ -332,9 +391,18 @@ pub fn issue_invitation(configuration: &Path, role: Role, ttl_secs: u64, signal_
         bail!("share metadata does not match configuration");
     }
     let share = parse_hex::<16>(share_text)?;
+    let rtc: serde_json::Value = serde_json::from_slice(&fs::read(root.join("rtc.json"))?)?;
+    if rtc["signal_url"].as_str() != Some(signal_url) {
+        bail!("invitation signaling endpoint differs from share");
+    }
     let generation = server["generation"].as_u64().filter(|value| *value > 0)
         .context("invalid share generation")?;
     let authority = parse_hex::<32>(metadata["authority"].as_str().context("missing authority")?)?;
+    let manager_certificate_pin = parse_hex::<32>(metadata["certificate_pin"].as_str()
+        .context("missing manager certificate pin")?)?;
+    if crate::sha256(&fs::read(root.join("certificate.der"))?) != manager_certificate_pin {
+        bail!("manager certificate pin does not match active credentials");
+    }
     let seed: [u8; 32] = fs::read(root.join("authority-key.bin"))?.try_into()
         .map_err(|_| anyhow::anyhow!("invalid authority key"))?;
     let signer = SigningKey::from_bytes(&seed);
@@ -344,7 +412,7 @@ pub fn issue_invitation(configuration: &Path, role: Role, ttl_secs: u64, signal_
     let mut invite_id = [0; 32];
     getrandom::fill(&mut invite_id).map_err(|error| anyhow::anyhow!("random invitation: {error}"))?;
     let invitation = Invitation {
-        share, generation, authority, role, invite_id, expires_at,
+        share, generation, authority, manager_certificate_pin, role, invite_id, expires_at,
         signal_url: signal_url.to_owned(),
     };
     let key = invitation.sign_key(&signer).map_err(|error| anyhow::anyhow!("invalid invitation: {error:?}"))?;
@@ -447,6 +515,13 @@ pub fn create_share(output: &Path, display_name: &str) -> Result<CreatedShare> {
         "private_key_der": "private-key.der", "event_key": "event-key.bin",
     });
     write_new(&root.join("server.json"), &serde_json::to_vec_pretty(&server)?)?;
+    let rtc = json!({
+        "signal_url": DEFAULT_SIGNAL_URL,
+        "room": synchronization_room(share, authority),
+        "local_tcp": bind.to_string(),
+        "mode": "connect",
+    });
+    write_new(&root.join("rtc.json"), &serde_json::to_vec_pretty(&rtc)?)?;
     let metadata = json!({
         "version": 1, "share": share_hex, "peer": peer_hex,
         "authority": hex(&authority), "display_name": display_name,
@@ -494,7 +569,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let share = create_share(&root.path().join("share"), "Windows").unwrap();
         let issued = issue_invitation(&share.server_configuration, Role::Reader, 600,
-            "wss://example.org/signal").unwrap();
+            DEFAULT_SIGNAL_URL).unwrap();
         let (invitation, invitation_wire) = Invitation::parse_key(&issued.key, 1).unwrap();
         let tls_key = KeyPair::generate().unwrap();
         let csr = CertificateParams::new(vec!["untrusted.example".into()]).unwrap()
@@ -546,5 +621,29 @@ mod tests {
         assert_eq!(repeated.checkpoint_files, staged.checkpoint_files);
         Sender::open(&share.server_configuration, &state).unwrap();
         Sender::open(&staged.configuration, &state).unwrap();
+    }
+
+    #[test]
+    fn joining_device_creates_distinct_private_keys_and_retryable_request() {
+        let root = tempfile::tempdir().unwrap();
+        let share = create_share(&root.path().join("share"), "Windows").unwrap();
+        let issued = issue_invitation(&share.server_configuration, Role::Reader, 600,
+            DEFAULT_SIGNAL_URL).unwrap();
+        let draft = root.path().join("join-draft");
+        let started = begin_join(&issued.key, "iPhone 11", &draft).unwrap();
+        assert_eq!(started.share, share.share);
+        assert_eq!(started.role, Role::Reader);
+        assert_eq!(started.room, issued.room);
+        let request = fs::read(draft.join("join-request.bin")).unwrap();
+        let (verified, invitation) = JoinRequest::verify(&request,
+            parse_hex::<32>(&share.authority).unwrap(),
+            parse_hex::<16>(&share.share).unwrap(), 1,
+            u64::try_from(OffsetDateTime::now_utc().unix_timestamp()).unwrap()).unwrap();
+        assert_eq!(verified.device, parse_hex::<32>(&started.peer).unwrap());
+        assert_eq!(invitation.role, Role::Reader);
+        assert_ne!(fs::read(draft.join("event-key.bin")).unwrap(),
+            fs::read(root.path().join("share").join("event-key.bin")).unwrap());
+        assert!(begin_join(&issued.key, "other", &draft).is_err());
+        assert_eq!(request, fs::read(draft.join("join-request.bin")).unwrap());
     }
 }

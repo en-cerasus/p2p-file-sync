@@ -1,5 +1,5 @@
 use p2p_sync_core::{auth::Role, host::Sender, invite::Invitation,
-    provision::{create_share, issue_invitation}};
+    provision::{create_share, issue_invitation, DEFAULT_SIGNAL_URL}};
 
 #[test]
 fn first_device_share_opens_without_precreated_peers_and_never_overwrites() {
@@ -18,6 +18,12 @@ fn first_device_share_opens_without_precreated_peers_and_never_overwrites() {
         serde_json::from_slice(&std::fs::read(&created.server_configuration).unwrap()).unwrap();
     assert_eq!(server["client_pins"].as_array().unwrap().len(), 0);
     assert_eq!(server["client_identities"].as_object().unwrap().len(), 0);
+    let rtc: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(output.join("rtc.json")).unwrap()).unwrap();
+    assert_eq!(rtc["signal_url"], DEFAULT_SIGNAL_URL);
+    assert_eq!(rtc["mode"], "connect");
+    assert!(rtc.get("turn_username").is_none());
+    assert_eq!(rtc["room"].as_str().unwrap().len(), 32);
     let state = root.path().join("state");
     let mut sender = Sender::open(&created.server_configuration, &state).unwrap();
     assert!(sender.validate_source_root(&output).is_err());
@@ -69,11 +75,13 @@ fn issued_role_keys_are_signed_and_recorded_before_returning() {
     let root = tempfile::tempdir().unwrap();
     let output = root.path().join("private-share");
     let created = create_share(&output, "Windows").unwrap();
-    let signal = "wss://p2p-file-sync-signaling.example.workers.dev/signal";
+    let signal = DEFAULT_SIGNAL_URL;
     for role in [Role::Reader, Role::Writer] {
         let issued = issue_invitation(&created.server_configuration, role, 600, signal).unwrap();
         let (parsed, _) = Invitation::parse_key(&issued.key, issued.expires_at - 1).unwrap();
         assert_eq!(parsed.role, role);
+        assert_eq!(hex(&parsed.manager_certificate_pin),
+            hex(&p2p_sync_core::sha256(&std::fs::read(output.join("certificate.der")).unwrap())));
         assert_eq!(issued.role, role);
         assert_eq!(parsed.signaling_room(), issued.room);
         let record: serde_json::Value = serde_json::from_slice(&std::fs::read(
