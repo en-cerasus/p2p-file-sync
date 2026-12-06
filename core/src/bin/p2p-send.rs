@@ -84,6 +84,7 @@ fn run() -> Result<(), String> {
                 | "archive-receiver-rejoin"
                 | "stage-receiver-rejoin-db"
                 | "fetch-receiver-rejoin-files"
+                | "verify-receiver-rejoin-ready"
                 | "register-receiver-recovery-anchor"
                 | "refresh-receiver-recovery-anchor"
                 | "rtc-bridge"
@@ -128,6 +129,7 @@ fn run() -> Result<(), String> {
         || (mode == Some("archive-receiver-rejoin") && args.len() != 5)
         || (mode == Some("stage-receiver-rejoin-db") && args.len() != 6)
         || (mode == Some("fetch-receiver-rejoin-files") && args.len() != 6)
+        || (mode == Some("verify-receiver-rejoin-ready") && args.len() != 7)
         || (mode == Some("register-receiver-recovery-anchor") && args.len() != 5)
         || (mode == Some("refresh-receiver-recovery-anchor") && args.len() != 4)
         || (mode == Some("rtc-bridge") && args.len() != 2)
@@ -180,7 +182,7 @@ fn run() -> Result<(), String> {
                 )
                 .replace(
                     "p2p-send archive-rejoin-state <server.json>",
-                    "p2p-send stage-receiver-rejoin-db <direct.json> <state-dir> <folder> <archive-dir> <new-output-db>\n       p2p-send fetch-receiver-rejoin-files <direct.json> <state-dir> <folder> <staged-db> <new-output-dir>\n       p2p-send archive-rejoin-state <server.json>",
+                    "p2p-send stage-receiver-rejoin-db <direct.json> <state-dir> <folder> <archive-dir> <new-output-db>\n       p2p-send fetch-receiver-rejoin-files <direct.json> <state-dir> <folder> <staged-db> <new-output-dir>\n       p2p-send verify-receiver-rejoin-ready <direct.json> <state-dir> <folder> <archive-dir> <staged-db> <staged-files-dir>\n       p2p-send archive-rejoin-state <server.json>",
                 ),
         );
     }
@@ -270,6 +272,14 @@ fn run() -> Result<(), String> {
         ).map_err(|error| format!("Could not fetch receiver rejoin files: {error:?}"))?;
         println!("Staged {} file result(s) and {} newer event(s). Active receiver files were not replaced.",
             report.files.len(), report.events_added);
+        return Ok(());
+    }
+    if mode == Some("verify-receiver-rejoin-ready") {
+        let (files, bytes) = p2p_sync_core::host::verify_receiver_rejoin_ready(
+            Path::new(&args[1]), Path::new(&args[2]), Path::new(&args[3]),
+            Path::new(&args[4]), Path::new(&args[5]), Path::new(&args[6]),
+        ).map_err(|error| format!("Receiver rejoin inputs changed or are incomplete: {error:?}"))?;
+        println!("Verified receiver backup and {files} staged body/bodies ({bytes} bytes). Active files were not replaced.");
         return Ok(());
     }
     if mode == Some("register-receiver-recovery-anchor") {

@@ -3505,6 +3505,118 @@ pub fn fetch_receiver_rejoin_files(
     Ok(report)
 }
 
+/// Recheck receiver backup, active files, signed compact database and staged
+/// bodies before any future activation. Nothing is switched by this call.
+pub fn verify_receiver_rejoin_ready(
+    configuration: &Path,
+    state_root: &Path,
+    destination: &Path,
+    archive: &Path,
+    staged_db: &Path,
+    staged_files: &Path,
+) -> Result<(usize, u64), HostError> {
+    let layout = local_receiver_layout(configuration, state_root, destination)?;
+    let config: Config = serde_json::from_slice(&read_bounded(configuration, MAX_CONFIG_BYTES)?)
+        .map_err(|_| HostError::Configuration)?;
+    let anchor = config.recovery_anchor.as_ref().ok_or(HostError::Configuration)?;
+    let owner = hex::<32>(&anchor.peer)?;
+    if config.endpoints()?.first().and_then(|peer| peer.event_peer) != Some(owner) {
+        return Err(HostError::Configuration);
+    }
+    let directory = configuration.parent().ok_or(HostError::Configuration)?;
+    let state_root = fs::canonicalize(state_root).map_err(HostError::Io)?;
+    let anchor_path = fs::canonicalize(directory.join(&anchor.file)).map_err(HostError::Io)?;
+    if anchor_path.starts_with(&state_root) || anchor_path.starts_with(&layout.destination) {
+        return Err(HostError::Configuration);
+    }
+    let owner_anchor = read_bounded(&anchor_path, MAX_RECOVERY_ANCHOR_BYTES)?;
+    let seed: [u8; 32] = read_bounded(
+        &directory.join(config.event_key.as_ref().ok_or(HostError::Configuration)?), 32,
+    )?.try_into().map_err(|_| HostError::Configuration)?;
+    let signer = PeerSigningKey::from_bytes(&seed);
+    let self_peer = signer.verifying_key().to_bytes();
+    if !layout.roster.is_reader(&self_peer) || self_peer == owner {
+        return Err(HostError::Configuration);
+    }
+    let archive = fs::canonicalize(archive).map_err(HostError::Io)?;
+    let staged_db = fs::canonicalize(staged_db).map_err(HostError::Io)?;
+    let staged_files = fs::canonicalize(staged_files).map_err(HostError::Io)?;
+    if archive.starts_with(&state_root) || archive.starts_with(&layout.destination)
+        || staged_db.starts_with(&state_root) || staged_db.starts_with(&layout.destination)
+        || staged_db.starts_with(&archive)
+        || staged_files.starts_with(&state_root) || staged_files.starts_with(&layout.destination)
+        || staged_files.starts_with(&archive)
+    {
+        return Err(HostError::Configuration);
+    }
+    let completed = BlobStore::open_existing(layout.state.join("files")).map_err(HostError::Io)?;
+    let (mut old, digest) = open_host_store(
+        &layout.state, &completed, &layout.roster, directory,
+        layout.migration.as_ref(), None,
+    )?;
+    check_generation(&layout.share_root.join("active-generation"), layout.generation, digest, false)?;
+    old.enable_event_witness(&layout.witness).map_err(HostError::Store)?;
+    match verify_receiver_anchor(configuration, &state_root, &layout.destination,
+        &layout.roster, &mut old, Some(anchor), Some(self_peer)) {
+        Ok(()) | Err(HostError::Recovery(RecoveryError::Behind(_))) => {}
+        Err(error) => return Err(error),
+    }
+    let (old_report, bundle) = rejoin::verify_archive_for_owner(
+        &layout.roster, &archive, owner,
+    ).map_err(HostError::RejoinArchive)?;
+    recovery::verify_compaction_hash_states(
+        &layout.roster, &bundle.plan.prefix_hash_states, &owner_anchor,
+        owner, &bundle.plan.frontier,
+    ).map_err(HostError::Recovery)?;
+    rejoin::verify_current_database_against_archive(&mut old, &old_report)
+        .map_err(HostError::RejoinArchive)?;
+    crate::source_review::verify_source_matches_full_archive(
+        &layout.destination, &archive.join("source-all"),
+    ).map_err(HostError::Io)?;
+    let mut staged = Store::open_pruned_verified(
+        &staged_db, &layout.roster, self_peer, &owner_anchor,
+    ).map_err(HostError::Store)?;
+    staged.refresh().map_err(HostError::Store)?;
+    let plan = staged.authenticated_compaction_plan().ok_or(HostError::Configuration)?;
+    if plan.anchor_peer != owner || plan.frontier != bundle.plan.frontier
+        || plan.checkpoint != bundle.plan.checkpoint
+        || plan.prefix_hash_states != bundle.plan.prefix_hash_states
+        || plan.acknowledgements != bundle.plan.acknowledgements
+        || fs::read(staged_files.join("baseline.bind")).map_err(HostError::Io)?
+            != crate::sha256(&crate::store::encode(plan).map_err(HostError::Store)?)
+        || !staged.pending_files().map_err(|_| HostError::RejoinIncomplete)?.is_empty()
+    {
+        return Err(HostError::RejoinIncomplete);
+    }
+    let destination = staged_files.join("destination");
+    if !crate::source_review::candidates(&destination, staged.replica())
+        .map_err(HostError::Io)?.is_empty()
+    {
+        return Err(HostError::RejoinIncomplete);
+    }
+    let completed = BlobStore::open_existing(staged_files.join("files"))
+        .map_err(HostError::Io)?;
+    let mut hashes = BTreeSet::new();
+    for object in staged.replica().objects() {
+        let heads: Vec<_> = staged.replica().heads(object).collect();
+        if heads.len() != 1 {
+            return Err(HostError::RejoinIncomplete);
+        }
+        if let Some(EntryKind::File(hash)) = heads[0].change.entry().map(|entry| &entry.kind) {
+            hashes.insert(*hash);
+        }
+    }
+    let mut total_bytes = 0_u64;
+    for hash in &hashes {
+        let file = completed.open_candidate(*hash).map_err(HostError::Io)?;
+        let length = file.metadata().map_err(HostError::Io)?.len();
+        drop(file);
+        completed.open_verified(Blob { hash: *hash, length }).map_err(HostError::Io)?;
+        total_bytes = total_bytes.checked_add(length).ok_or(HostError::Configuration)?;
+    }
+    Ok((hashes.len(), total_bytes))
+}
+
 fn receiver_rejoin_context(
     configuration: &Path,
     state_root: &Path,
