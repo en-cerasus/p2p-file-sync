@@ -131,3 +131,5 @@
 2026-12-06: `p2p-send verify-receiver-rejoin-ready <direct.json> <state-dir> <folder> <archive-dir> <staged-db> <staged-files-dir>` を追加した。受信側の旧DBと同期先全件が退避時から変わっていないこと、退避の署名・ハッシュ、端末署名付き新DBと外部アンカー、取得済みファイルと本体キャッシュの内容を切り替え前に再検証する。3ピアTLS結合試験で正常状態を受け付け、退避後のローカル編集と取得済みファイルの改変を拒否した。現用状態の切り替えは行わない。
 
 2026-12-06: `p2p-send prepare-receiver-rejoin-destination <direct.json> <state-dir> <folder> <archive-dir> <staged-db> <staged-files-dir> <new-sibling-dir>` を追加した。切り替え前の再検証を通したファイルを、現用受信先の隣へ新規コピーし、取得元と内容を再照合する。既存出力先は拒否し、現用受信先・DBは変えない。3ピアTLS結合試験で新しい譜面の準備、元のローカル編集の保全、重複実行の拒否を確認した。実際の切り替えは未実装。
+
+2026-12-06: `p2p-send prepare-receiver-rejoin-state <direct.json> <state-dir> <folder> <archive-dir> <staged-db> <staged-files-dir> <new-sibling-dir>` を追加した。端末署名済みの圧縮基準DBをSQLiteの一貫したコピーとして現用受信状態の隣に置き、現在必要な本体だけをSHA-256検証付きで別キャッシュへ複製する。コピー先DBを外部アンカーで再起動して共有状態を再照合し、退避済み旧状態と取得済みファイルを再検証する。3ピアTLS結合試験では現用DB・ローカル編集を残したまま準備済みDBを作成した。切り替え・停止後再開・iOS実機は未検証。

@@ -3656,6 +3656,92 @@ pub fn prepare_receiver_rejoin_destination(
     Ok(report.files.len())
 }
 
+/// Copy a receiver-owned compact database and its current bodies beside the
+/// active per-destination state. This remains inert until a later switch.
+pub fn prepare_receiver_rejoin_state(
+    configuration: &Path,
+    state_root: &Path,
+    destination: &Path,
+    archive: &Path,
+    staged_db: &Path,
+    staged_files: &Path,
+    output: &Path,
+) -> Result<usize, HostError> {
+    verify_receiver_rejoin_ready(
+        configuration, state_root, destination, archive, staged_db, staged_files,
+    )?;
+    let layout = local_receiver_layout(configuration, state_root, destination)?;
+    let config: Config = serde_json::from_slice(&read_bounded(configuration, MAX_CONFIG_BYTES)?)
+        .map_err(|_| HostError::Configuration)?;
+    let anchor = config.recovery_anchor.as_ref().ok_or(HostError::Configuration)?;
+    let directory = configuration.parent().ok_or(HostError::Configuration)?;
+    let owner_anchor = read_bounded(&directory.join(&anchor.file), MAX_RECOVERY_ANCHOR_BYTES)?;
+    let seed: [u8; 32] = read_bounded(
+        &directory.join(config.event_key.as_ref().ok_or(HostError::Configuration)?), 32,
+    )?.try_into().map_err(|_| HostError::Configuration)?;
+    let signer = PeerSigningKey::from_bytes(&seed);
+    let self_peer = signer.verifying_key().to_bytes();
+    if !layout.roster.is_reader(&self_peer) {
+        return Err(HostError::Configuration);
+    }
+    let active = fs::canonicalize(&layout.state).map_err(HostError::Io)?;
+    let parent = active.parent().ok_or(HostError::Configuration)?;
+    let output_parent = fs::canonicalize(
+        output.parent().ok_or(HostError::Configuration)?,
+    ).map_err(HostError::Io)?;
+    if output_parent != parent || output.try_exists().map_err(HostError::Io)? {
+        return Err(HostError::Configuration);
+    }
+    let output = parent.join(output.file_name().ok_or(HostError::Configuration)?);
+    let mut staged = Store::open_pruned_verified(
+        staged_db, &layout.roster, self_peer, &owner_anchor,
+    ).map_err(HostError::Store)?;
+    staged.refresh().map_err(HostError::Store)?;
+    let expected = crate::replica::ReplicaSnapshot::capture(staged.replica());
+    fs::create_dir(&output).map_err(HostError::Io)?;
+    staged.snapshot_database(&output.join("sync.db")).map_err(HostError::Store)?;
+    let copied = BlobStore::open(output.join("files")).map_err(HostError::Io)?;
+    let original = BlobStore::open_existing(staged_files.join("files"))
+        .map_err(HostError::Io)?;
+    let mut hashes = BTreeSet::new();
+    for object in staged.replica().objects() {
+        let heads: Vec<_> = staged.replica().heads(object).collect();
+        if heads.len() != 1 {
+            return Err(HostError::RejoinIncomplete);
+        }
+        if let Some(EntryKind::File(hash)) = heads[0].change.entry().map(|entry| &entry.kind) {
+            hashes.insert(*hash);
+        }
+    }
+    for hash in &hashes {
+        let candidate = original.open_candidate(*hash).map_err(HostError::Io)?;
+        let length = candidate.metadata().map_err(HostError::Io)?.len();
+        drop(candidate);
+        copied.put(Blob { hash: *hash, length },
+            original.open_verified(Blob { hash: *hash, length }).map_err(HostError::Io)?,
+        ).map_err(HostError::Io)?;
+    }
+    let mut check = Store::open_pruned_verified(
+        output.join("sync.db"), &layout.roster, self_peer, &owner_anchor,
+    ).map_err(HostError::Store)?;
+    check.refresh().map_err(HostError::Store)?;
+    if crate::replica::ReplicaSnapshot::capture(check.replica()) != expected
+        || !check.pending_files().map_err(|_| HostError::RejoinIncomplete)?.is_empty()
+    {
+        return Err(HostError::RejoinIncomplete);
+    }
+    for hash in &hashes {
+        let candidate = copied.open_candidate(*hash).map_err(HostError::Io)?;
+        let length = candidate.metadata().map_err(HostError::Io)?.len();
+        drop(candidate);
+        copied.open_verified(Blob { hash: *hash, length }).map_err(HostError::Io)?;
+    }
+    verify_receiver_rejoin_ready(
+        configuration, state_root, destination, archive, staged_db, staged_files,
+    )?;
+    Ok(hashes.len())
+}
+
 fn receiver_rejoin_context(
     configuration: &Path,
     state_root: &Path,
