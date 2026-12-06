@@ -8,8 +8,8 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::auth::Role;
 
-const INVITE_DOMAIN: &[u8] = b"p2p-file-sync/invitation/v3\0";
-const ADMISSION_DOMAIN: &[u8] = b"p2p-file-sync/admission/v5\0";
+const INVITE_DOMAIN: &[u8] = b"p2p-file-sync/invitation/v4\0";
+const ADMISSION_DOMAIN: &[u8] = b"p2p-file-sync/admission/v6\0";
 const JOIN_REQUEST_DOMAIN: &[u8] = b"p2p-file-sync/join-request/v1\0";
 const MAX_WIRE: usize = 512;
 const MAX_JOIN_REQUEST_WIRE: usize = 8192;
@@ -21,6 +21,7 @@ pub struct Invitation {
     pub share: [u8; 16],
     pub generation: u64,
     pub authority: [u8; 32],
+    pub manager_peer: [u8; 32],
     /// Pin the manager's TLS identity before accepting any join response.
     pub manager_certificate_pin: [u8; 32],
     pub role: Role,
@@ -93,7 +94,7 @@ fn open<T: for<'a> Deserialize<'a> + Serialize>(domain: &[u8], wire: &[u8], auth
 impl Invitation {
     fn validate_fields(&self) -> Result<(), InviteError> {
         if self.share == [0; 16] || self.generation == 0 || self.invite_id == [0; 32]
-            || self.manager_certificate_pin == [0; 32]
+            || self.manager_peer == [0; 32] || self.manager_certificate_pin == [0; 32]
             || self.signal_url.len() > 256
             || !self.signal_url.is_ascii()
             || !self.signal_url.starts_with("wss://")
@@ -229,6 +230,7 @@ mod tests {
         let admin = SigningKey::from_bytes(&[7; 32]);
         let authority = admin.verifying_key().to_bytes();
         let invite = Invitation { share: [2; 16], generation: 3, authority,
+            manager_peer: [5; 32],
             manager_certificate_pin: [6; 32], role: Role::Reader, invite_id: [9; 32],
             expires_at: 100, signal_url: "wss://p2p-file-sync-signaling.example.workers.dev/signal".into() };
         let wire = invite.sign(&admin).unwrap();
@@ -277,6 +279,7 @@ mod tests {
         let admin = SigningKey::from_bytes(&[7; 32]);
         let authority = admin.verifying_key().to_bytes();
         let invite = Invitation { share: [2; 16], generation: 1, authority,
+            manager_peer: [5; 32],
             manager_certificate_pin: [6; 32], role: Role::Reader, invite_id: [9; 32], expires_at: 100,
             signal_url: "wss://example.org/signal".into() };
         let device_key = SigningKey::from_bytes(&[8; 32]);

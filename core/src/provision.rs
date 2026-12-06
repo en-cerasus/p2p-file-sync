@@ -3,7 +3,7 @@
 
 use std::{
     fs::{self, OpenOptions},
-    io::{self, Write},
+    io::{self, Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener},
     path::{Path, PathBuf},
 };
@@ -21,7 +21,8 @@ use time::{Duration, OffsetDateTime};
 use unicode_normalization::UnicodeNormalization;
 use rustls::pki_types::{CertificateDer, CertificateSigningRequestDer};
 
-use crate::{auth::Role, host::{self, Sender}, invite::{Admission, Invitation, JoinRequest}};
+use crate::{auth::Role, blob::BlobStore, host::{self, Sender},
+    invite::{Admission, Invitation, JoinRequest}};
 
 pub const DEFAULT_SIGNAL_URL: &str =
     "wss://p2p-file-sync-signaling.daizusan0221.workers.dev/signal";
@@ -43,14 +44,18 @@ pub struct IssuedInvitation {
     pub role: Role,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct StartedJoin {
     pub share: String,
     pub peer: String,
+    pub authority: String,
+    pub manager_peer: String,
+    pub invitation_generation: u64,
     pub room: String,
     pub signal_url: String,
     pub manager_certificate_pin: String,
     pub role: Role,
+    pub display_name: String,
     pub draft_directory: PathBuf,
 }
 
@@ -84,9 +89,11 @@ pub fn begin_join(key_text: &str, display_name: &str, output: &Path) -> Result<S
     write_new(&staged.path().join("private-key.der"), &tls_key.serialize_der())?;
     write_new(&staged.path().join("join-request.bin"), &request_wire)?;
     let result = StartedJoin { share: hex(&invitation.share), peer: hex(&peer),
+        authority: hex(&invitation.authority), manager_peer: hex(&invitation.manager_peer),
+        invitation_generation: invitation.generation,
         room: invitation.signaling_room(), signal_url: invitation.signal_url,
         manager_certificate_pin: hex(&invitation.manager_certificate_pin),
-        role: invitation.role, draft_directory: output.clone() };
+        role: invitation.role, display_name, draft_directory: output.clone() };
     write_new(&staged.path().join("join.json"), &serde_json::to_vec_pretty(&result)?)?;
     fs::rename(staged.path(), &output)?;
     Ok(result)
@@ -165,6 +172,297 @@ pub struct StagedJoinGeneration {
     pub checkpoint_files: usize,
 }
 
+#[derive(Debug, Deserialize, Serialize)]
+pub struct JoinPackageManifest {
+    pub share: String,
+    pub generation: u64,
+    pub device: String,
+    pub manager_peer: String,
+    pub manager_certificate_pin: String,
+    pub signal_url: String,
+    pub sync_room: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct VerifiedJoinPackage {
+    pub share: String,
+    pub device: String,
+    pub generation: u64,
+    pub role: Role,
+    pub checkpoint_files: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct JoinedShare {
+    pub share: String,
+    pub peer: String,
+    pub role: Role,
+    pub generation: u64,
+    pub direct_configuration: PathBuf,
+    pub server_configuration: PathBuf,
+}
+
+fn available_loopback_addresses() -> Result<(SocketAddr, SocketAddr)> {
+    let bridge = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let own = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let addresses = (bridge.local_addr()?, own.local_addr()?);
+    drop((bridge, own));
+    Ok(addresses)
+}
+
+fn read_limited(path: &Path, limit: u64) -> Result<Vec<u8>> {
+    let file = OpenOptions::new().read(true).open(path)?;
+    if !file.metadata()?.is_file() { bail!("expected a regular package file"); }
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit { bail!("package file exceeds size limit"); }
+    Ok(bytes)
+}
+
+fn copy_limited(source: &Path, destination: &Path, limit: u64) -> Result<()> {
+    let input = OpenOptions::new().read(true).open(source)?;
+    if !input.metadata()?.is_file() { bail!("expected a regular package file"); }
+    let mut output = OpenOptions::new().write(true).create_new(true).open(destination)?;
+    let copied = io::copy(&mut input.take(limit + 1), &mut output)?;
+    if copied > limit { bail!("package file exceeds size limit"); }
+    output.sync_all()?;
+    Ok(())
+}
+
+/// Assemble the joining device's own configuration from an authenticated,
+/// verified package. The previous draft and any active share are preserved.
+pub fn accept_join_package(draft: &Path, package: &Path, output: &Path) -> Result<JoinedShare> {
+    let parent = fs::canonicalize(output.parent().context("joined share has no parent")?)?;
+    let output = parent.join(output.file_name().context("joined share has no name")?);
+    if output.try_exists()? { bail!("joined share already exists"); }
+    let temporary = tempfile::Builder::new().prefix(".p2psync-joined-").tempdir_in(&parent)?;
+    let target = temporary.path();
+    for name in ["ca.der", "manager-certificate.der", "previous-server.json",
+        "next-server.json", "authority-public.bin", "registration.json", "package.json"] {
+        copy_limited(&package.join(name), &target.join(name), 256 * 1024)?;
+    }
+    let migration = target.join("migration");
+    fs::create_dir(&migration)?;
+    for name in ["checkpoint.bin", "transition.bin"] {
+        let limit = if name == "checkpoint.bin" { 128 * 1024 * 1024 } else { 48 * 1024 };
+        copy_limited(&package.join("migration").join(name), &migration.join(name), limit)?;
+    }
+    let (checkpoint, _, _) = host::load_verified_generation_bundle(
+        &target.join("previous-server.json"), &target.join("next-server.json"),
+        &target.join("authority-public.bin"), &package.join("migration"))
+        .map_err(|error| anyhow::anyhow!("verify received migration: {error:?}"))?;
+    let source = BlobStore::open_existing(package.join("migration").join("files"))?;
+    let destination = BlobStore::open(migration.join("files"))?;
+    checkpoint.stage_contents(&source, &destination)
+        .map_err(|error| anyhow::anyhow!("copy verified received contents: {error:?}"))?;
+    let verified = verify_join_package(draft, target)?;
+    let started: StartedJoin = serde_json::from_slice(&read_limited(&draft.join("join.json"), 4096)?)?;
+    let manifest: JoinPackageManifest = serde_json::from_slice(
+        &read_limited(&target.join("package.json"), 4096)?)?;
+    let prepared: PreparedRegistration = serde_json::from_slice(
+        &read_limited(&target.join("registration.json"), 16 * 1024)?)?;
+    let next: serde_json::Value = serde_json::from_slice(
+        &read_limited(&target.join("next-server.json"), 256 * 1024)?)?;
+    write_new(&target.join("certificate.der"), &URL_SAFE_NO_PAD.decode(&prepared.certificate_der)?)?;
+    for name in ["event-key.bin", "private-key.der", "join-request.bin"] {
+        copy_limited(&draft.join(name), &target.join(name), 64 * 1024)?;
+    }
+    let (bridge_address, own_address) = available_loopback_addresses()?;
+    let migration_ref = json!({
+        "previous_server": "previous-server.json",
+        "administrator_public_key": "authority-public.bin",
+        "bundle": "migration",
+    });
+    let direct = json!({
+        "share": verified.share, "generation": verified.generation,
+        "members": next["members"],
+        "address": bridge_address.to_string(), "server_name": "p2p-sync.local",
+        "server_pin": manifest.manager_certificate_pin,
+        "event_peer": manifest.manager_peer,
+        "ca_der": "ca.der", "certificate_der": "certificate.der",
+        "private_key_der": "private-key.der", "event_key": "event-key.bin",
+        "migration": migration_ref,
+    });
+    write_new(&target.join("direct.json"), &serde_json::to_vec_pretty(&direct)?)?;
+    let mut identities = next["client_identities"].as_object()
+        .context("missing client identities")?.clone();
+    identities.remove(&verified.device);
+    identities.insert(started.manager_peer.clone(), started.manager_certificate_pin.clone().into());
+    let pins: Vec<_> = identities.values().cloned().collect();
+    let server = json!({
+        "share": verified.share, "generation": verified.generation,
+        "members": next["members"], "bind": own_address.to_string(),
+        "client_pins": pins, "client_identities": identities,
+        "ca_der": "ca.der", "certificate_der": "certificate.der",
+        "private_key_der": "private-key.der", "event_key": "event-key.bin",
+        "migration": migration_ref,
+    });
+    write_new(&target.join("server.json"), &serde_json::to_vec_pretty(&server)?)?;
+    let rtc = json!({
+        "signal_url": started.signal_url, "room": manifest.sync_room,
+        "local_tcp": bridge_address.to_string(), "mode": "listen",
+    });
+    write_new(&target.join("rtc.json"), &serde_json::to_vec_pretty(&rtc)?)?;
+    let metadata = json!({
+        "version": 1, "share": verified.share, "peer": verified.device,
+        "authority": started.authority, "display_name": started.display_name,
+        "certificate_pin": prepared.certificate_pin,
+    });
+    write_new(&target.join("share.json"), &serde_json::to_vec_pretty(&metadata)?)?;
+    fs::rename(target, &output)?;
+    Ok(JoinedShare { share: verified.share, peer: verified.device,
+        role: verified.role, generation: verified.generation,
+        direct_configuration: output.join("direct.json"),
+        server_configuration: output.join("server.json") })
+}
+
+/// Verify all authority, device, TLS and migration bindings before a joining
+/// device changes any active configuration or local synchronization state.
+pub fn verify_join_package(draft: &Path, package: &Path) -> Result<VerifiedJoinPackage> {
+    let started: StartedJoin = serde_json::from_slice(&read_limited(&draft.join("join.json"), 4096)?)?;
+    let authority = parse_hex::<32>(&started.authority)?;
+    let share = parse_hex::<16>(&started.share)?;
+    let request_wire = read_limited(&draft.join("join-request.bin"), 8192)?;
+    let (request, invitation) = JoinRequest::verify(&request_wire, authority, share,
+        started.invitation_generation, 0)
+        .map_err(|error| anyhow::anyhow!("invalid local join request: {error:?}"))?;
+    let local_seed: [u8; 32] = read_limited(&draft.join("event-key.bin"), 32)?.try_into()
+        .map_err(|_| anyhow::anyhow!("invalid local event key"))?;
+    if SigningKey::from_bytes(&local_seed).verifying_key().to_bytes() != request.device
+        || started.peer != hex(&request.device) || started.manager_peer != hex(&invitation.manager_peer)
+        || started.manager_certificate_pin != hex(&invitation.manager_certificate_pin)
+        || started.signal_url != invitation.signal_url || started.room != invitation.signaling_room()
+        || started.role != invitation.role || started.share != hex(&invitation.share)
+    { bail!("join draft does not match signed invitation"); }
+    let manifest: JoinPackageManifest = serde_json::from_slice(
+        &read_limited(&package.join("package.json"), 4096)?)?;
+    let expected_generation = invitation.generation.checked_add(1).context("generation overflow")?;
+    if manifest.share != started.share || manifest.device != started.peer
+        || manifest.generation != expected_generation
+        || manifest.manager_peer != started.manager_peer
+        || manifest.manager_certificate_pin != started.manager_certificate_pin
+        || manifest.signal_url != started.signal_url
+        || manifest.sync_room != synchronization_room(invitation.share, invitation.authority)
+        || read_limited(&package.join("authority-public.bin"), 32)? != authority
+    { bail!("join package does not match invitation"); }
+    let prepared: PreparedRegistration = serde_json::from_slice(
+        &read_limited(&package.join("registration.json"), 16 * 1024)?)?;
+    let certificate_der = URL_SAFE_NO_PAD.decode(&prepared.certificate_der)?;
+    let certificate_pin = parse_hex::<32>(&prepared.certificate_pin)?;
+    if prepared.device != started.peer
+        || prepared.request_digest != hex(&crate::sha256(&request_wire))
+        || crate::sha256(&certificate_der) != certificate_pin
+    { bail!("registration does not match local request"); }
+    let now = u64::try_from(OffsetDateTime::now_utc().unix_timestamp())?;
+    let admission = Admission::verify(&URL_SAFE_NO_PAD.decode(&prepared.admission_wire)?,
+        authority, share, expected_generation, request.device, certificate_pin, now)
+        .map_err(|error| anyhow::anyhow!("invalid admission: {error:?}"))?;
+    if admission.invitation != invitation { bail!("admission uses a different invitation"); }
+    let ca_der = read_limited(&package.join("ca.der"), 64 * 1024)?;
+    let manager_der = read_limited(&package.join("manager-certificate.der"), 64 * 1024)?;
+    if crate::sha256(&manager_der) != invitation.manager_certificate_pin {
+        bail!("manager certificate pin mismatch");
+    }
+    let (ca_rest, ca) = x509_parser::parse_x509_certificate(&ca_der)
+        .map_err(|_| anyhow::anyhow!("invalid CA certificate"))?;
+    let (manager_rest, manager) = x509_parser::parse_x509_certificate(&manager_der)
+        .map_err(|_| anyhow::anyhow!("invalid manager certificate"))?;
+    let (device_rest, device) = x509_parser::parse_x509_certificate(&certificate_der)
+        .map_err(|_| anyhow::anyhow!("invalid device certificate"))?;
+    let now_time = OffsetDateTime::now_utc();
+    if !ca_rest.is_empty() || !manager_rest.is_empty() || !device_rest.is_empty()
+        || !ca.is_ca() || manager.is_ca() || device.is_ca()
+        || ca.verify_signature(None).is_err()
+        || manager.verify_signature(Some(ca.public_key())).is_err()
+        || device.verify_signature(Some(ca.public_key())).is_err()
+        || [&ca, &manager, &device].iter().any(|certificate| {
+            certificate.validity().not_before.to_datetime() > now_time
+                || certificate.validity().not_after.to_datetime() <= now_time
+        })
+        || admission.expires_at > u64::try_from(device.validity().not_after.timestamp())?
+    { bail!("certificate chain or validity is invalid"); }
+    let local_tls_key = KeyPair::try_from(read_limited(&draft.join("private-key.der"), 64 * 1024)?)?;
+    if local_tls_key.public_key_raw() != device.public_key().subject_public_key.data.as_ref() {
+        bail!("device certificate does not match local TLS key");
+    }
+    let next: serde_json::Value = serde_json::from_slice(
+        &read_limited(&package.join("next-server.json"), 256 * 1024)?)?;
+    let expected_role = match invitation.role { Role::Reader => "reader", Role::Writer => "writer" };
+    if next["share"] != started.share || next["generation"] != expected_generation
+        || next["members"][&started.peer] != expected_role
+        || next["members"][&started.manager_peer] != "writer"
+        || next["client_identities"][&started.peer] != prepared.certificate_pin
+    { bail!("next-generation roster does not match admission"); }
+    let count = host::verify_generation_bundle(&package.join("previous-server.json"),
+        &package.join("next-server.json"), &package.join("authority-public.bin"),
+        &package.join("migration"))
+        .map_err(|error| anyhow::anyhow!("invalid signed migration: {error:?}"))?;
+    Ok(VerifiedJoinPackage { share: started.share, device: started.peer,
+        generation: expected_generation, role: invitation.role, checkpoint_files: count })
+}
+
+/// Export only the public registration material and signed migration bundle.
+/// The result remains in the manager's private storage until transported over
+/// an authenticated channel; private signing and TLS keys are never copied.
+pub fn export_join_package(configuration: &Path, state_root: &Path, room: &str)
+    -> Result<PathBuf>
+{
+    let staged = stage_join_generation(configuration, state_root, room)?;
+    let current_root = configuration.parent().context("server configuration has no parent")?;
+    let next_root = staged.configuration.parent().context("staged configuration has no parent")?;
+    let package_root = current_root.join("join-packages");
+    fs::create_dir_all(&package_root)?;
+    let output = package_root.join(room);
+    if output.try_exists()? { bail!("join package already exported"); }
+    let metadata: serde_json::Value = serde_json::from_slice(&fs::read(current_root.join("share.json"))?)?;
+    let rtc: serde_json::Value = serde_json::from_slice(&fs::read(current_root.join("rtc.json"))?)?;
+    let registration = fs::read(current_root.join("invitations")
+        .join(format!("{room}.prepared.json")))?;
+    let prepared: PreparedRegistration = serde_json::from_slice(&registration)?;
+    if prepared.device != staged.device { bail!("staged device mismatch"); }
+    let manifest = JoinPackageManifest {
+        share: metadata["share"].as_str().context("missing share ID")?.to_owned(),
+        generation: staged.generation,
+        device: staged.device,
+        manager_peer: metadata["peer"].as_str().context("missing manager peer")?.to_owned(),
+        manager_certificate_pin: metadata["certificate_pin"].as_str()
+            .context("missing manager certificate pin")?.to_owned(),
+        signal_url: rtc["signal_url"].as_str().context("missing signaling URL")?.to_owned(),
+        sync_room: rtc["room"].as_str().context("missing sync room")?.to_owned(),
+    };
+    let temporary = tempfile::Builder::new().prefix(".p2psync-package-")
+        .tempdir_in(&package_root)?;
+    let target = temporary.path();
+    let migration = target.join("migration");
+    fs::create_dir(&migration)?;
+    for (from, to) in [
+        (current_root.join("ca.der"), "ca.der"),
+        (current_root.join("certificate.der"), "manager-certificate.der"),
+        (next_root.join("previous-server.json"), "previous-server.json"),
+        (next_root.join("server.json"), "next-server.json"),
+        (next_root.join("authority-public.bin"), "authority-public.bin"),
+        (next_root.join("migration").join("checkpoint.bin"), "migration/checkpoint.bin"),
+        (next_root.join("migration").join("transition.bin"), "migration/transition.bin"),
+    ] {
+        write_new(&target.join(to), &fs::read(from)?)?;
+    }
+    write_new(&target.join("registration.json"), &registration)?;
+    write_new(&target.join("package.json"), &serde_json::to_vec_pretty(&manifest)?)?;
+    let (checkpoint, _, _) = host::load_verified_generation_bundle(
+        &next_root.join("previous-server.json"), &staged.configuration,
+        &next_root.join("authority-public.bin"), &next_root.join("migration"))
+        .map_err(|error| anyhow::anyhow!("verify source migration: {error:?}"))?;
+    let source = BlobStore::open_existing(next_root.join("migration").join("files"))?;
+    let destination = BlobStore::open(migration.join("files"))?;
+    checkpoint.stage_contents(&source, &destination)
+        .map_err(|error| anyhow::anyhow!("copy verified migration contents: {error:?}"))?;
+    host::verify_generation_bundle(&target.join("previous-server.json"),
+        &target.join("next-server.json"), &target.join("authority-public.bin"),
+        &migration).map_err(|error| anyhow::anyhow!("verify exported package: {error:?}"))?;
+    fs::rename(target, &output)?;
+    Ok(output)
+}
+
 #[derive(Deserialize, Serialize)]
 struct StagedJoinManifest {
     room: String,
@@ -220,6 +518,10 @@ pub fn stage_join_generation(configuration: &Path, state_root: &Path, room: &str
         .map_err(|error| anyhow::anyhow!("invalid registered invitation: {error:?}"))?;
     if record.share != share_text || record.generation != generation - 1
         || record.role != admission.invitation.role
+        || admission.invitation.manager_peer != parse_hex::<32>(metadata["peer"].as_str()
+            .context("missing manager peer")?)?
+        || admission.invitation.manager_certificate_pin != parse_hex::<32>(
+            metadata["certificate_pin"].as_str().context("missing manager pin")?)?
         || record.expires_at != admission.invitation.expires_at
         || admission.invitation.signaling_room() != room
         || record.key_digest != hex(&crate::sha256(original_key.as_bytes()))
@@ -398,6 +700,7 @@ pub fn issue_invitation(configuration: &Path, role: Role, ttl_secs: u64, signal_
     let generation = server["generation"].as_u64().filter(|value| *value > 0)
         .context("invalid share generation")?;
     let authority = parse_hex::<32>(metadata["authority"].as_str().context("missing authority")?)?;
+    let manager_peer = parse_hex::<32>(metadata["peer"].as_str().context("missing manager peer")?)?;
     let manager_certificate_pin = parse_hex::<32>(metadata["certificate_pin"].as_str()
         .context("missing manager certificate pin")?)?;
     if crate::sha256(&fs::read(root.join("certificate.der"))?) != manager_certificate_pin {
@@ -412,7 +715,8 @@ pub fn issue_invitation(configuration: &Path, role: Role, ttl_secs: u64, signal_
     let mut invite_id = [0; 32];
     getrandom::fill(&mut invite_id).map_err(|error| anyhow::anyhow!("random invitation: {error}"))?;
     let invitation = Invitation {
-        share, generation, authority, manager_certificate_pin, role, invite_id, expires_at,
+        share, generation, authority, manager_peer, manager_certificate_pin,
+        role, invite_id, expires_at,
         signal_url: signal_url.to_owned(),
     };
     let key = invitation.sign_key(&signer).map_err(|error| anyhow::anyhow!("invalid invitation: {error:?}"))?;
@@ -619,6 +923,18 @@ mod tests {
         let repeated = stage_join_generation(&share.server_configuration, &state, &issued.room).unwrap();
         assert_eq!(repeated.configuration, staged.configuration);
         assert_eq!(repeated.checkpoint_files, staged.checkpoint_files);
+        let package = export_join_package(&share.server_configuration, &state, &issued.room).unwrap();
+        assert!(package.join("package.json").is_file());
+        assert!(package.join("registration.json").is_file());
+        assert!(package.join("migration").join("transition.bin").is_file());
+        for secret in ["authority-key.bin", "ca-key.der", "private-key.der", "event-key.bin"] {
+            assert!(!package.join(secret).exists());
+        }
+        let manifest: JoinPackageManifest = serde_json::from_slice(
+            &fs::read(package.join("package.json")).unwrap()).unwrap();
+        assert_eq!(manifest.device, expected_device);
+        assert_eq!(manifest.manager_certificate_pin,
+            hex(&crate::sha256(&fs::read(package.join("manager-certificate.der")).unwrap())));
         Sender::open(&share.server_configuration, &state).unwrap();
         Sender::open(&staged.configuration, &state).unwrap();
     }
@@ -645,5 +961,56 @@ mod tests {
             fs::read(root.path().join("share").join("event-key.bin")).unwrap());
         assert!(begin_join(&issued.key, "other", &draft).is_err());
         assert_eq!(request, fs::read(draft.join("join-request.bin")).unwrap());
+        let source = root.path().join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("chart.tja"), b"test chart").unwrap();
+        let state = root.path().join("state");
+        let mut sender = Sender::open(&share.server_configuration, &state).unwrap();
+        sender.publish_tree(&source).unwrap();
+        drop(sender);
+        prepare_registration(&share.server_configuration, &request).unwrap();
+        let package = export_join_package(&share.server_configuration, &state, &issued.room).unwrap();
+        let verified = verify_join_package(&draft, &package).unwrap();
+        assert_eq!(verified.share, started.share);
+        assert_eq!(verified.device, started.peer);
+        assert_eq!(verified.generation, 2);
+        assert_eq!(verified.checkpoint_files, 1);
+        let joined = accept_join_package(&draft, &package, &root.path().join("joined")).unwrap();
+        assert_eq!(joined.role, Role::Reader);
+        assert_eq!(joined.generation, 2);
+        let joined_rtc: serde_json::Value = serde_json::from_slice(&fs::read(
+            joined.server_configuration.parent().unwrap().join("rtc.json")).unwrap()).unwrap();
+        assert_eq!(joined_rtc["mode"], "listen");
+        assert!(joined_rtc.get("turn_username").is_none());
+        assert!(accept_join_package(&draft, &package, &root.path().join("joined")).is_err());
+        let mut reader = Sender::open(&joined.server_configuration,
+            &root.path().join("joined-state")).unwrap();
+        assert!(reader.publish(&source.join("chart.tja")).is_err());
+        drop(reader);
+        let mut damaged = fs::read(package.join("manager-certificate.der")).unwrap();
+        damaged[10] ^= 1;
+        fs::write(package.join("manager-certificate.der"), damaged).unwrap();
+        assert!(verify_join_package(&draft, &package).is_err());
+    }
+
+    #[test]
+    fn writer_join_can_publish_under_signed_next_generation() {
+        let root = tempfile::tempdir().unwrap();
+        let share = create_share(&root.path().join("share"), "Windows").unwrap();
+        let issued = issue_invitation(&share.server_configuration, Role::Writer, 600,
+            DEFAULT_SIGNAL_URL).unwrap();
+        let draft = root.path().join("draft");
+        begin_join(&issued.key, "iPhone writer", &draft).unwrap();
+        let request = fs::read(draft.join("join-request.bin")).unwrap();
+        prepare_registration(&share.server_configuration, &request).unwrap();
+        let package = export_join_package(&share.server_configuration,
+            &root.path().join("manager-state"), &issued.room).unwrap();
+        let joined = accept_join_package(&draft, &package, &root.path().join("joined")).unwrap();
+        assert_eq!(joined.role, Role::Writer);
+        let chart = root.path().join("new-chart.tja");
+        fs::write(&chart, b"writer contribution").unwrap();
+        let mut sender = Sender::open(&joined.server_configuration,
+            &root.path().join("joined-state")).unwrap();
+        sender.publish(&chart).unwrap();
     }
 }
