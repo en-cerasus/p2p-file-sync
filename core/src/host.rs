@@ -245,7 +245,7 @@ impl Sender {
         let roster = build_roster(&config.share, config.generation, config.members)?;
         let pins = match (config.client_pin, config.client_pins) {
             (Some(pin), None) => vec![pin],
-            (None, Some(pins)) if !pins.is_empty() && pins.len() <= MAX_MEMBERS => pins,
+            (None, Some(pins)) if pins.len() <= MAX_MEMBERS => pins,
             _ => return Err(HostError::Configuration),
         };
         let mut client_pins = pins

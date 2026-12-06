@@ -14,6 +14,7 @@ mod local_target;
 pub mod materialize;
 pub mod names;
 pub mod projection;
+pub mod provision;
 pub mod publish;
 pub mod recovery;
 pub mod rejoin;
@@ -219,6 +220,39 @@ pub unsafe extern "C" fn p2p_sync_pull_v3(
 }
 
 type OriginalsCallback = extern "C" fn(*mut std::ffi::c_void, *const u8, usize);
+
+/// Create the first private device of a new share. The JSON callback contains
+/// only public identifiers and the local configuration path, never key bytes.
+///
+/// # Safety
+/// UTF-8 input buffers must remain readable for the call. The callback must
+/// not unwind or keep the borrowed JSON buffer.
+#[no_mangle]
+pub unsafe extern "C" fn p2p_sync_create_share_v1(
+    output: *const u8, output_len: usize,
+    display_name: *const u8, display_name_len: usize,
+    callback: Option<OriginalsCallback>,
+    context: *mut std::ffi::c_void,
+) -> i32 {
+    let (Some(output), Some(display_name), Some(callback)) = (
+        unsafe { borrowed_text(output, output_len, 32_768) },
+        unsafe { borrowed_text(display_name, display_name_len, 256) },
+        callback,
+    ) else { return INVALID_ARGUMENT };
+    let result = std::panic::catch_unwind(|| {
+        let created = provision::create_share(std::path::Path::new(output), display_name)
+            .map_err(|_| 4)?;
+        serde_json::to_vec(&created).map_err(|_| 6)
+    });
+    match result {
+        Ok(Ok(json)) => {
+            callback(context, json.as_ptr(), json.len());
+            OK
+        }
+        Ok(Err(code)) => code,
+        Err(_) => 6,
+    }
+}
 
 /// Pull and optionally deliver the protected-original list as UTF-8 JSON.
 ///

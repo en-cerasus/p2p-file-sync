@@ -36,6 +36,7 @@ internal sealed class SyncWindow : Window
     private readonly Expander conflicts = new() { Header = "未解決の競合", Visibility = Visibility.Collapsed };
     private readonly ListBox historyList = new() { MaxHeight = 240 };
     private readonly Expander history = new() { Header = "48時間の履歴", Visibility = Visibility.Collapsed };
+    private readonly Button createShareButton = new() { Content = "新しい共有を作成", Margin = new Thickness(0, 8, 0, 8) };
     private readonly Button writerConfigButton = new() { Content = "書き込みピア設定を選択" };
     private readonly TextBlock writerConfigLabel = new() { TextWrapping = TextWrapping.Wrap };
     private readonly Button writerStateButton = new() { Content = "書き込みピアの状態フォルダーを選択" };
@@ -146,6 +147,7 @@ internal sealed class SyncWindow : Window
         history.Content = historyList;
         panel.Children.Add(history);
         panel.Children.Add(new TextBlock { Text = "共有・配信・履歴", FontSize = 18, Margin = new Thickness(0, 20, 0, 0) });
+        panel.Children.Add(createShareButton);
         AddPicker(panel, writerConfigButton, writerConfigLabel, "書き込みピア設定が未選択です");
         AddPicker(panel, writerStateButton, writerStateLabel, "状態フォルダーが未選択です");
         AddPicker(panel, writerSourceButton, writerSourceLabel, "共有元フォルダーが未選択です");
@@ -258,6 +260,7 @@ internal sealed class SyncWindow : Window
                 SavePreferences();
             }
         });
+        createShareButton.Click += async (_, _) => await CreateShare();
         writerStateButton.Click += (_, _) => ChoosePath(() =>
         {
             var picker = new OpenFolderDialog { Title = "書き込みピアの状態フォルダー" };
@@ -379,6 +382,90 @@ internal sealed class SyncWindow : Window
         Activate();
     }
 
+    private string? AskDeviceName()
+    {
+        var dialog = new Window
+        {
+            Title = "新しい共有",
+            Owner = this,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            Width = 360,
+            Height = 170,
+            ResizeMode = ResizeMode.NoResize,
+        };
+        var panel = new StackPanel { Margin = new Thickness(16) };
+        panel.Children.Add(new TextBlock { Text = "この端末の表示名" });
+        var name = new TextBox { Text = Environment.MachineName, Margin = new Thickness(0, 8, 0, 12) };
+        panel.Children.Add(name);
+        var buttons = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
+        var cancel = new Button { Content = "キャンセル", Margin = new Thickness(0, 0, 8, 0), MinWidth = 80 };
+        var create = new Button { Content = "作成", MinWidth = 80, IsDefault = true };
+        cancel.Click += (_, _) => dialog.DialogResult = false;
+        create.Click += (_, _) =>
+        {
+            if (string.IsNullOrWhiteSpace(name.Text))
+            {
+                MessageBox.Show(dialog, "表示名を入力してください。", "新しい共有", MessageBoxButton.OK,
+                    MessageBoxImage.Information);
+                return;
+            }
+            dialog.DialogResult = true;
+        };
+        buttons.Children.Add(cancel);
+        buttons.Children.Add(create);
+        panel.Children.Add(buttons);
+        dialog.Content = panel;
+        return dialog.ShowDialog() == true ? name.Text : null;
+    }
+
+    private async Task CreateShare()
+    {
+        if (syncing || writerServing) return;
+        var displayName = AskDeviceName();
+        if (displayName is null) return;
+        var privateRoot = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "P2PSync");
+        var shares = Path.Combine(privateRoot, "Shares");
+        var output = Path.Combine(shares, Guid.NewGuid().ToString("N"));
+        createShareButton.IsEnabled = false;
+        writerStatus.Text = "共有を作成しています…";
+        try
+        {
+            Directory.CreateDirectory(shares);
+            var (status, created) = await Task.Run(() => SyncCore.CreateShare(output, displayName));
+            if (status != 0 || created is null)
+            {
+                writerStatus.Text = "共有を作成できませんでした。表示名と保存領域を確認してください。";
+                return;
+            }
+            var state = Path.Combine(privateRoot, "State");
+            Directory.CreateDirectory(state);
+            writerConfiguration = created.ServerConfiguration;
+            writerState = state;
+            writerSource = null;
+            writerConfigLabel.Text = writerConfiguration;
+            writerStateLabel.Text = writerState;
+            writerSourceLabel.Text = "共有元フォルダーを選択してください";
+            writerHistoryList.ItemsSource = null;
+            writerConflictList.ItemsSource = null;
+            writerCandidateList.ItemsSource = null;
+            missingList.ItemsSource = null;
+            recoveredSourceReviewed = false;
+            ClearWriterProtection();
+            SavePreferences();
+            writerStatus.Text = $"共有を作成しました（端末 {created.Peer[..12]}）。共有元を選んでください。";
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException
+            or DllNotFoundException or EntryPointNotFoundException or JsonException)
+        {
+            writerStatus.Text = "共有の作成に失敗しました。アプリと保存領域を確認してください。";
+        }
+        finally
+        {
+            UpdateControls();
+        }
+    }
+
     private void ChoosePath(Action choose)
     {
         syncTimer.Stop();
@@ -483,6 +570,7 @@ internal sealed class SyncWindow : Window
         recoverReceiverButton.IsEnabled = ready && !syncing;
         configButton.IsEnabled = destinationButton.IsEnabled = !syncing;
         writerConfigButton.IsEnabled = writerStateButton.IsEnabled = !syncing && !writerServing;
+        createShareButton.IsEnabled = !syncing && !writerServing;
         writerSourceButton.IsEnabled = !syncing && !writerServing;
         refreshWriterButton.IsEnabled = !syncing && !writerServing && writerConfiguration is not null
             && writerState is not null && writerSource is not null;
@@ -1420,6 +1508,30 @@ internal sealed class SyncWindow : Window
 
 internal static class SyncCore
 {
+    internal sealed record CreatedShare(
+        [property: JsonPropertyName("share")] string Share,
+        [property: JsonPropertyName("peer")] string Peer,
+        [property: JsonPropertyName("authority")] string Authority,
+        [property: JsonPropertyName("display_name")] string DisplayName,
+        [property: JsonPropertyName("server_configuration")] string ServerConfiguration);
+
+    internal static (int Status, CreatedShare? Share) CreateShare(string output, string displayName)
+    {
+        var outputBytes = Encoding.UTF8.GetBytes(output);
+        var nameBytes = Encoding.UTF8.GetBytes(displayName);
+        byte[]? json = null;
+        int status = CreateShareNative(outputBytes, (nuint)outputBytes.Length,
+            nameBytes, (nuint)nameBytes.Length,
+            (_, data, length) =>
+            {
+                if (length > 4096) return;
+                json = new byte[(int)length];
+                Marshal.Copy(data, json, 0, json.Length);
+            }, IntPtr.Zero);
+        return status != 0 || json is null ? (status == 0 ? 6 : status, null) :
+            (0, JsonSerializer.Deserialize<CreatedShare>(json));
+    }
+
     internal static (int Status, ulong EventsAdded) RecoverReceiver(
         string config, string state, string destination, CancellationToken cancellation)
     {
@@ -1983,6 +2095,10 @@ internal static class SyncCore
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate byte CancellationCallback(IntPtr context);
+
+    [DllImport("p2p_sync_core", EntryPoint = "p2p_sync_create_share_v1", CallingConvention = CallingConvention.Cdecl)]
+    private static extern int CreateShareNative(byte[] output, nuint outputLength,
+        byte[] displayName, nuint displayNameLength, OriginalsCallback callback, IntPtr context);
 
     [DllImport("p2p_sync_core", EntryPoint = "p2p_sync_rtc_bridge_run_v1", CallingConvention = CallingConvention.Cdecl)]
     private static extern int RtcBridgeNative(byte[] config, nuint configLength,

@@ -68,6 +68,12 @@ int32_t p2p_sync_pull_v3(const uint8_t *config, size_t config_len,
    conflict (boolean) and waiting (objects with peer in hex and state
    "confirmation" or "events"). */
 typedef void (*p2p_sync_originals_callback)(void *context, const uint8_t *json, size_t len);
+/* Create a new, private, one-device share directory. Output must not exist.
+   The required callback receives public identifiers and the server.json path
+   as borrowed UTF-8 JSON. No invitation or second device is created yet. */
+int32_t p2p_sync_create_share_v1(const uint8_t *output, size_t output_len,
+                                 const uint8_t *display_name, size_t display_name_len,
+                                 p2p_sync_originals_callback result, void *context);
 int32_t p2p_sync_pull_v4(const uint8_t *config, size_t config_len,
                          const uint8_t *state, size_t state_len,
                          const uint8_t *destination, size_t destination_len,
