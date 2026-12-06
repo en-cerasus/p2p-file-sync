@@ -3933,7 +3933,8 @@ pub fn register_receiver_recovery_anchor(
     fs::create_dir_all(&root).map_err(HostError::Io)?;
     let completed = BlobStore::open(root.join("files")).map_err(HostError::Io)?;
     let (mut store, baseline_digest) = open_host_store(
-        &root, &completed, &roster, directory, config.migration.as_ref(), None,
+        &root, &completed, &roster, directory, config.migration.as_ref(),
+        None,
     )?;
     check_generation(&share_root.join("active-generation"), config.generation, baseline_digest, false)?;
     store.enable_event_witness(witness).map_err(HostError::Store)?;
@@ -4027,7 +4028,8 @@ fn refresh_receiver_recovery_anchor_cancellable(
     let chunks = BlobStore::open(root.join("chunks")).map_err(HostError::Io)?;
     let completed = BlobStore::open(root.join("files")).map_err(HostError::Io)?;
     let (mut store, baseline_digest) = open_host_store(
-        &root, &completed, &roster, directory, config.migration.as_ref(), None,
+        &root, &completed, &roster, directory, config.migration.as_ref(),
+        Some((anchor, reader.verifying_key().to_bytes(), state_root)),
     )?;
     check_generation(&share_root.join("active-generation"), config.generation, baseline_digest, false)?;
     store.enable_event_witness(witness).map_err(HostError::Store)?;
@@ -4094,7 +4096,8 @@ pub fn recover_receiver_from_anchor_cancellable(
     let chunks = BlobStore::open(root.join("chunks")).map_err(HostError::Io)?;
     let completed = BlobStore::open(root.join("files")).map_err(HostError::Io)?;
     let (mut store, baseline_digest) = open_host_store(
-        &root, &completed, &roster, directory, config.migration.as_ref(), None,
+        &root, &completed, &roster, directory, config.migration.as_ref(),
+        Some((anchor, reader.verifying_key().to_bytes(), state_root)),
     )?;
     check_generation(&share_root.join("active-generation"), config.generation, baseline_digest, false)?;
     store.enable_event_witness(witness).map_err(HostError::Store)?;
@@ -4235,13 +4238,18 @@ pub(crate) fn pull_with_originals(
     let chunks = BlobStore::open(state_root.join("chunks")).map_err(HostError::Io)?;
     let completed = BlobStore::open(state_root.join("files")).map_err(HostError::Io)?;
     let configuration_directory = configuration.parent().ok_or(HostError::Configuration)?;
+    let pruned_anchor = match (config.recovery_anchor.as_ref(), reader.as_ref()) {
+        (Some(anchor), Some(key)) => Some((anchor, key.verifying_key().to_bytes(),
+            share_root.parent().ok_or(HostError::Configuration)?)),
+        _ => None,
+    };
     let (mut store, baseline_digest) = open_host_store(
         &state_root,
         &completed,
         &roster,
         configuration_directory,
         config.migration.as_ref(),
-        None,
+        pruned_anchor,
     )?;
     store.enable_event_witness(witness).map_err(HostError::Store)?;
     verify_receiver_anchor(configuration, share_root.parent().ok_or(HostError::Configuration)?, &destination,

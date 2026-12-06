@@ -135,3 +135,5 @@
 2026-12-06: `p2p-send prepare-receiver-rejoin-state <direct.json> <state-dir> <folder> <archive-dir> <staged-db> <staged-files-dir> <new-sibling-dir>` を追加した。端末署名済みの圧縮基準DBをSQLiteの一貫したコピーとして現用受信状態の隣に置き、現在必要な本体だけをSHA-256検証付きで別キャッシュへ複製する。コピー先DBを外部アンカーで再起動して共有状態を再照合し、退避済み旧状態と取得済みファイルを再検証する。3ピアTLS結合試験では現用DB・ローカル編集を残したまま準備済みDBを作成した。切り替え・停止後再開・iOS実機は未検証。
 
 2026-12-06: `p2p-send verify-receiver-rejoin-switch-ready <direct.json> <state-dir> <folder> <archive-dir> <staged-db> <staged-files-dir> <prepared-destination-dir> <prepared-state-dir>` を追加した。現用受信先・旧DBと退避内容、新DBの署名・共有状態、準備済み同期先、キャッシュのSHA-256を切り替え直前に再確認する。3ピアTLS結合試験で準備済みファイルとキャッシュの改変を拒否した。移動処理はまだ行わない。
+
+2026-12-06: 受信側の通常同期・アンカー更新・アンカー復旧が、復帰後の署名済み圧縮DBを外部アンカーで検証して開くようにした。3ピアTLS結合試験で準備済み受信先と状態を試験用フォルダー内で移した後、旧ファイル・旧DBの保全と圧縮DBからの受信側復旧経路を確認した。正式な受信側切り替えコマンド、中断後再開、iOS実機動作は未実装・未検証。

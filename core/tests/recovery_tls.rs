@@ -587,6 +587,22 @@ fn lagging_writer_archives_old_state_from_pruned_peer_over_tls() {
     if let Err(error) = Sender::open(&second_config, &lagging_state) {
         panic!("rejoined host did not reopen: {error:?}");
     }
+    // Exercise the ordinary receiver entry points with the signed compact DB.
+    // The dedicated activation command will perform these moves once implemented.
+    std::fs::write(&receiver_file, b"local receiver edit").unwrap();
+    let receiver_old_destination = receiver_destination.with_file_name("receiver-old-destination");
+    let receiver_old_state = active_receiver_state.with_file_name("receiver-old-state");
+    std::fs::rename(&receiver_destination, &receiver_old_destination).unwrap();
+    std::fs::rename(&active_receiver_state, &receiver_old_state).unwrap();
+    std::fs::rename(prepared_receiver.join("source"), &receiver_destination).unwrap();
+    std::fs::rename(&prepared_receiver_state, &active_receiver_state).unwrap();
+    assert_eq!(std::fs::read(&receiver_file).unwrap(), b"signed chart");
+    assert_eq!(std::fs::read(receiver_old_destination.join("song.tja")).unwrap(),
+        b"local receiver edit");
+    assert!(receiver_old_state.join("sync.db").is_file());
+    assert_eq!(p2p_sync_core::host::recover_receiver_from_anchor_cancellable(
+        &receiver_direct, &receiver_state, &receiver_destination, &|| false,
+    ).unwrap(), 0);
 }
 
 #[test]
