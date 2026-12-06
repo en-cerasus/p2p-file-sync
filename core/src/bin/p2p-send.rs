@@ -81,6 +81,7 @@ fn run() -> Result<(), String> {
                 | "pull"
                 | "recover-receiver-from-anchor"
                 | "preview-receiver-rejoin"
+                | "archive-receiver-rejoin"
                 | "register-receiver-recovery-anchor"
                 | "refresh-receiver-recovery-anchor"
                 | "rtc-bridge"
@@ -122,6 +123,7 @@ fn run() -> Result<(), String> {
         || (mode == Some("pull") && args.len() != 4)
         || (mode == Some("recover-receiver-from-anchor") && args.len() != 4)
         || (mode == Some("preview-receiver-rejoin") && args.len() != 4)
+        || (mode == Some("archive-receiver-rejoin") && args.len() != 5)
         || (mode == Some("register-receiver-recovery-anchor") && args.len() != 5)
         || (mode == Some("refresh-receiver-recovery-anchor") && args.len() != 4)
         || (mode == Some("rtc-bridge") && args.len() != 2)
@@ -167,6 +169,10 @@ fn run() -> Result<(), String> {
                 .replace(
                     "p2p-send catch-up <server.json> <state-dir> <direct.json>",
                     "p2p-send catch-up <server.json> <state-dir> <direct.json>\n       p2p-send exchange-history-acks <server.json> <state-dir> <direct.json>\n       p2p-send preview-receiver-rejoin <direct.json> <state-dir> <folder>\n       p2p-send archive-rejoin-state <server.json> <state-dir> <direct.json> <folder> <new-output-dir>\n       p2p-send stage-rejoin-database <server.json> <state-dir> <folder> <archive-dir> <new-output-db>\n       p2p-send fetch-rejoin-files <server.json> <state-dir> <direct.json> <folder> <staged-db> <new-output-dir>\n       p2p-send verify-rejoin-ready <server.json> <state-dir> <folder> <archive-dir> <staged-db> <staged-files-dir>\n       p2p-send prepare-rejoin-source-swap <server.json> <state-dir> <folder> <archive-dir> <staged-db> <staged-files-dir> <new-sibling-dir>\n       p2p-send prepare-rejoin-state-swap <server.json> <state-dir> <folder> <archive-dir> <staged-db> <staged-files-dir> <new-sibling-dir>\n       p2p-send verify-rejoin-switch-ready <server.json> <state-dir> <folder> <archive-dir> <staged-db> <staged-files-dir> <prepared-source-dir> <prepared-state-dir>\n       p2p-send activate-rejoin-switch <server.json> <state-dir> <folder> <archive-dir> <staged-db> <staged-files-dir> <prepared-source-dir> <prepared-state-dir>\n       p2p-send resume-rejoin-switch <server.json> <state-dir>",
+                )
+                .replace(
+                    "p2p-send preview-receiver-rejoin <direct.json> <state-dir> <folder>",
+                    "p2p-send preview-receiver-rejoin <direct.json> <state-dir> <folder>\n       p2p-send archive-receiver-rejoin <direct.json> <state-dir> <folder> <new-output-dir>",
                 ),
         );
     }
@@ -229,6 +235,15 @@ fn run() -> Result<(), String> {
             report.local_frontier.len(), report.baseline_frontier.len());
         println!("Local later events: {}; differing destination paths: {}; prefix locally verified: {}.",
             report.local_events_after_baseline.len(), report.differing_paths.len(), report.local_prefix_verified);
+        println!("Active receiver state and destination files were not replaced.");
+        return Ok(());
+    }
+    if mode == Some("archive-receiver-rejoin") {
+        let report = p2p_sync_core::host::archive_receiver_rejoin(
+            Path::new(&args[1]), Path::new(&args[2]), Path::new(&args[3]), Path::new(&args[4]),
+        ).map_err(|error| format!("Could not archive receiver rejoin state: {error:?}"))?;
+        println!("Archived receiver database, {} completed body/bodies, {} witness file(s) and destination files.",
+            report.blobs.len(), report.witnesses.len());
         println!("Active receiver state and destination files were not replaced.");
         return Ok(());
     }

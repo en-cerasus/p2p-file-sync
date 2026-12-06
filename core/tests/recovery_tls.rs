@@ -243,6 +243,28 @@ fn lagging_writer_archives_old_state_from_pruned_peer_over_tls() {
     });
     assert_eq!(changed_preview.differing_paths, vec![vec!["song.tja".to_owned()]]);
     assert_eq!(std::fs::read(&receiver_file).unwrap(), b"local receiver edit");
+    let listener = first.bind().unwrap();
+    receiver_settings["address"] = listener.local_addr().unwrap().to_string().into();
+    std::fs::write(&receiver_direct, receiver_settings.to_string()).unwrap();
+    let receiver_archive = root.path().join("receiver-rejoin-archive");
+    let archived_receiver = std::thread::scope(|threads| {
+        let server = threads.spawn(|| first.serve(listener.accept().unwrap().0).unwrap());
+        let command = std::process::Command::new(env!("CARGO_BIN_EXE_p2p-send"))
+            .arg("archive-receiver-rejoin")
+            .args([&receiver_direct, &receiver_state, &receiver_destination, &receiver_archive])
+            .output().unwrap();
+        assert!(command.status.success(), "{}", String::from_utf8_lossy(&command.stderr));
+        server.join().unwrap();
+        serde_json::from_slice::<p2p_sync_core::rejoin::RejoinStateArchiveReport>(
+            &std::fs::read(receiver_archive.join("report.json")).unwrap(),
+        ).unwrap()
+    });
+    assert!(archived_receiver.database.bytes > 0);
+    assert_eq!(std::fs::read(receiver_archive.join("source-all/source/song.tja")).unwrap(),
+        b"local receiver edit");
+    assert_eq!(std::fs::read(receiver_archive.join("source-differences/source/song.tja")).unwrap(),
+        b"local receiver edit");
+    assert_eq!(std::fs::read(&receiver_file).unwrap(), b"local receiver edit");
     std::fs::write(&receiver_file, before_receiver_file).unwrap();
     let mut second_settings: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&second_config).unwrap()).unwrap();

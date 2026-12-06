@@ -3338,6 +3338,37 @@ pub fn preview_receiver_rejoin(
     state_root: &Path,
     destination: &Path,
 ) -> Result<compaction::RejoinPreview, HostError> {
+    let (layout, mut store, bundle, owner) =
+        receiver_rejoin_context(configuration, state_root, destination)?;
+    compaction::preview_rejoin(
+        &layout.roster, &mut store, &layout.destination, &bundle, owner,
+        &bundle.plan.anchor_wire,
+    ).map_err(HostError::RejoinReview)
+}
+
+/// Preserve a receiver's old database, completed bodies, witnesses and entire
+/// physical destination before a future compact-baseline switch. The caller
+/// must stop concurrent sync and destination edits for this operation.
+pub fn archive_receiver_rejoin(
+    configuration: &Path,
+    state_root: &Path,
+    destination: &Path,
+    output: &Path,
+) -> Result<RejoinStateArchiveReport, HostError> {
+    let (layout, mut store, bundle, owner) =
+        receiver_rejoin_context(configuration, state_root, destination)?;
+    rejoin::archive_old_state(
+        &layout.roster, &mut store, &layout.destination, &layout.share_root,
+        &layout.state.join("files"), output, &bundle, owner,
+        &bundle.plan.anchor_wire,
+    ).map_err(HostError::RejoinArchive)
+}
+
+fn receiver_rejoin_context(
+    configuration: &Path,
+    state_root: &Path,
+    destination: &Path,
+) -> Result<(LocalReceiverLayout, Store, compaction::RejoinBundle, PeerId), HostError> {
     let layout = local_receiver_layout(configuration, state_root, destination)?;
     if !layout.state.join("sync.db").is_file() {
         return Err(HostError::Configuration);
@@ -3390,10 +3421,7 @@ pub fn preview_receiver_rejoin(
         &client, &peer, Duration::from_secs(15), &layout.roster, owner,
         &anchor_wire, &signer,
     ).map_err(HostError::Direct)?;
-    compaction::preview_rejoin(
-        &layout.roster, &mut store, &layout.destination, &bundle, owner,
-        &bundle.plan.anchor_wire,
-    ).map_err(HostError::RejoinReview)
+    Ok((layout, store, bundle, owner))
 }
 
 /// Register a receiver's first external anchor from its pinned primary peer.
