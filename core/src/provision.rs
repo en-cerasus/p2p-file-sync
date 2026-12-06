@@ -12,12 +12,13 @@ use anyhow::{bail, Context, Result};
 use ed25519_dalek::SigningKey;
 use rcgen::{
     BasicConstraints, CertificateParams, CertifiedIssuer, ExtendedKeyUsagePurpose, IsCa,
-    KeyPair, KeyUsagePurpose,
+    KeyPair, KeyUsagePurpose, CertificateSigningRequestParams, Issuer,
 };
 use serde::Serialize;
 use serde_json::json;
 use time::{Duration, OffsetDateTime};
 use unicode_normalization::UnicodeNormalization;
+use rustls::pki_types::{CertificateDer, CertificateSigningRequestDer};
 
 use crate::{auth::Role, invite::Invitation};
 
@@ -29,6 +30,49 @@ pub struct IssuedInvitation {
     pub room: String,
     pub expires_at: u64,
     pub role: Role,
+}
+
+pub struct IssuedDeviceCertificate {
+    pub der: Vec<u8>,
+    pub pin: String,
+}
+
+/// The joining device keeps its TLS key. Only its signed CSR crosses to the
+/// manager, which constrains all certificate privileges before signing.
+/// The registrar must verify the invitation, device proof and unconsumed
+/// invitation record before calling this privileged local operation.
+pub fn sign_join_csr(configuration: &Path, csr_der: &[u8])
+    -> Result<IssuedDeviceCertificate>
+{
+    if csr_der.is_empty() || csr_der.len() > 4096 { bail!("invalid CSR size"); }
+    let root = configuration.parent().context("server configuration has no parent")?;
+    let ca_der = fs::read(root.join("ca.der"))?;
+    let ca_key = KeyPair::try_from(fs::read(root.join("ca-key.der"))?)?;
+    let (rest, parsed_ca) = x509_parser::parse_x509_certificate(&ca_der)
+        .map_err(|_| anyhow::anyhow!("invalid share CA certificate"))?;
+    if !rest.is_empty() || !parsed_ca.is_ca()
+        || parsed_ca.public_key().subject_public_key.data.as_ref() != ca_key.public_key_raw()
+    { bail!("share CA key does not match a valid CA certificate"); }
+    let ca_expiry = parsed_ca.validity().not_after.to_datetime();
+    let ca = Issuer::from_ca_cert_der(&CertificateDer::from(ca_der), ca_key)?;
+    let mut request = CertificateSigningRequestParams::from_der(
+        &CertificateSigningRequestDer::from(csr_der))?;
+    let now = OffsetDateTime::now_utc();
+    request.params.not_before = now - Duration::minutes(5);
+    request.params.not_after = (now + Duration::days(365)).min(ca_expiry);
+    if request.params.not_after <= now + Duration::days(1) {
+        bail!("share CA certificate needs renewal");
+    }
+    request.params.is_ca = IsCa::NoCa;
+    request.params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    request.params.extended_key_usages = vec![
+        ExtendedKeyUsagePurpose::ServerAuth, ExtendedKeyUsagePurpose::ClientAuth,
+    ];
+    request.params.subject_alt_names =
+        CertificateParams::new(vec!["p2p-sync.local".into()])?.subject_alt_names;
+    let der = request.signed_by(&ca)?.der().to_vec();
+    let pin = hex(&crate::sha256(&der));
+    Ok(IssuedDeviceCertificate { der, pin })
 }
 
 #[derive(Serialize)]
@@ -192,4 +236,34 @@ pub fn create_share(output: &Path, display_name: &str) -> Result<CreatedShare> {
         share: share_hex, peer: peer_hex, authority: hex(&authority),
         display_name, server_configuration: output.join("server.json"), bind,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manager_signs_only_a_valid_device_csr() {
+        use x509_parser::{extensions::GeneralName, prelude::FromDer};
+
+        let root = tempfile::tempdir().unwrap();
+        let share = create_share(&root.path().join("share"), "Windows").unwrap();
+        let key = KeyPair::generate().unwrap();
+        let mut requested = CertificateParams::new(vec!["untrusted.example".into()]).unwrap();
+        requested.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let csr = requested.serialize_request(&key).unwrap();
+        let signed = sign_join_csr(&share.server_configuration, csr.der().as_ref()).unwrap();
+        assert_eq!(signed.pin, hex(&crate::sha256(&signed.der)));
+        let (_, certificate) = x509_parser::certificate::X509Certificate::from_der(&signed.der).unwrap();
+        assert!(!certificate.is_ca());
+        let san = certificate.subject_alternative_name().unwrap().unwrap();
+        assert!(san.value.general_names.iter().any(|name|
+            matches!(name, GeneralName::DNSName("p2p-sync.local"))));
+        assert!(!san.value.general_names.iter().any(|name|
+            matches!(name, GeneralName::DNSName("untrusted.example"))));
+        let mut damaged = csr.der().as_ref().to_vec();
+        let last = damaged.len() - 1;
+        damaged[last] ^= 1;
+        assert!(sign_join_csr(&share.server_configuration, &damaged).is_err());
+    }
 }
