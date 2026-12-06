@@ -9,18 +9,19 @@ use std::{
 };
 
 use anyhow::{bail, Context, Result};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use ed25519_dalek::SigningKey;
 use rcgen::{
     BasicConstraints, CertificateParams, CertifiedIssuer, ExtendedKeyUsagePurpose, IsCa,
     KeyPair, KeyUsagePurpose, CertificateSigningRequestParams, Issuer,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use time::{Duration, OffsetDateTime};
 use unicode_normalization::UnicodeNormalization;
 use rustls::pki_types::{CertificateDer, CertificateSigningRequestDer};
 
-use crate::{auth::Role, invite::Invitation};
+use crate::{auth::Role, invite::{Admission, Invitation, JoinRequest}};
 
 /// A key is only displayed after its issuance record is durable. The record
 /// contains no bearer invite ID and is kept inside the private share folder.
@@ -35,6 +36,7 @@ pub struct IssuedInvitation {
 pub struct IssuedDeviceCertificate {
     pub der: Vec<u8>,
     pub pin: String,
+    pub expires_at: u64,
 }
 
 /// The joining device keeps its TLS key. Only its signed CSR crosses to the
@@ -72,16 +74,97 @@ pub fn sign_join_csr(configuration: &Path, csr_der: &[u8])
         CertificateParams::new(vec!["p2p-sync.local".into()])?.subject_alt_names;
     let der = request.signed_by(&ca)?.der().to_vec();
     let pin = hex(&crate::sha256(&der));
-    Ok(IssuedDeviceCertificate { der, pin })
+    let expires_at = u64::try_from(request.params.not_after.unix_timestamp())?;
+    Ok(IssuedDeviceCertificate { der, pin, expires_at })
 }
 
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
 struct InvitationRecord {
     share: String,
     generation: u64,
     role: Role,
     expires_at: u64,
     key_digest: String,
+}
+
+/// A durable, idempotent preparation. The joining device keeps its own keys;
+/// the manager must still stage and activate a signed next generation.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct PreparedRegistration {
+    pub device: String,
+    pub request_digest: String,
+    pub certificate_der: String,
+    pub certificate_pin: String,
+    pub admission_wire: String,
+}
+
+pub fn prepare_registration(configuration: &Path, request_wire: &[u8])
+    -> Result<PreparedRegistration>
+{
+    let now = u64::try_from(OffsetDateTime::now_utc().unix_timestamp())?;
+    prepare_registration_at(configuration, request_wire, now)
+}
+
+fn prepare_registration_at(configuration: &Path, request_wire: &[u8], now: u64)
+    -> Result<PreparedRegistration>
+{
+    let root = configuration.parent().context("server configuration has no parent")?;
+    let server: serde_json::Value = serde_json::from_slice(&fs::read(configuration)?)?;
+    let metadata: serde_json::Value = serde_json::from_slice(&fs::read(root.join("share.json"))?)?;
+    let share_text = server["share"].as_str().context("missing share ID")?;
+    if metadata["share"].as_str() != Some(share_text) { bail!("share metadata mismatch"); }
+    let share = parse_hex::<16>(share_text)?;
+    let generation = server["generation"].as_u64().filter(|value| *value > 0)
+        .context("invalid share generation")?;
+    let authority = parse_hex::<32>(metadata["authority"].as_str().context("missing authority")?)?;
+    let (request, invitation) = JoinRequest::verify(request_wire, authority, share, generation, 0)
+        .map_err(|error| anyhow::anyhow!("invalid join request: {error:?}"))?;
+    let room = invitation.signaling_room();
+    let directory = root.join("invitations");
+    let lock = OpenOptions::new().read(true).write(true).create(true)
+        .truncate(false).open(directory.join(".registration.lock"))?;
+    lock.lock()?;
+    let record: InvitationRecord = serde_json::from_slice(
+        &fs::read(directory.join(format!("{room}.json")))?)?;
+    let key_text = format!("P2PSYNC1-{}", URL_SAFE_NO_PAD.encode(&request.invitation_wire));
+    if record.share != share_text || record.generation != generation
+        || record.role != invitation.role || record.expires_at != invitation.expires_at
+        || record.key_digest != hex(&crate::sha256(key_text.as_bytes()))
+    { bail!("invitation record does not match request"); }
+    let request_digest = hex(&crate::sha256(request_wire));
+    let prepared_path = directory.join(format!("{room}.prepared.json"));
+    if prepared_path.try_exists()? {
+        let prepared: PreparedRegistration = serde_json::from_slice(&fs::read(prepared_path)?)?;
+        if prepared.device != hex(&request.device)
+            || prepared.request_digest != request_digest
+            || prepared.certificate_pin != hex(&crate::sha256(
+                &URL_SAFE_NO_PAD.decode(&prepared.certificate_der)?))
+        { bail!("invitation already prepared for another request"); }
+        Admission::verify(&URL_SAFE_NO_PAD.decode(&prepared.admission_wire)?,
+            authority, share, generation, request.device,
+            parse_hex::<32>(&prepared.certificate_pin)?, now)
+            .map_err(|error| anyhow::anyhow!("invalid prepared admission: {error:?}"))?;
+        return Ok(prepared);
+    }
+    if invitation.expires_at <= now { bail!("invitation expired before registration"); }
+    let certificate = sign_join_csr(configuration, &request.csr_der)?;
+    let seed: [u8; 32] = fs::read(root.join("authority-key.bin"))?.try_into()
+        .map_err(|_| anyhow::anyhow!("invalid authority key"))?;
+    let authority_key = SigningKey::from_bytes(&seed);
+    if authority_key.verifying_key().to_bytes() != authority { bail!("authority key mismatch"); }
+    let admission = Admission { invitation, device: request.device,
+        certificate_pin: parse_hex::<32>(&certificate.pin)?, issued_at: now,
+        expires_at: certificate.expires_at };
+    let admission_wire = admission.sign(&authority_key)
+        .map_err(|error| anyhow::anyhow!("could not sign admission: {error:?}"))?;
+    let prepared = PreparedRegistration {
+        device: hex(&request.device), request_digest,
+        certificate_der: URL_SAFE_NO_PAD.encode(&certificate.der),
+        certificate_pin: certificate.pin,
+        admission_wire: URL_SAFE_NO_PAD.encode(admission_wire),
+    };
+    write_new(&prepared_path, &serde_json::to_vec(&prepared)?)?;
+    Ok(prepared)
 }
 
 fn parse_hex<const N: usize>(value: &str) -> Result<[u8; N]> {
@@ -265,5 +348,42 @@ mod tests {
         let last = damaged.len() - 1;
         damaged[last] ^= 1;
         assert!(sign_join_csr(&share.server_configuration, &damaged).is_err());
+    }
+
+    #[test]
+    fn invitation_preparation_is_idempotent_and_device_bound() {
+        let root = tempfile::tempdir().unwrap();
+        let share = create_share(&root.path().join("share"), "Windows").unwrap();
+        let issued = issue_invitation(&share.server_configuration, Role::Reader, 600,
+            "wss://example.org/signal").unwrap();
+        let (invitation, invitation_wire) = Invitation::parse_key(&issued.key, 1).unwrap();
+        let tls_key = KeyPair::generate().unwrap();
+        let csr = CertificateParams::new(vec!["untrusted.example".into()]).unwrap()
+            .serialize_request(&tls_key).unwrap();
+        let device_key = SigningKey::from_bytes(&[8; 32]);
+        let request = JoinRequest { invitation_wire, device: device_key.verifying_key().to_bytes(),
+            csr_der: csr.der().as_ref().to_vec(), display_name: "iPhone 11".into() };
+        let wire = request.sign(&device_key).unwrap();
+        let original_config = fs::read(&share.server_configuration).unwrap();
+        assert!(prepare_registration_at(&share.server_configuration,
+            &wire, issued.expires_at + 1).is_err());
+        let prepared = prepare_registration(&share.server_configuration, &wire).unwrap();
+        let again = prepare_registration(&share.server_configuration, &wire).unwrap();
+        assert_eq!(again.admission_wire, prepared.admission_wire);
+        assert_eq!(again.certificate_der, prepared.certificate_der);
+        assert_eq!(prepared.device, hex(&request.device));
+        assert_eq!(fs::read(&share.server_configuration).unwrap(), original_config);
+        let now = u64::try_from(OffsetDateTime::now_utc().unix_timestamp()).unwrap();
+        let after_invite_expiry = prepare_registration_at(&share.server_configuration,
+            &wire, issued.expires_at + 1).unwrap();
+        assert_eq!(after_invite_expiry.admission_wire, prepared.admission_wire);
+        Admission::verify(&URL_SAFE_NO_PAD.decode(&prepared.admission_wire).unwrap(),
+            invitation.authority, invitation.share, invitation.generation, request.device,
+            parse_hex::<32>(&prepared.certificate_pin).unwrap(), now)
+            .unwrap();
+        let other_key = SigningKey::from_bytes(&[9; 32]);
+        let other_request = JoinRequest { device: other_key.verifying_key().to_bytes(), ..request };
+        assert!(prepare_registration(&share.server_configuration,
+            &other_request.sign(&other_key).unwrap()).is_err());
     }
 }

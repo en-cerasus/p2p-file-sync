@@ -9,7 +9,7 @@ use unicode_normalization::UnicodeNormalization;
 use crate::auth::Role;
 
 const INVITE_DOMAIN: &[u8] = b"p2p-file-sync/invitation/v2\0";
-const ADMISSION_DOMAIN: &[u8] = b"p2p-file-sync/admission/v2\0";
+const ADMISSION_DOMAIN: &[u8] = b"p2p-file-sync/admission/v3\0";
 const JOIN_REQUEST_DOMAIN: &[u8] = b"p2p-file-sync/join-request/v1\0";
 const MAX_WIRE: usize = 512;
 const MAX_JOIN_REQUEST_WIRE: usize = 8192;
@@ -32,6 +32,7 @@ pub struct Invitation {
 pub struct Admission {
     pub invitation: Invitation,
     pub device: [u8; 32],
+    pub certificate_pin: [u8; 32],
     /// Registration must happen while the invitation is valid. The admitted
     /// device may remain valid after the invitation's redemption window.
     pub issued_at: u64,
@@ -151,19 +152,21 @@ impl Admission {
     pub fn sign(&self, authority: &SigningKey) -> Result<Vec<u8>, InviteError> {
         self.invitation.validate_fields()?;
         if self.invitation.authority != authority.verifying_key().to_bytes()
-            || self.device == [0; 32]
+            || self.device == [0; 32] || self.certificate_pin == [0; 32]
             || self.issued_at >= self.invitation.expires_at
             || self.expires_at <= self.issued_at
         { return Err(InviteError::WrongScope); }
         seal(ADMISSION_DOMAIN, self, authority)
     }
 
-    pub fn verify(wire: &[u8], expected_authority: [u8; 32], share: [u8; 16], generation: u64, device: [u8; 32], now: u64) -> Result<Self, InviteError> {
+    pub fn verify(wire: &[u8], expected_authority: [u8; 32], share: [u8; 16], generation: u64,
+        device: [u8; 32], certificate_pin: [u8; 32], now: u64) -> Result<Self, InviteError> {
         let admission: Self = open(ADMISSION_DOMAIN, wire, expected_authority, MAX_WIRE)?;
         let invite = &admission.invitation;
         invite.validate_fields()?;
         if invite.authority != expected_authority || invite.share != share || invite.generation != generation
             || admission.device != device || device == [0; 32]
+            || admission.certificate_pin != certificate_pin || certificate_pin == [0; 32]
             || admission.issued_at >= invite.expires_at
             || admission.issued_at > now
             || admission.expires_at <= admission.issued_at
@@ -227,12 +230,14 @@ mod tests {
         tampered[10] ^= 1;
         assert!(Invitation::verify(&tampered, authority, [2; 16], 3, 99).is_err());
 
-        let admission = Admission { invitation: invite.clone(), device: [4; 32], issued_at: 90, expires_at: 200 };
+        let admission = Admission { invitation: invite.clone(), device: [4; 32],
+            certificate_pin: [3; 32], issued_at: 90, expires_at: 200 };
         let proof = admission.sign(&admin).unwrap();
-        assert_eq!(Admission::verify(&proof, authority, [2; 16], 3, [4; 32], 100), Ok(admission.clone()));
-        assert_eq!(Admission::verify(&proof, authority, [2; 16], 3, [4; 32], 89), Err(InviteError::WrongScope));
-        assert_eq!(Admission::verify(&proof, authority, [2; 16], 3, [4; 32], 200), Err(InviteError::Expired));
-        assert_eq!(Admission::verify(&proof, authority, [2; 16], 3, [5; 32], 100), Err(InviteError::WrongScope));
+        assert_eq!(Admission::verify(&proof, authority, [2; 16], 3, [4; 32], [3; 32], 100), Ok(admission.clone()));
+        assert_eq!(Admission::verify(&proof, authority, [2; 16], 3, [4; 32], [3; 32], 89), Err(InviteError::WrongScope));
+        assert_eq!(Admission::verify(&proof, authority, [2; 16], 3, [4; 32], [3; 32], 200), Err(InviteError::Expired));
+        assert_eq!(Admission::verify(&proof, authority, [2; 16], 3, [5; 32], [3; 32], 100), Err(InviteError::WrongScope));
+        assert_eq!(Admission::verify(&proof, authority, [2; 16], 3, [4; 32], [5; 32], 100), Err(InviteError::WrongScope));
         let mut issued_too_late = admission.clone();
         issued_too_late.issued_at = 100;
         assert_eq!(issued_too_late.sign(&admin), Err(InviteError::WrongScope));
