@@ -294,6 +294,23 @@ fn lagging_writer_archives_old_state_from_pruned_peer_over_tls() {
         .query_row("SELECT COUNT(*) FROM history_snapshot", [], |row| row.get(0)).unwrap();
     assert_eq!(receiver_snapshots, 1);
     assert_eq!(std::fs::read(&receiver_file).unwrap(), b"local receiver edit");
+    let listener = first.bind().unwrap();
+    receiver_settings["address"] = listener.local_addr().unwrap().to_string().into();
+    std::fs::write(&receiver_direct, receiver_settings.to_string()).unwrap();
+    let receiver_files = root.path().join("receiver-rejoin-files");
+    std::thread::scope(|threads| {
+        let server = threads.spawn(|| first.serve(listener.accept().unwrap().0).unwrap());
+        let fetched = std::process::Command::new(env!("CARGO_BIN_EXE_p2p-send"))
+            .arg("fetch-receiver-rejoin-files")
+            .args([&receiver_direct, &receiver_state, &receiver_destination,
+                   &staged_receiver_db, &receiver_files])
+            .output().unwrap();
+        assert!(fetched.status.success(), "{}", String::from_utf8_lossy(&fetched.stderr));
+        server.join().unwrap();
+    });
+    assert_eq!(std::fs::read(receiver_files.join("destination/song.tja")).unwrap(),
+        b"signed chart");
+    assert_eq!(std::fs::read(&receiver_file).unwrap(), b"local receiver edit");
     std::fs::write(&receiver_file, before_receiver_file).unwrap();
     let mut second_settings: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&second_config).unwrap()).unwrap();

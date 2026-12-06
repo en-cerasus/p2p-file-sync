@@ -83,6 +83,7 @@ fn run() -> Result<(), String> {
                 | "preview-receiver-rejoin"
                 | "archive-receiver-rejoin"
                 | "stage-receiver-rejoin-db"
+                | "fetch-receiver-rejoin-files"
                 | "register-receiver-recovery-anchor"
                 | "refresh-receiver-recovery-anchor"
                 | "rtc-bridge"
@@ -126,6 +127,7 @@ fn run() -> Result<(), String> {
         || (mode == Some("preview-receiver-rejoin") && args.len() != 4)
         || (mode == Some("archive-receiver-rejoin") && args.len() != 5)
         || (mode == Some("stage-receiver-rejoin-db") && args.len() != 6)
+        || (mode == Some("fetch-receiver-rejoin-files") && args.len() != 6)
         || (mode == Some("register-receiver-recovery-anchor") && args.len() != 5)
         || (mode == Some("refresh-receiver-recovery-anchor") && args.len() != 4)
         || (mode == Some("rtc-bridge") && args.len() != 2)
@@ -178,7 +180,7 @@ fn run() -> Result<(), String> {
                 )
                 .replace(
                     "p2p-send archive-rejoin-state <server.json>",
-                    "p2p-send stage-receiver-rejoin-db <direct.json> <state-dir> <folder> <archive-dir> <new-output-db>\n       p2p-send archive-rejoin-state <server.json>",
+                    "p2p-send stage-receiver-rejoin-db <direct.json> <state-dir> <folder> <archive-dir> <new-output-db>\n       p2p-send fetch-receiver-rejoin-files <direct.json> <state-dir> <folder> <staged-db> <new-output-dir>\n       p2p-send archive-rejoin-state <server.json>",
                 ),
         );
     }
@@ -259,6 +261,15 @@ fn run() -> Result<(), String> {
             Path::new(&args[4]), Path::new(&args[5]),
         ).map_err(|error| format!("Could not stage receiver rejoin database: {error:?}"))?;
         println!("Staged verified receiver database. Active state and destination files were not replaced.");
+        return Ok(());
+    }
+    if mode == Some("fetch-receiver-rejoin-files") {
+        let report = p2p_sync_core::host::fetch_receiver_rejoin_files(
+            Path::new(&args[1]), Path::new(&args[2]), Path::new(&args[3]),
+            Path::new(&args[4]), Path::new(&args[5]),
+        ).map_err(|error| format!("Could not fetch receiver rejoin files: {error:?}"))?;
+        println!("Staged {} file result(s) and {} newer event(s). Active receiver files were not replaced.",
+            report.files.len(), report.events_added);
         return Ok(());
     }
     if mode == Some("register-receiver-recovery-anchor") {

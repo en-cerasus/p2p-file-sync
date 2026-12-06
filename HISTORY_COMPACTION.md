@@ -121,3 +121,7 @@
 2026-12-06: 受信側退避のFFIとiOS GUIの「復帰前のデータを退避」を接続した。Swift側は同期を排他にし、NSFileCoordinatorで同期先を読み、Filesから確認できる `P2PSync Backups` に新規フォルダーを作る。Rust FFI経由の退避と現用ファイル保全を3ピアTLS結合試験で確認した。退避途中の失敗では完了印のないフォルダーが残り得る。iOS向けビルドと実機動作は未確認で、圧縮済み基準への切り替えはまだ実装していない。
 
 2026-12-06: `p2p-send stage-receiver-rejoin-db <direct.json> <state-dir> <folder> <archive-dir> <new-output-db>` を追加した。受信側の署名鍵・外部アンカーと、退避済みDB・復帰基準を検証し、受信端末自身が署名した圧縮基準DBを既存の外部ファイルに作る。現用受信DBと同期先ファイルは切り替えない。3ピアTLS結合試験で新DBのスナップショット保存とローカル編集の保全を確認した。本体の再取得、iOS GUIからのDB準備、状態切り替えは未実装。
+
+2026-12-06: コミット `c98b716` のGitHub Actions [Build unsigned iOS IPA #127](https://github.com/en-cerasus/p2p-file-sync/actions/runs/47619386145) が成功し、未署名IPA成果物を生成した。これはiOS向けビルド確認であり、iPhone 11での退避操作の成功判定ではない。
+
+2026-12-06: `p2p-send fetch-receiver-rejoin-files <direct.json> <state-dir> <folder> <staged-db> <new-output-dir>` を追加した。受信端末が署名した圧縮基準DBを外部アンカーで検証し、認証済みピアから現行本体を別フォルダーとキャッシュへ取得する。出力先は基準計画のハッシュに結び付け、同じフォルダーから再試行できる。3ピアTLS結合試験で譜面の内容一致と、元の受信先に残るローカル編集を確認した。iOS GUIからの取得と、退避済み内容を再検証したうえでの現用状態切り替えは未実装。
