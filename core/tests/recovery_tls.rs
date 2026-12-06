@@ -345,6 +345,23 @@ fn lagging_writer_archives_old_state_from_pruned_peer_over_tls() {
         &receiver_archive, &staged_receiver_db, &receiver_files,
     ).is_err());
     std::fs::write(receiver_files.join("destination/song.tja"), b"signed chart").unwrap();
+    let prepared_receiver = root.path().join("prepared-receiver-destination");
+    let prepare_receiver = std::process::Command::new(env!("CARGO_BIN_EXE_p2p-send"))
+        .arg("prepare-receiver-rejoin-destination")
+        .args([&receiver_direct, &receiver_state, &receiver_destination,
+               &receiver_archive, &staged_receiver_db, &receiver_files,
+               &prepared_receiver])
+        .output().unwrap();
+    assert!(prepare_receiver.status.success(), "{}",
+        String::from_utf8_lossy(&prepare_receiver.stderr));
+    assert_eq!(std::fs::read(prepared_receiver.join("source/song.tja")).unwrap(),
+        b"signed chart");
+    assert_eq!(std::fs::read(&receiver_file).unwrap(), b"local receiver edit");
+    assert!(p2p_sync_core::host::prepare_receiver_rejoin_destination(
+        &receiver_direct, &receiver_state, &receiver_destination,
+        &receiver_archive, &staged_receiver_db, &receiver_files,
+        &prepared_receiver,
+    ).is_err());
     std::fs::write(&receiver_file, before_receiver_file).unwrap();
     let mut second_settings: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&second_config).unwrap()).unwrap();
