@@ -36,6 +36,37 @@ enum SyncCore {
         case rtcFailed(Int32)
     }
 
+    struct CreatedShare: Decodable, Sendable {
+        let share: String
+        let peer: String
+        let authority: String
+        let display_name: String
+        let server_configuration: String
+    }
+
+    static func createShare(output: URL, displayName: String) throws -> CreatedShare {
+        let folder = Array(output.path.utf8)
+        let name = Array(displayName.utf8)
+        var report = WriterReportContext(json: nil)
+        let status = withUnsafeMutablePointer(to: &report) { context in
+            folder.withUnsafeBufferPointer { folderBytes in
+                name.withUnsafeBufferPointer { nameBytes in
+                    p2p_sync_create_share_v1(
+                        folderBytes.baseAddress, folderBytes.count,
+                        nameBytes.baseAddress, nameBytes.count,
+                        { context, data, length in
+                            guard let context, let data else { return }
+                            context.assumingMemoryBound(to: WriterReportContext.self).pointee.json =
+                                Data(bytes: data, count: length)
+                        }, UnsafeMutableRawPointer(context))
+                }
+            }
+        }
+        guard status == P2P_SYNC_OK else { throw CoreError.writerFailed(status) }
+        guard let json = report.json else { throw CoreError.missingWriterReport }
+        return try JSONDecoder().decode(CreatedShare.self, from: json)
+    }
+
     private struct RTCContext {
         let cancellation: Cancellation
         let onStatus: @Sendable (String) -> Void

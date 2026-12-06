@@ -8,7 +8,11 @@ import UniformTypeIdentifiers
 struct WriterView: View {
     @Environment(\.scenePhase) private var phase
     @AppStorage("writerConfigBookmark") private var configBookmark = Data()
+    @AppStorage("writerInternalConfigPath") private var internalConfigPath = ""
     @State private var configFolder: URL?
+    @State private var creatingShare = false
+    @State private var showingCreateShare = false
+    @State private var deviceDisplayName = "iPhone"
     @State private var pickingFolder = false
     @State private var pickingIsolatedArchive = false
     @State private var pickingRecoveredArchive = false
@@ -52,8 +56,11 @@ struct WriterView: View {
     var body: some View {
         Form {
             Section("書き込みピア") {
+                Button("新しい共有を作成") { showingCreateShare = true }
+                    .disabled(serving || refreshing || catchingUp || inspecting || creatingShare)
+                if creatingShare { ProgressView("共有を作成しています…") }
                 Button("配信設定フォルダーを選択") { pickingFolder = true }
-                    .disabled(serving || refreshing || catchingUp || inspecting)
+                    .disabled(serving || refreshing || catchingUp || inspecting || creatingShare)
                 Text(configFolder?.lastPathComponent ?? "設定フォルダーが未選択です")
                     .foregroundStyle(.secondary)
             }
@@ -270,6 +277,13 @@ struct WriterView: View {
             catchUpCancellation?.cancel()
             if catchingUp { catchUpStopping = true }
         }
+        .alert("新しい共有", isPresented: $showingCreateShare) {
+            TextField("この端末の表示名", text: $deviceDisplayName)
+            Button("作成") { Task { await createShare() } }
+            Button("キャンセル", role: .cancel) { }
+        } message: {
+            Text("表示名を入力して共有を作成します。共有元にはこのiPhone内のP2PSharedを使います。")
+        }
         .fileImporter(isPresented: $pickingFolder, allowedContentTypes: [.folder]) { selection in
             switch selection {
             case .success(let url): selectConfigFolder(url)
@@ -356,6 +370,44 @@ struct WriterView: View {
         return folder
     }
 
+    private func createShare() async {
+        guard !serving, !refreshing, !catchingUp, !inspecting, !creatingShare else { return }
+        creatingShare = true
+        inspecting = true
+        defer { creatingShare = false; inspecting = false }
+        do {
+            let support = try FileManager.default.url(for: .applicationSupportDirectory,
+                                                      in: .userDomainMask, appropriateFor: nil, create: true)
+            let shares = support.appendingPathComponent("P2PSync/Shares", isDirectory: true)
+            try FileManager.default.createDirectory(at: shares, withIntermediateDirectories: true)
+            let output = shares.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            let name = deviceDisplayName
+            let created = try await Task.detached(priority: .utility) {
+                try SyncCore.createShare(output: output, displayName: name)
+            }.value
+            configFolder = output
+            internalConfigPath = output.path
+            configBookmark = Data()
+            invalidateLists()
+            prepareSourceFolder()
+            result = "共有を作成しました（端末 \(String(created.peer.prefix(12)))）。P2PSharedへファイルを入れて登録できます。"
+        } catch {
+            result = "共有を作成できませんでした。表示名と保存領域を確認してください。"
+        }
+    }
+
+    private nonisolated static func startConfigAccess(_ url: URL) throws -> Bool {
+        let support = try FileManager.default.url(for: .applicationSupportDirectory,
+                                                  in: .userDomainMask, appropriateFor: nil, create: true)
+        let privateShares = support.appendingPathComponent("P2PSync/Shares", isDirectory: true)
+            .resolvingSymlinksInPath().path + "/"
+        if url.resolvingSymlinksInPath().path.hasPrefix(privateShares) { return false }
+        guard url.startAccessingSecurityScopedResource() else {
+            throw WriterFailure.permissionUnavailable
+        }
+        return true
+    }
+
     private func selectConfigFolder(_ url: URL) {
         guard !serving, !refreshing, !catchingUp, !inspecting else { return }
         do {
@@ -363,6 +415,7 @@ struct WriterView: View {
             defer { url.stopAccessingSecurityScopedResource() }
             configBookmark = try url.bookmarkData(options: .minimalBookmark,
                                                    includingResourceValuesForKeys: nil, relativeTo: nil)
+            internalConfigPath = ""
             configFolder = url
             result = ""
             invalidateLists()
@@ -372,6 +425,14 @@ struct WriterView: View {
     }
 
     private func restoreConfigFolder() {
+        if !internalConfigPath.isEmpty {
+            let local = URL(fileURLWithPath: internalConfigPath, isDirectory: true)
+            if FileManager.default.fileExists(atPath: local.appendingPathComponent("server.json").path) {
+                configFolder = local
+                return
+            }
+            internalConfigPath = ""
+        }
         guard !configBookmark.isEmpty else { return }
         do {
             var stale = false
@@ -714,10 +775,8 @@ struct WriterView: View {
         guard let configFolder else { throw WriterFailure.permissionUnavailable }
         let state = try stateFolder()
         return try await Task.detached(priority: .utility) {
-            guard configFolder.startAccessingSecurityScopedResource() else {
-                throw WriterFailure.permissionUnavailable
-            }
-            defer { configFolder.stopAccessingSecurityScopedResource() }
+            let scoped = try Self.startConfigAccess(configFolder)
+            defer { if scoped { configFolder.stopAccessingSecurityScopedResource() } }
             return try operation(configFolder.appendingPathComponent("server.json"), state)
         }.value
     }
@@ -731,10 +790,8 @@ struct WriterView: View {
         do {
             let state = try stateFolder()
             let summary = try await Task.detached(priority: .utility) {
-                guard configFolder.startAccessingSecurityScopedResource() else {
-                    throw WriterFailure.permissionUnavailable
-                }
-                defer { configFolder.stopAccessingSecurityScopedResource() }
+                let scoped = try Self.startConfigAccess(configFolder)
+                defer { if scoped { configFolder.stopAccessingSecurityScopedResource() } }
                 return try SyncCore.refreshWriter(configuration: configFolder.appendingPathComponent("server.json"),
                                                   state: state, source: sourceFolder)
             }.value
@@ -760,10 +817,8 @@ struct WriterView: View {
         do {
             let state = try stateFolder()
             let added = try await Task.detached(priority: .utility) {
-                guard configFolder.startAccessingSecurityScopedResource() else {
-                    throw WriterFailure.permissionUnavailable
-                }
-                defer { configFolder.stopAccessingSecurityScopedResource() }
+                let scoped = try Self.startConfigAccess(configFolder)
+                defer { if scoped { configFolder.stopAccessingSecurityScopedResource() } }
                 return try SyncCore.catchUpWriter(
                     configuration: configFolder.appendingPathComponent("server.json"),
                     state: state,
@@ -879,10 +934,8 @@ struct WriterView: View {
         let worker = Task.detached(priority: .utility) {
             defer { continuation.finish() }
             defer { stop.cancel() }
-            guard configFolder.startAccessingSecurityScopedResource() else {
-                throw WriterFailure.permissionUnavailable
-            }
-            defer { configFolder.stopAccessingSecurityScopedResource() }
+            let scoped = try Self.startConfigAccess(configFolder)
+            defer { if scoped { configFolder.stopAccessingSecurityScopedResource() } }
             let rtc = configFolder.appendingPathComponent("rtc.json")
             try SyncCore.serveWriter(configuration: configFolder.appendingPathComponent("server.json"),
                                      state: state, cancellation: stop,
