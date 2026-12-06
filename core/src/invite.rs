@@ -4,12 +4,15 @@
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use serde::{Deserialize, Serialize};
+use unicode_normalization::UnicodeNormalization;
 
 use crate::auth::Role;
 
 const INVITE_DOMAIN: &[u8] = b"p2p-file-sync/invitation/v2\0";
 const ADMISSION_DOMAIN: &[u8] = b"p2p-file-sync/admission/v2\0";
+const JOIN_REQUEST_DOMAIN: &[u8] = b"p2p-file-sync/join-request/v1\0";
 const MAX_WIRE: usize = 512;
+const MAX_JOIN_REQUEST_WIRE: usize = 8192;
 const KEY_PREFIX: &str = "P2PSYNC1-";
 const MAX_KEY_TEXT: usize = 1024;
 
@@ -33,6 +36,16 @@ pub struct Admission {
     /// device may remain valid after the invitation's redemption window.
     pub issued_at: u64,
     pub expires_at: u64,
+}
+
+/// Device-generated material sent to the manager. The CSR is signed by its
+/// TLS key separately; this signature proves possession of the event key.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct JoinRequest {
+    pub invitation_wire: Vec<u8>,
+    pub device: [u8; 32],
+    pub csr_der: Vec<u8>,
+    pub display_name: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -61,8 +74,8 @@ fn seal<T: Serialize + Clone>(domain: &[u8], payload: &T, key: &SigningKey) -> R
         .map_err(|_| InviteError::InvalidFormat)
 }
 
-fn open<T: for<'a> Deserialize<'a> + Serialize>(domain: &[u8], wire: &[u8], authority: [u8; 32]) -> Result<T, InviteError> {
-    if wire.len() > MAX_WIRE { return Err(InviteError::InvalidFormat); }
+fn open<T: for<'a> Deserialize<'a> + Serialize>(domain: &[u8], wire: &[u8], authority: [u8; 32], max_wire: usize) -> Result<T, InviteError> {
+    if wire.len() > max_wire { return Err(InviteError::InvalidFormat); }
     let signed: Signed<T> = postcard::from_bytes(wire).map_err(|_| InviteError::InvalidFormat)?;
     let canonical = postcard::to_allocvec(&signed).map_err(|_| InviteError::InvalidFormat)?;
     if canonical != wire { return Err(InviteError::InvalidFormat); }
@@ -126,7 +139,7 @@ impl Invitation {
 
     /// The expected authority must come from local trust, not the untrusted key text.
     pub fn verify(wire: &[u8], expected_authority: [u8; 32], share: [u8; 16], generation: u64, now: u64) -> Result<Self, InviteError> {
-        let invite: Self = open(INVITE_DOMAIN, wire, expected_authority)?;
+        let invite: Self = open(INVITE_DOMAIN, wire, expected_authority, MAX_WIRE)?;
         invite.validate_fields()?;
         if invite.authority != expected_authority || invite.share != share || invite.generation != generation { return Err(InviteError::WrongScope); }
         if invite.expires_at <= now { return Err(InviteError::Expired); }
@@ -146,7 +159,7 @@ impl Admission {
     }
 
     pub fn verify(wire: &[u8], expected_authority: [u8; 32], share: [u8; 16], generation: u64, device: [u8; 32], now: u64) -> Result<Self, InviteError> {
-        let admission: Self = open(ADMISSION_DOMAIN, wire, expected_authority)?;
+        let admission: Self = open(ADMISSION_DOMAIN, wire, expected_authority, MAX_WIRE)?;
         let invite = &admission.invitation;
         invite.validate_fields()?;
         if invite.authority != expected_authority || invite.share != share || invite.generation != generation
@@ -157,6 +170,43 @@ impl Admission {
         { return Err(InviteError::WrongScope); }
         if admission.expires_at <= now { return Err(InviteError::Expired); }
         Ok(admission)
+    }
+}
+
+impl JoinRequest {
+    fn validate_fields(&self) -> Result<(), InviteError> {
+        if self.invitation_wire.is_empty() || self.invitation_wire.len() > MAX_WIRE
+            || self.device == [0; 32]
+            || self.csr_der.is_empty() || self.csr_der.len() > 4096
+            || self.display_name.is_empty() || self.display_name.chars().count() > 64
+            || self.display_name.chars().any(char::is_control)
+            || self.display_name.nfc().ne(self.display_name.chars())
+        { return Err(InviteError::InvalidFormat); }
+        Ok(())
+    }
+
+    /// The caller must generate a fresh device key and a CSR locally.
+    pub fn sign(&self, device_key: &SigningKey) -> Result<Vec<u8>, InviteError> {
+        self.validate_fields()?;
+        if self.device != device_key.verifying_key().to_bytes() { return Err(InviteError::WrongScope); }
+        let wire = seal(JOIN_REQUEST_DOMAIN, self, device_key)?;
+        if wire.len() > MAX_JOIN_REQUEST_WIRE { return Err(InviteError::InvalidFormat); }
+        Ok(wire)
+    }
+
+    /// Verify before any admission or state mutation. The CSR signature and
+    /// one-time invitation record must be checked by the registration layer.
+    pub fn verify(wire: &[u8], authority: [u8; 32], share: [u8; 16],
+        generation: u64, now: u64) -> Result<(Self, Invitation), InviteError>
+    {
+        if wire.len() > MAX_JOIN_REQUEST_WIRE { return Err(InviteError::InvalidFormat); }
+        let untrusted: Signed<JoinRequest> = postcard::from_bytes(wire)
+            .map_err(|_| InviteError::InvalidFormat)?;
+        let device = untrusted.payload.device;
+        let request: Self = open(JOIN_REQUEST_DOMAIN, wire, device, MAX_JOIN_REQUEST_WIRE)?;
+        request.validate_fields()?;
+        let invitation = Invitation::verify(&request.invitation_wire, authority, share, generation, now)?;
+        Ok((request, invitation))
     }
 }
 
@@ -205,5 +255,33 @@ mod tests {
         let mut no_entropy = invite;
         no_entropy.invite_id = [0; 32];
         assert_eq!(no_entropy.sign_key(&admin), Err(InviteError::InvalidFormat));
+    }
+
+    #[test]
+    fn join_request_proves_device_key_and_invitation_scope() {
+        let admin = SigningKey::from_bytes(&[7; 32]);
+        let authority = admin.verifying_key().to_bytes();
+        let invite = Invitation { share: [2; 16], generation: 1, authority,
+            role: Role::Reader, invite_id: [9; 32], expires_at: 100,
+            signal_url: "wss://example.org/signal".into() };
+        let device_key = SigningKey::from_bytes(&[8; 32]);
+        let request = JoinRequest { invitation_wire: invite.sign(&admin).unwrap(),
+            device: device_key.verifying_key().to_bytes(), csr_der: vec![1, 2, 3],
+            display_name: "iPhone 11".into() };
+        let wire = request.sign(&device_key).unwrap();
+        assert_eq!(JoinRequest::verify(&wire, authority, [2; 16], 1, 99),
+            Ok((request.clone(), invite.clone())));
+        assert_eq!(JoinRequest::verify(&wire, authority, [2; 16], 2, 99),
+            Err(InviteError::WrongScope));
+        assert_eq!(JoinRequest::verify(&wire, authority, [2; 16], 1, 100),
+            Err(InviteError::Expired));
+        let mut tampered = wire;
+        tampered[15] ^= 1;
+        assert!(JoinRequest::verify(&tampered, authority, [2; 16], 1, 99).is_err());
+        let wrong_key = SigningKey::from_bytes(&[10; 32]);
+        assert_eq!(request.sign(&wrong_key), Err(InviteError::WrongScope));
+        let mut invalid_name = request;
+        invalid_name.display_name = "iPhone\n11".into();
+        assert_eq!(invalid_name.sign(&device_key), Err(InviteError::InvalidFormat));
     }
 }
