@@ -282,6 +282,18 @@ fn lagging_writer_archives_old_state_from_pruned_peer_over_tls() {
     });
     assert_eq!(std::fs::read(ffi_archive.join("source-all/source/song.tja")).unwrap(),
         b"local receiver edit");
+    let staged_receiver_db = root.path().join("staged-receiver.db");
+    let stage_receiver = std::process::Command::new(env!("CARGO_BIN_EXE_p2p-send"))
+        .arg("stage-receiver-rejoin-db")
+        .args([&receiver_direct, &receiver_state, &receiver_destination,
+               &receiver_archive, &staged_receiver_db])
+        .output().unwrap();
+    assert!(stage_receiver.status.success(), "{}",
+        String::from_utf8_lossy(&stage_receiver.stderr));
+    let receiver_snapshots: i64 = rusqlite::Connection::open(&staged_receiver_db).unwrap()
+        .query_row("SELECT COUNT(*) FROM history_snapshot", [], |row| row.get(0)).unwrap();
+    assert_eq!(receiver_snapshots, 1);
+    assert_eq!(std::fs::read(&receiver_file).unwrap(), b"local receiver edit");
     std::fs::write(&receiver_file, before_receiver_file).unwrap();
     let mut second_settings: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&second_config).unwrap()).unwrap();

@@ -82,6 +82,7 @@ fn run() -> Result<(), String> {
                 | "recover-receiver-from-anchor"
                 | "preview-receiver-rejoin"
                 | "archive-receiver-rejoin"
+                | "stage-receiver-rejoin-db"
                 | "register-receiver-recovery-anchor"
                 | "refresh-receiver-recovery-anchor"
                 | "rtc-bridge"
@@ -124,6 +125,7 @@ fn run() -> Result<(), String> {
         || (mode == Some("recover-receiver-from-anchor") && args.len() != 4)
         || (mode == Some("preview-receiver-rejoin") && args.len() != 4)
         || (mode == Some("archive-receiver-rejoin") && args.len() != 5)
+        || (mode == Some("stage-receiver-rejoin-db") && args.len() != 6)
         || (mode == Some("register-receiver-recovery-anchor") && args.len() != 5)
         || (mode == Some("refresh-receiver-recovery-anchor") && args.len() != 4)
         || (mode == Some("rtc-bridge") && args.len() != 2)
@@ -173,6 +175,10 @@ fn run() -> Result<(), String> {
                 .replace(
                     "p2p-send preview-receiver-rejoin <direct.json> <state-dir> <folder>",
                     "p2p-send preview-receiver-rejoin <direct.json> <state-dir> <folder>\n       p2p-send archive-receiver-rejoin <direct.json> <state-dir> <folder> <new-output-dir>",
+                )
+                .replace(
+                    "p2p-send archive-rejoin-state <server.json>",
+                    "p2p-send stage-receiver-rejoin-db <direct.json> <state-dir> <folder> <archive-dir> <new-output-db>\n       p2p-send archive-rejoin-state <server.json>",
                 ),
         );
     }
@@ -245,6 +251,14 @@ fn run() -> Result<(), String> {
         println!("Archived receiver database, {} completed body/bodies, {} witness file(s) and destination files.",
             report.blobs.len(), report.witnesses.len());
         println!("Active receiver state and destination files were not replaced.");
+        return Ok(());
+    }
+    if mode == Some("stage-receiver-rejoin-db") {
+        p2p_sync_core::host::stage_receiver_rejoin_database(
+            Path::new(&args[1]), Path::new(&args[2]), Path::new(&args[3]),
+            Path::new(&args[4]), Path::new(&args[5]),
+        ).map_err(|error| format!("Could not stage receiver rejoin database: {error:?}"))?;
+        println!("Staged verified receiver database. Active state and destination files were not replaced.");
         return Ok(());
     }
     if mode == Some("register-receiver-recovery-anchor") {

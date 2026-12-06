@@ -3364,6 +3364,47 @@ pub fn archive_receiver_rejoin(
     ).map_err(HostError::RejoinArchive)
 }
 
+/// Stage a receiver-owned compact database beside, not over, the active one.
+/// The verified archive and signed external anchor bind the baseline. A later
+/// operation must still verify current files before activating this database.
+pub fn stage_receiver_rejoin_database(
+    configuration: &Path,
+    state_root: &Path,
+    destination: &Path,
+    archive: &Path,
+    output: &Path,
+) -> Result<(), HostError> {
+    let layout = local_receiver_layout(configuration, state_root, destination)?;
+    let config: Config = serde_json::from_slice(&read_bounded(configuration, MAX_CONFIG_BYTES)?)
+        .map_err(|_| HostError::Configuration)?;
+    let anchor = config.recovery_anchor.as_ref().ok_or(HostError::Configuration)?;
+    let owner = hex::<32>(&anchor.peer)?;
+    if config.endpoints()?.first().and_then(|peer| peer.event_peer) != Some(owner) {
+        return Err(HostError::Configuration);
+    }
+    let directory = configuration.parent().ok_or(HostError::Configuration)?;
+    let anchor_path = fs::canonicalize(directory.join(&anchor.file)).map_err(HostError::Io)?;
+    if anchor_path.starts_with(fs::canonicalize(state_root).map_err(HostError::Io)?)
+        || anchor_path.starts_with(&layout.destination)
+    {
+        return Err(HostError::Configuration);
+    }
+    let owner_anchor = read_bounded(&anchor_path, MAX_RECOVERY_ANCHOR_BYTES)?;
+    let key_path = config.event_key.as_ref().ok_or(HostError::Configuration)?;
+    let seed: [u8; 32] = read_bounded(&directory.join(key_path), 32)?
+        .try_into().map_err(|_| HostError::Configuration)?;
+    let signer = PeerSigningKey::from_bytes(&seed);
+    if !layout.roster.is_reader(signer.verifying_key().as_bytes())
+        || owner == signer.verifying_key().to_bytes()
+    {
+        return Err(HostError::Configuration);
+    }
+    rejoin::stage_database_from_archive(
+        &layout.roster, &signer, &layout.destination, state_root,
+        archive, output, owner, &owner_anchor,
+    ).map_err(HostError::RejoinArchive)
+}
+
 fn receiver_rejoin_context(
     configuration: &Path,
     state_root: &Path,
