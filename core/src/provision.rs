@@ -21,7 +21,7 @@ use time::{Duration, OffsetDateTime};
 use unicode_normalization::UnicodeNormalization;
 use rustls::pki_types::{CertificateDer, CertificateSigningRequestDer};
 
-use crate::{auth::Role, invite::{Admission, Invitation, JoinRequest}};
+use crate::{auth::Role, host::{self, Sender}, invite::{Admission, Invitation, JoinRequest}};
 
 /// A key is only displayed after its issuance record is durable. The record
 /// contains no bearer invite ID and is kept inside the private share folder.
@@ -98,6 +98,144 @@ pub struct PreparedRegistration {
     pub admission_wire: String,
 }
 
+#[derive(Debug, Serialize)]
+pub struct StagedJoinGeneration {
+    pub configuration: PathBuf,
+    pub generation: u64,
+    pub device: String,
+    pub checkpoint_files: usize,
+}
+
+#[derive(Deserialize, Serialize)]
+struct StagedJoinManifest {
+    room: String,
+    request_digest: String,
+    device: String,
+    generation: u64,
+}
+
+/// Stage a signed generation that adds the prepared device. This does not
+/// activate the next generation or alter source files; opening the current
+/// sender can perform its normal state maintenance.
+pub fn stage_join_generation(configuration: &Path, state_root: &Path, room: &str)
+    -> Result<StagedJoinGeneration>
+{
+    if room.len() != 32 || !room.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        bail!("invalid invitation room");
+    }
+    let root = configuration.parent().context("server configuration has no parent")?;
+    let base = if root.file_name().is_some_and(|name| name.to_string_lossy().parse::<u64>().is_ok())
+        && root.parent().and_then(Path::file_name).is_some_and(|name| name == "generations") {
+        root.parent().and_then(Path::parent).context("missing share root")?
+    } else { root };
+    let generations = base.join("generations");
+    fs::create_dir_all(&generations)?;
+    let lock = OpenOptions::new().read(true).write(true).create(true)
+        .truncate(false).open(base.join(".generation-stage.lock"))?;
+    lock.lock()?;
+    let old_bytes = fs::read(configuration)?;
+    let mut next: serde_json::Value = serde_json::from_slice(&old_bytes)?;
+    let generation = next["generation"].as_u64().context("invalid share generation")?
+        .checked_add(1).context("generation overflow")?;
+    let output = generations.join(generation.to_string());
+    let prepared: PreparedRegistration = serde_json::from_slice(
+        &fs::read(root.join("invitations").join(format!("{room}.prepared.json")))?)?;
+    let record: InvitationRecord = serde_json::from_slice(
+        &fs::read(root.join("invitations").join(format!("{room}.json")))?)?;
+    let share_text = next["share"].as_str().context("missing share ID")?.to_owned();
+    let metadata: serde_json::Value = serde_json::from_slice(&fs::read(root.join("share.json"))?)?;
+    if metadata["share"].as_str() != Some(&share_text) { bail!("share metadata mismatch"); }
+    let share = parse_hex::<16>(&share_text)?;
+    let authority = parse_hex::<32>(metadata["authority"].as_str().context("missing authority")?)?;
+    let device = parse_hex::<32>(&prepared.device)?;
+    let pin = parse_hex::<32>(&prepared.certificate_pin)?;
+    let admission = Admission::verify(&URL_SAFE_NO_PAD.decode(&prepared.admission_wire)?,
+        authority, share, generation, device, pin,
+        u64::try_from(OffsetDateTime::now_utc().unix_timestamp())?)
+        .map_err(|error| anyhow::anyhow!("invalid prepared admission: {error:?}"))?;
+    let authority_seed: [u8; 32] = fs::read(root.join("authority-key.bin"))?.try_into()
+        .map_err(|_| anyhow::anyhow!("invalid authority key"))?;
+    let authority_key = SigningKey::from_bytes(&authority_seed);
+    if authority_key.verifying_key().to_bytes() != authority { bail!("authority key mismatch"); }
+    let original_key = admission.invitation.sign_key(&authority_key)
+        .map_err(|error| anyhow::anyhow!("invalid registered invitation: {error:?}"))?;
+    if record.share != share_text || record.generation != generation - 1
+        || record.role != admission.invitation.role
+        || record.expires_at != admission.invitation.expires_at
+        || admission.invitation.signaling_room() != room
+        || record.key_digest != hex(&crate::sha256(original_key.as_bytes()))
+        || prepared.certificate_pin != hex(&crate::sha256(&URL_SAFE_NO_PAD.decode(&prepared.certificate_der)?))
+    { bail!("prepared registration does not match share"); }
+    if output.try_exists()? {
+        let manifest: StagedJoinManifest = serde_json::from_slice(
+            &fs::read(output.join("stage-join.json"))?)?;
+        let staged_config: serde_json::Value = serde_json::from_slice(
+            &fs::read(output.join("server.json"))?)?;
+        if manifest.room != room || manifest.request_digest != prepared.request_digest
+            || manifest.device != prepared.device || manifest.generation != generation
+            || staged_config["generation"] != generation
+            || staged_config["members"][&prepared.device] != match record.role {
+                Role::Reader => "reader", Role::Writer => "writer",
+            }
+            || staged_config["client_identities"][&prepared.device] != prepared.certificate_pin
+        { bail!("next generation belongs to another registration"); }
+        let count = host::verify_generation_bundle(&output.join("previous-server.json"),
+            &output.join("server.json"), &output.join("authority-public.bin"),
+            &output.join("migration"))
+            .map_err(|error| anyhow::anyhow!("verify staged generation: {error:?}"))?;
+        return Ok(StagedJoinGeneration { configuration: output.join("server.json"),
+            generation, device: prepared.device, checkpoint_files: count });
+    }
+    let members = next["members"].as_object_mut().context("invalid member roster")?;
+    if members.contains_key(&prepared.device) || members.len() >= 1024 {
+        bail!("device already registered or member limit reached");
+    }
+    members.insert(prepared.device.clone(), match record.role {
+        Role::Reader => "reader", Role::Writer => "writer",
+    }.into());
+    let pins = next["client_pins"].as_array_mut().context("invalid client pins")?;
+    if pins.iter().any(|existing| existing.as_str() == Some(prepared.certificate_pin.as_str())) {
+        bail!("certificate already registered");
+    }
+    pins.push(prepared.certificate_pin.clone().into());
+    let identities = next["client_identities"].as_object_mut().context("invalid client identities")?;
+    if identities.contains_key(&prepared.device) { bail!("device already registered"); }
+    identities.insert(prepared.device.clone(), prepared.certificate_pin.clone().into());
+    next["generation"] = generation.into();
+    next["migration"] = json!({
+        "previous_server": "previous-server.json",
+        "administrator_public_key": "authority-public.bin",
+        "bundle": "migration",
+    });
+    let stage = tempfile::Builder::new().prefix(".p2psync-generation-")
+        .tempdir_in(&generations)?;
+    let staged = stage.path();
+    for name in ["ca.der", "ca-key.der", "certificate.der", "private-key.der",
+        "event-key.bin", "authority-key.bin", "share.json"] {
+        write_new(&staged.join(name), &fs::read(root.join(name))?)?;
+    }
+    write_new(&staged.join("previous-server.json"), &old_bytes)?;
+    write_new(&staged.join("authority-public.bin"), &authority)?;
+    write_new(&staged.join("stage-join.json"), &serde_json::to_vec(
+        &StagedJoinManifest { room: room.to_owned(), request_digest: prepared.request_digest.clone(),
+            device: prepared.device.clone(), generation })?)?;
+    let next_configuration = staged.join("server.json");
+    write_new(&next_configuration, &serde_json::to_vec_pretty(&next)?)?;
+    let mut sender = Sender::open(configuration, state_root)
+        .map_err(|error| anyhow::anyhow!("open current generation: {error:?}"))?;
+    let count = sender.prepare_generation(&next_configuration,
+        &root.join("authority-key.bin"), &staged.join("migration"))
+        .map_err(|error| anyhow::anyhow!("prepare next generation: {error:?}"))?;
+    drop(sender);
+    host::verify_generation_bundle(&staged.join("previous-server.json"),
+        &next_configuration, &staged.join("authority-public.bin"),
+        &staged.join("migration"))
+        .map_err(|error| anyhow::anyhow!("verify next generation: {error:?}"))?;
+    fs::rename(staged, &output)?;
+    Ok(StagedJoinGeneration { configuration: output.join("server.json"),
+        generation, device: prepared.device, checkpoint_files: count })
+}
+
 pub fn prepare_registration(configuration: &Path, request_wire: &[u8])
     -> Result<PreparedRegistration>
 {
@@ -116,6 +254,7 @@ fn prepare_registration_at(configuration: &Path, request_wire: &[u8], now: u64)
     let share = parse_hex::<16>(share_text)?;
     let generation = server["generation"].as_u64().filter(|value| *value > 0)
         .context("invalid share generation")?;
+    let admitted_generation = generation.checked_add(1).context("generation overflow")?;
     let authority = parse_hex::<32>(metadata["authority"].as_str().context("missing authority")?)?;
     let (request, invitation) = JoinRequest::verify(request_wire, authority, share, generation, 0)
         .map_err(|error| anyhow::anyhow!("invalid join request: {error:?}"))?;
@@ -141,7 +280,7 @@ fn prepare_registration_at(configuration: &Path, request_wire: &[u8], now: u64)
                 &URL_SAFE_NO_PAD.decode(&prepared.certificate_der)?))
         { bail!("invitation already prepared for another request"); }
         Admission::verify(&URL_SAFE_NO_PAD.decode(&prepared.admission_wire)?,
-            authority, share, generation, request.device,
+            authority, share, admitted_generation, request.device,
             parse_hex::<32>(&prepared.certificate_pin)?, now)
             .map_err(|error| anyhow::anyhow!("invalid prepared admission: {error:?}"))?;
         return Ok(prepared);
@@ -152,7 +291,7 @@ fn prepare_registration_at(configuration: &Path, request_wire: &[u8], now: u64)
         .map_err(|_| anyhow::anyhow!("invalid authority key"))?;
     let authority_key = SigningKey::from_bytes(&seed);
     if authority_key.verifying_key().to_bytes() != authority { bail!("authority key mismatch"); }
-    let admission = Admission { invitation, device: request.device,
+    let admission = Admission { invitation, admitted_generation, device: request.device,
         certificate_pin: parse_hex::<32>(&certificate.pin)?, issued_at: now,
         expires_at: certificate.expires_at };
     let admission_wire = admission.sign(&authority_key)
@@ -378,12 +517,34 @@ mod tests {
             &wire, issued.expires_at + 1).unwrap();
         assert_eq!(after_invite_expiry.admission_wire, prepared.admission_wire);
         Admission::verify(&URL_SAFE_NO_PAD.decode(&prepared.admission_wire).unwrap(),
-            invitation.authority, invitation.share, invitation.generation, request.device,
+            invitation.authority, invitation.share, invitation.generation + 1, request.device,
             parse_hex::<32>(&prepared.certificate_pin).unwrap(), now)
             .unwrap();
+        let expected_device = hex(&request.device);
         let other_key = SigningKey::from_bytes(&[9; 32]);
         let other_request = JoinRequest { device: other_key.verifying_key().to_bytes(), ..request };
         assert!(prepare_registration(&share.server_configuration,
             &other_request.sign(&other_key).unwrap()).is_err());
+        let state = root.path().join("state");
+        let source = root.path().join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("song.tja"), b"original chart").unwrap();
+        let mut sender = Sender::open(&share.server_configuration, &state).unwrap();
+        sender.publish_tree(&source).unwrap();
+        drop(sender);
+        let staged = stage_join_generation(&share.server_configuration, &state, &issued.room).unwrap();
+        assert_eq!(staged.generation, 2);
+        assert_eq!(staged.device, expected_device);
+        assert_eq!(staged.checkpoint_files, 1);
+        assert_eq!(fs::read(&share.server_configuration).unwrap(), original_config);
+        assert_eq!(fs::read(source.join("song.tja")).unwrap(), b"original chart");
+        let next: serde_json::Value = serde_json::from_slice(&fs::read(&staged.configuration).unwrap()).unwrap();
+        assert_eq!(next["members"][&staged.device], "reader");
+        assert_eq!(next["client_identities"][&staged.device], prepared.certificate_pin);
+        let repeated = stage_join_generation(&share.server_configuration, &state, &issued.room).unwrap();
+        assert_eq!(repeated.configuration, staged.configuration);
+        assert_eq!(repeated.checkpoint_files, staged.checkpoint_files);
+        Sender::open(&share.server_configuration, &state).unwrap();
+        Sender::open(&staged.configuration, &state).unwrap();
     }
 }
