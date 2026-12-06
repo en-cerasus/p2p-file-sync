@@ -378,6 +378,31 @@ fn lagging_writer_archives_old_state_from_pruned_peer_over_tls() {
     assert!(prepared_receiver_state.join("sync.db").is_file());
     assert!(active_receiver_state.join("sync.db").is_file());
     assert_eq!(std::fs::read(&receiver_file).unwrap(), b"local receiver edit");
+    let switch_ready = std::process::Command::new(env!("CARGO_BIN_EXE_p2p-send"))
+        .arg("verify-receiver-rejoin-switch-ready")
+        .args([&receiver_direct, &receiver_state, &receiver_destination,
+               &receiver_archive, &staged_receiver_db, &receiver_files,
+               &prepared_receiver, &prepared_receiver_state])
+        .output().unwrap();
+    assert!(switch_ready.status.success(), "{}",
+        String::from_utf8_lossy(&switch_ready.stderr));
+    std::fs::write(prepared_receiver.join("source/song.tja"), b"damaged prepared file").unwrap();
+    assert!(p2p_sync_core::host::verify_receiver_rejoin_switch_ready(
+        &receiver_direct, &receiver_state, &receiver_destination,
+        &receiver_archive, &staged_receiver_db, &receiver_files,
+        &prepared_receiver, &prepared_receiver_state,
+    ).is_err());
+    std::fs::write(prepared_receiver.join("source/song.tja"), b"signed chart").unwrap();
+    let cached_hash: String = p2p_sync_core::sha256(b"signed chart")
+        .iter().map(|byte| format!("{byte:02x}")).collect();
+    let prepared_cached = prepared_receiver_state.join("files").join(cached_hash);
+    std::fs::write(&prepared_cached, b"damaged cached body").unwrap();
+    assert!(p2p_sync_core::host::verify_receiver_rejoin_switch_ready(
+        &receiver_direct, &receiver_state, &receiver_destination,
+        &receiver_archive, &staged_receiver_db, &receiver_files,
+        &prepared_receiver, &prepared_receiver_state,
+    ).is_err());
+    std::fs::write(&prepared_cached, b"signed chart").unwrap();
     std::fs::write(&receiver_file, before_receiver_file).unwrap();
     let mut second_settings: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&second_config).unwrap()).unwrap();

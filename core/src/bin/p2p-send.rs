@@ -87,6 +87,7 @@ fn run() -> Result<(), String> {
                 | "verify-receiver-rejoin-ready"
                 | "prepare-receiver-rejoin-destination"
                 | "prepare-receiver-rejoin-state"
+                | "verify-receiver-rejoin-switch-ready"
                 | "register-receiver-recovery-anchor"
                 | "refresh-receiver-recovery-anchor"
                 | "rtc-bridge"
@@ -134,6 +135,7 @@ fn run() -> Result<(), String> {
         || (mode == Some("verify-receiver-rejoin-ready") && args.len() != 7)
         || (mode == Some("prepare-receiver-rejoin-destination") && args.len() != 8)
         || (mode == Some("prepare-receiver-rejoin-state") && args.len() != 8)
+        || (mode == Some("verify-receiver-rejoin-switch-ready") && args.len() != 9)
         || (mode == Some("register-receiver-recovery-anchor") && args.len() != 5)
         || (mode == Some("refresh-receiver-recovery-anchor") && args.len() != 4)
         || (mode == Some("rtc-bridge") && args.len() != 2)
@@ -186,7 +188,7 @@ fn run() -> Result<(), String> {
                 )
                 .replace(
                     "p2p-send archive-rejoin-state <server.json>",
-                    "p2p-send stage-receiver-rejoin-db <direct.json> <state-dir> <folder> <archive-dir> <new-output-db>\n       p2p-send fetch-receiver-rejoin-files <direct.json> <state-dir> <folder> <staged-db> <new-output-dir>\n       p2p-send verify-receiver-rejoin-ready <direct.json> <state-dir> <folder> <archive-dir> <staged-db> <staged-files-dir>\n       p2p-send prepare-receiver-rejoin-destination <direct.json> <state-dir> <folder> <archive-dir> <staged-db> <staged-files-dir> <new-sibling-dir>\n       p2p-send prepare-receiver-rejoin-state <direct.json> <state-dir> <folder> <archive-dir> <staged-db> <staged-files-dir> <new-sibling-dir>\n       p2p-send archive-rejoin-state <server.json>",
+                    "p2p-send stage-receiver-rejoin-db <direct.json> <state-dir> <folder> <archive-dir> <new-output-db>\n       p2p-send fetch-receiver-rejoin-files <direct.json> <state-dir> <folder> <staged-db> <new-output-dir>\n       p2p-send verify-receiver-rejoin-ready <direct.json> <state-dir> <folder> <archive-dir> <staged-db> <staged-files-dir>\n       p2p-send prepare-receiver-rejoin-destination <direct.json> <state-dir> <folder> <archive-dir> <staged-db> <staged-files-dir> <new-sibling-dir>\n       p2p-send prepare-receiver-rejoin-state <direct.json> <state-dir> <folder> <archive-dir> <staged-db> <staged-files-dir> <new-sibling-dir>\n       p2p-send verify-receiver-rejoin-switch-ready <direct.json> <state-dir> <folder> <archive-dir> <staged-db> <staged-files-dir> <prepared-destination-dir> <prepared-state-dir>\n       p2p-send archive-rejoin-state <server.json>",
                 ),
         );
     }
@@ -302,6 +304,15 @@ fn run() -> Result<(), String> {
             Path::new(&args[7]),
         ).map_err(|error| format!("Could not prepare receiver state: {error:?}"))?;
         println!("Prepared receiver database and {files} verified cached body/bodies beside active state.");
+        return Ok(());
+    }
+    if mode == Some("verify-receiver-rejoin-switch-ready") {
+        let files = p2p_sync_core::host::verify_receiver_rejoin_switch_ready(
+            Path::new(&args[1]), Path::new(&args[2]), Path::new(&args[3]),
+            Path::new(&args[4]), Path::new(&args[5]), Path::new(&args[6]),
+            Path::new(&args[7]), Path::new(&args[8]),
+        ).map_err(|error| format!("Receiver replacement changed or is incomplete: {error:?}"))?;
+        println!("Verified {files} file body/bodies and both prepared receiver directories.");
         return Ok(());
     }
     if mode == Some("register-receiver-recovery-anchor") {
