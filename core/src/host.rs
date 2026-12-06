@@ -365,6 +365,7 @@ impl Sender {
         let private_paths = [
             configuration.to_owned(),
             share_root,
+            config_directory.to_owned(),
             config_directory.join(config.private_key_der),
             config_directory.join(&config.event_key),
         ]
@@ -1457,6 +1458,10 @@ impl Sender {
     }
 
     pub fn publish(&mut self, source: &Path) -> Result<EventId, HostError> {
+        let source = fs::canonicalize(source).map_err(HostError::Io)?;
+        if self.private_paths.iter().any(|private| source.starts_with(private)) {
+            return Err(HostError::Configuration);
+        }
         let _lock = self.lock_state()?;
         self.ensure_source_review_complete()?;
         let name = source
@@ -1464,7 +1469,7 @@ impl Sender {
             .and_then(|name| name.to_str())
             .ok_or(HostError::Configuration)?;
         publish_file(
-            source,
+            &source,
             &mut self.store,
             &self.roster,
             &self.signer,
@@ -1476,10 +1481,11 @@ impl Sender {
     }
 
     pub fn publish_tree(&mut self, root: &Path) -> Result<TreeSummary, HostError> {
+        let root = self.validate_source_root(root)?;
         let _lock = self.lock_state()?;
         self.ensure_source_review_complete()?;
         publish_tree(
-            root,
+            &root,
             &mut self.store,
             &self.roster,
             &self.signer,

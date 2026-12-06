@@ -18,7 +18,14 @@ fn first_device_share_opens_without_precreated_peers_and_never_overwrites() {
     assert_eq!(server["client_pins"].as_array().unwrap().len(), 0);
     assert_eq!(server["client_identities"].as_object().unwrap().len(), 0);
     let state = root.path().join("state");
-    Sender::open(&created.server_configuration, &state).unwrap();
+    let mut sender = Sender::open(&created.server_configuration, &state).unwrap();
+    assert!(sender.validate_source_root(&output).is_err());
+    assert!(sender.publish(&output.join("authority-key.bin")).is_err());
+    assert!(sender.publish_tree(&output).is_err());
+    let safe_source = root.path().join("safe-source");
+    std::fs::create_dir(&safe_source).unwrap();
+    std::fs::write(safe_source.join("track.txt"), b"safe content").unwrap();
+    assert_eq!(sender.publish_tree(&safe_source).unwrap().files, 1);
     let original_seed = std::fs::read(output.join("event-key.bin")).unwrap();
     assert!(create_share(&output, "other device").is_err());
     assert_eq!(std::fs::read(output.join("event-key.bin")).unwrap(), original_seed);
