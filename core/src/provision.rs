@@ -19,6 +19,80 @@ use serde_json::json;
 use time::{Duration, OffsetDateTime};
 use unicode_normalization::UnicodeNormalization;
 
+use crate::{auth::Role, invite::Invitation};
+
+/// A key is only displayed after its issuance record is durable. The record
+/// contains no bearer invite ID and is kept inside the private share folder.
+#[derive(Debug)]
+pub struct IssuedInvitation {
+    pub key: String,
+    pub room: String,
+    pub expires_at: u64,
+    pub role: Role,
+}
+
+#[derive(Serialize)]
+struct InvitationRecord {
+    share: String,
+    generation: u64,
+    role: Role,
+    expires_at: u64,
+    key_digest: String,
+}
+
+fn parse_hex<const N: usize>(value: &str) -> Result<[u8; N]> {
+    if value.len() != N * 2 { bail!("invalid share metadata"); }
+    let mut bytes = [0; N];
+    for (index, byte) in bytes.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16)
+            .context("invalid share metadata")?;
+    }
+    Ok(bytes)
+}
+
+/// Issue an invitation for a share made by create_share. This does not yet
+/// activate admission or make the key usable from the GUI.
+pub fn issue_invitation(configuration: &Path, role: Role, ttl_secs: u64, signal_url: &str)
+    -> Result<IssuedInvitation>
+{
+    if !(60..=7 * 24 * 60 * 60).contains(&ttl_secs)
+        || configuration.file_name().is_none_or(|name| name != "server.json")
+    { bail!("invalid invitation request"); }
+    let root = configuration.parent().context("server configuration has no parent")?;
+    let server: serde_json::Value = serde_json::from_slice(&fs::read(configuration)?)?;
+    let metadata: serde_json::Value = serde_json::from_slice(&fs::read(root.join("share.json"))?)?;
+    let share_text = server["share"].as_str().context("missing share ID")?;
+    if metadata["version"] != 1 || metadata["share"].as_str() != Some(share_text) {
+        bail!("share metadata does not match configuration");
+    }
+    let share = parse_hex::<16>(share_text)?;
+    let generation = server["generation"].as_u64().filter(|value| *value > 0)
+        .context("invalid share generation")?;
+    let authority = parse_hex::<32>(metadata["authority"].as_str().context("missing authority")?)?;
+    let seed: [u8; 32] = fs::read(root.join("authority-key.bin"))?.try_into()
+        .map_err(|_| anyhow::anyhow!("invalid authority key"))?;
+    let signer = SigningKey::from_bytes(&seed);
+    if signer.verifying_key().to_bytes() != authority { bail!("authority key mismatch"); }
+    let now = u64::try_from(OffsetDateTime::now_utc().unix_timestamp())?;
+    let expires_at = now.checked_add(ttl_secs).context("invitation expiry overflow")?;
+    let mut invite_id = [0; 32];
+    getrandom::fill(&mut invite_id).map_err(|error| anyhow::anyhow!("random invitation: {error}"))?;
+    let invitation = Invitation {
+        share, generation, authority, role, invite_id, expires_at,
+        signal_url: signal_url.to_owned(),
+    };
+    let key = invitation.sign_key(&signer).map_err(|error| anyhow::anyhow!("invalid invitation: {error:?}"))?;
+    let room = invitation.signaling_room();
+    let record = InvitationRecord {
+        share: share_text.to_owned(), generation, role, expires_at,
+        key_digest: hex(&crate::sha256(key.as_bytes())),
+    };
+    let directory = root.join("invitations");
+    fs::create_dir_all(&directory)?;
+    write_new(&directory.join(format!("{room}.json")), &serde_json::to_vec(&record)?)?;
+    Ok(IssuedInvitation { key, room, expires_at, role })
+}
+
 #[derive(Debug, Serialize)]
 pub struct CreatedShare {
     pub share: String,

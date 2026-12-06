@@ -1,4 +1,5 @@
-use p2p_sync_core::{host::Sender, provision::create_share};
+use p2p_sync_core::{auth::Role, host::Sender, invite::Invitation,
+    provision::{create_share, issue_invitation}};
 
 #[test]
 fn first_device_share_opens_without_precreated_peers_and_never_overwrites() {
@@ -61,4 +62,32 @@ fn ffi_creates_share_without_disclosing_private_key_bytes() {
     ) };
     assert_ne!(code, 0);
     assert!(repeated.is_empty());
+}
+
+#[test]
+fn issued_role_keys_are_signed_and_recorded_before_returning() {
+    let root = tempfile::tempdir().unwrap();
+    let output = root.path().join("private-share");
+    let created = create_share(&output, "Windows").unwrap();
+    let signal = "wss://p2p-file-sync-signaling.example.workers.dev/signal";
+    for role in [Role::Reader, Role::Writer] {
+        let issued = issue_invitation(&created.server_configuration, role, 600, signal).unwrap();
+        let (parsed, _) = Invitation::parse_key(&issued.key, issued.expires_at - 1).unwrap();
+        assert_eq!(parsed.role, role);
+        assert_eq!(issued.role, role);
+        assert_eq!(parsed.signaling_room(), issued.room);
+        let record: serde_json::Value = serde_json::from_slice(&std::fs::read(
+            output.join("invitations").join(format!("{}.json", issued.room))).unwrap()).unwrap();
+        assert_eq!(record["expires_at"], issued.expires_at);
+        assert_eq!(record["share"], created.share);
+        assert!(!record.to_string().contains(&issued.key));
+        assert!(!record.to_string().contains(&hex(&parsed.invite_id)));
+    }
+    assert!(issue_invitation(&created.server_configuration, Role::Writer, 0, signal).is_err());
+    assert!(issue_invitation(&created.server_configuration, Role::Writer, 600,
+        "ws://insecure.example/signal").is_err());
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
