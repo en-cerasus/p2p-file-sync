@@ -15,6 +15,8 @@ struct P2PSyncApp: App {
                     .tabItem { Label("受信", systemImage: "arrow.down.circle") }
                 NavigationStack { WriterView() }
                     .tabItem { Label("配信", systemImage: "arrow.up.circle") }
+                NavigationStack { JoinView() }
+                    .tabItem { Label("参加", systemImage: "person.crop.circle.badge.plus") }
             }
         }
         .onChange(of: phase) { _, newPhase in
@@ -32,12 +34,14 @@ struct P2PSyncApp: App {
 private enum BackgroundSync {
     static let identifier = "io.github.en-cerasus.p2p-file-sync.refresh"
     static let bookmarkKey = "directConfigBookmark"
+    static let internalKey = "directInternalConfigPath"
     static let enabledKey = "directAutomaticSync"
 
     static func schedule() {
         let defaults = UserDefaults.standard
-        guard defaults.bool(forKey: enabledKey),
-              let bookmark = defaults.data(forKey: bookmarkKey), !bookmark.isEmpty else {
+        let hasExternal = !(defaults.data(forKey: bookmarkKey) ?? Data()).isEmpty
+        let hasInternal = !(defaults.string(forKey: internalKey) ?? "").isEmpty
+        guard defaults.bool(forKey: enabledKey), hasExternal || hasInternal else {
             BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: identifier)
             return
         }
@@ -48,12 +52,18 @@ private enum BackgroundSync {
 
     static func run() async {
         let defaults = UserDefaults.standard
-        guard defaults.bool(forKey: enabledKey),
-              let bookmark = defaults.data(forKey: bookmarkKey), !bookmark.isEmpty else { return }
+        guard defaults.bool(forKey: enabledKey) else { return }
         schedule()
-        var stale = false
-        guard let folder = try? URL(resolvingBookmarkData: bookmark, options: [.withoutUI],
-                                    relativeTo: nil, bookmarkDataIsStale: &stale) else { return }
+        let folder: URL
+        if let internalPath = defaults.string(forKey: internalKey), !internalPath.isEmpty {
+            folder = URL(fileURLWithPath: internalPath, isDirectory: true)
+        } else {
+            guard let bookmark = defaults.data(forKey: bookmarkKey), !bookmark.isEmpty else { return }
+            var stale = false
+            guard let resolved = try? URL(resolvingBookmarkData: bookmark, options: [.withoutUI],
+                                          relativeTo: nil, bookmarkDataIsStale: &stale) else { return }
+            folder = resolved
+        }
         _ = try? await SyncRunner.shared.run(folder: folder, cancellation: SyncCore.Cancellation())
     }
 }
@@ -83,6 +93,18 @@ private func waitForBridge(_ ready: BridgeReady,
         try? await Task.sleep(nanoseconds: 250_000_000)
     }
     return !cancellation.isCancelled() && !Task.isCancelled && ready.connectionResult == true
+}
+
+private func startSyncConfigAccess(_ folder: URL) throws -> Bool {
+    let support = try FileManager.default.url(for: .applicationSupportDirectory,
+                                              in: .userDomainMask, appropriateFor: nil, create: true)
+    let shares = support.appendingPathComponent("P2PSync/Shares", isDirectory: true)
+        .resolvingSymlinksInPath().path + "/"
+    if folder.resolvingSymlinksInPath().path.hasPrefix(shares) { return false }
+    guard folder.startAccessingSecurityScopedResource() else {
+        throw SyncRunner.Failure.permissionUnavailable
+    }
+    return true
 }
 
 func rtcStatusText(_ status: String) -> String {
@@ -117,10 +139,8 @@ private actor SyncRunner {
         defer { running = false }
         return try await withTaskCancellationHandler {
             try await Task.detached(priority: .utility) {
-                guard folder.startAccessingSecurityScopedResource() else {
-                    throw Failure.permissionUnavailable
-                }
-                defer { folder.stopAccessingSecurityScopedResource() }
+                let accessed = try startSyncConfigAccess(folder)
+                defer { if accessed { folder.stopAccessingSecurityScopedResource() } }
                 let manager = FileManager.default
                 let state = try manager.url(for: .applicationSupportDirectory, in: .userDomainMask,
                                             appropriateFor: nil, create: true)
@@ -162,10 +182,8 @@ private actor SyncRunner {
         defer { running = false }
         return try await withTaskCancellationHandler {
             try await Task.detached(priority: .utility) {
-                guard folder.startAccessingSecurityScopedResource() else {
-                    throw Failure.permissionUnavailable
-                }
-                defer { folder.stopAccessingSecurityScopedResource() }
+                let accessed = try startSyncConfigAccess(folder)
+                defer { if accessed { folder.stopAccessingSecurityScopedResource() } }
                 let manager = FileManager.default
                 let state = try manager.url(for: .applicationSupportDirectory, in: .userDomainMask,
                                             appropriateFor: nil, create: true)
@@ -208,10 +226,8 @@ private actor SyncRunner {
         defer { running = false }
         return try await withTaskCancellationHandler {
             try await Task.detached(priority: .utility) {
-                guard folder.startAccessingSecurityScopedResource() else {
-                    throw Failure.permissionUnavailable
-                }
-                defer { folder.stopAccessingSecurityScopedResource() }
+                let accessed = try startSyncConfigAccess(folder)
+                defer { if accessed { folder.stopAccessingSecurityScopedResource() } }
                 let manager = FileManager.default
                 let state = try manager.url(for: .applicationSupportDirectory, in: .userDomainMask,
                                             appropriateFor: nil, create: true)
@@ -254,10 +270,8 @@ private actor SyncRunner {
         defer { running = false }
         return try await withTaskCancellationHandler {
             try await Task.detached(priority: .utility) {
-                guard folder.startAccessingSecurityScopedResource() else {
-                    throw Failure.permissionUnavailable
-                }
-                defer { folder.stopAccessingSecurityScopedResource() }
+                let accessed = try startSyncConfigAccess(folder)
+                defer { if accessed { folder.stopAccessingSecurityScopedResource() } }
                 let manager = FileManager.default
                 let state = try manager.url(for: .applicationSupportDirectory, in: .userDomainMask,
                                             appropriateFor: nil, create: true)
@@ -320,6 +334,7 @@ private final class SyncExecutionTime {
 struct DirectSyncView: View {
     @Environment(\.scenePhase) private var phase
     @AppStorage(BackgroundSync.bookmarkKey) private var configBookmark = Data()
+    @AppStorage(BackgroundSync.internalKey) private var internalConfigPath = ""
     @AppStorage(BackgroundSync.enabledKey) private var automaticSync = false
     @State private var configFolder: URL?
     @State private var pickingFolder = false
@@ -438,6 +453,7 @@ struct DirectSyncView: View {
                 restoreConfigFolder()
             }
         }
+        .onChange(of: internalConfigPath) { _, _ in restoreConfigFolder() }
         .task(id: shouldPoll) {
             guard shouldPoll else { return }
             while !Task.isCancelled && shouldPoll {
@@ -469,6 +485,7 @@ struct DirectSyncView: View {
     private func selectConfigFolder(_ url: URL) {
         do {
             configBookmark = try bookmark(for: url)
+            internalConfigPath = ""
             configFolder = url
             originals = []
             conflicts = []
@@ -480,6 +497,15 @@ struct DirectSyncView: View {
     }
 
     private func restoreConfigFolder() {
+        if !internalConfigPath.isEmpty {
+            let local = URL(fileURLWithPath: internalConfigPath, isDirectory: true)
+            if FileManager.default.fileExists(atPath: local.appendingPathComponent("direct.json").path) {
+                configFolder = local
+                result = ""
+                return
+            }
+            internalConfigPath = ""
+        }
         guard !configBookmark.isEmpty else { return }
         do {
             var stale = false

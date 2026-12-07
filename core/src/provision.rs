@@ -36,7 +36,7 @@ fn synchronization_room(share: [u8; 16], authority: [u8; 32]) -> String {
 
 /// A key is only displayed after its issuance record is durable. The record
 /// contains no bearer invite ID and is kept inside the private share folder.
-#[derive(Debug)]
+#[derive(Debug, Serialize)]
 pub struct IssuedInvitation {
     pub key: String,
     pub room: String,

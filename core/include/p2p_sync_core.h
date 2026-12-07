@@ -320,6 +320,67 @@ int32_t p2p_sync_writer_catch_up_v2(const uint8_t *config, size_t config_len,
                                    uint64_t *events_added,
                                    p2p_sync_cancel_callback cancellation, void *context);
 
+/* Join flow shared by Windows and iOS. All paths and key strings are UTF-8.
+   The issued key is secret and delivered only through the result callback.
+   role: 0 = read-only, 1 = writer. A callback receives borrowed JSON.
+   Serve/fetch are blocking and must run off the UI thread; the cancellation
+   callback and status context must support concurrent access. Status returns
+   7 when cancelled. The manager must stop serving, then activate only after
+   every required peer's verified receipt has been recorded. */
+int32_t p2p_sync_join_issue_v1(const uint8_t *config, size_t config_len,
+                               uint8_t role, uint64_t ttl_seconds,
+                               p2p_sync_originals_callback result, void *context);
+int32_t p2p_sync_join_begin_v1(const uint8_t *key, size_t key_len,
+                               const uint8_t *display_name, size_t display_name_len,
+                               const uint8_t *output, size_t output_len,
+                               p2p_sync_originals_callback result, void *context);
+int32_t p2p_sync_join_serve_v1(const uint8_t *config, size_t config_len,
+                               const uint8_t *state, size_t state_len,
+                               const uint8_t *room, size_t room_len,
+                               p2p_sync_originals_callback status,
+                               p2p_sync_cancel_callback cancellation, void *context);
+int32_t p2p_sync_join_fetch_v1(const uint8_t *draft, size_t draft_len,
+                               const uint8_t *output, size_t output_len,
+                               p2p_sync_originals_callback status,
+                               p2p_sync_cancel_callback cancellation, void *context);
+int32_t p2p_sync_join_accept_v1(const uint8_t *draft, size_t draft_len,
+                                const uint8_t *package, size_t package_len,
+                                const uint8_t *output, size_t output_len,
+                                p2p_sync_originals_callback result, void *context);
+int32_t p2p_sync_join_activate_v1(const uint8_t *config, size_t config_len,
+                                  const uint8_t *state, size_t state_len,
+                                  const uint8_t *room, size_t room_len,
+                                  p2p_sync_originals_callback next_config, void *context);
+/* Existing peers must stage before manager activation. The manager checks
+   readiness, activates, then sends each retained peer an activation notice.
+   A failed notice can be retried without replacing the old generation. */
+int32_t p2p_sync_join_readiness_v1(const uint8_t *config, size_t config_len,
+                                   const uint8_t *state, size_t state_len,
+                                   const uint8_t *room, size_t room_len,
+                                   p2p_sync_originals_callback result, void *context);
+int32_t p2p_sync_join_serve_existing_v1(const uint8_t *config, size_t config_len,
+                                         const uint8_t *state, size_t state_len,
+                                         const uint8_t *room, size_t room_len,
+                                         const uint8_t *peer, size_t peer_len,
+                                         p2p_sync_originals_callback status,
+                                         p2p_sync_cancel_callback cancellation, void *context);
+int32_t p2p_sync_join_fetch_existing_v1(const uint8_t *config, size_t config_len,
+                                         const uint8_t *state, size_t state_len,
+                                         const uint8_t *output, size_t output_len,
+                                         p2p_sync_originals_callback status,
+                                         p2p_sync_cancel_callback cancellation,
+                                         p2p_sync_originals_callback result, void *context);
+int32_t p2p_sync_join_notify_existing_v1(const uint8_t *config, size_t config_len,
+                                          const uint8_t *state, size_t state_len,
+                                          const uint8_t *peer, size_t peer_len,
+                                          p2p_sync_originals_callback status,
+                                          p2p_sync_cancel_callback cancellation, void *context);
+int32_t p2p_sync_join_apply_existing_v1(const uint8_t *previous, size_t previous_len,
+                                         const uint8_t *staged, size_t staged_len,
+                                         const uint8_t *state, size_t state_len,
+                                         p2p_sync_originals_callback status,
+                                         p2p_sync_cancel_callback cancellation, void *context);
+
 #ifdef __cplusplus
 }
 #endif

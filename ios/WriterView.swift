@@ -265,6 +265,7 @@ struct WriterView: View {
             restoreConfigFolder()
             prepareSourceFolder()
         }
+        .onChange(of: internalConfigPath) { _, _ in restoreConfigFolder() }
         .onChange(of: phase) { _, newPhase in
             if newPhase != .active {
                 stopServer()

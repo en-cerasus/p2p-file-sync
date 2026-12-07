@@ -10,6 +10,7 @@ pub mod generation;
 pub mod host;
 pub mod invite;
 pub mod join_transport;
+mod join_ffi;
 pub mod isolation;
 mod local_target;
 pub mod materialize;

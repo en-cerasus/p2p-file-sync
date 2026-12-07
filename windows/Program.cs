@@ -37,6 +37,9 @@ internal sealed class SyncWindow : Window
     private readonly ListBox historyList = new() { MaxHeight = 240 };
     private readonly Expander history = new() { Header = "48時間の履歴", Visibility = Visibility.Collapsed };
     private readonly Button createShareButton = new() { Content = "新しい共有を作成", Margin = new Thickness(0, 8, 0, 8) };
+    private readonly Button issueJoinButton = new() { Content = "参加キーを発行", Margin = new Thickness(0, 8, 0, 0) };
+    private readonly Button cancelJoinButton = new() { Content = "参加受付を中断", Margin = new Thickness(0, 8, 0, 0) };
+    private readonly TextBlock joinStatus = new() { TextWrapping = TextWrapping.Wrap };
     private readonly Button writerConfigButton = new() { Content = "書き込みピア設定を選択" };
     private readonly TextBlock writerConfigLabel = new() { TextWrapping = TextWrapping.Wrap };
     private readonly Button writerStateButton = new() { Content = "書き込みピアの状態フォルダーを選択" };
@@ -100,6 +103,8 @@ internal sealed class SyncWindow : Window
     private bool writerServing;
     private CancellationTokenSource? serverCancellation;
     private CancellationTokenSource? catchUpCancellation;
+    private CancellationTokenSource? joinCancellation;
+    private bool joining;
     private bool closing;
     private string? configuration;
     private string? destination;
@@ -148,6 +153,9 @@ internal sealed class SyncWindow : Window
         panel.Children.Add(history);
         panel.Children.Add(new TextBlock { Text = "共有・配信・履歴", FontSize = 18, Margin = new Thickness(0, 20, 0, 0) });
         panel.Children.Add(createShareButton);
+        panel.Children.Add(issueJoinButton);
+        panel.Children.Add(cancelJoinButton);
+        panel.Children.Add(joinStatus);
         AddPicker(panel, writerConfigButton, writerConfigLabel, "書き込みピア設定が未選択です");
         AddPicker(panel, writerStateButton, writerStateLabel, "状態フォルダーが未選択です");
         AddPicker(panel, writerSourceButton, writerSourceLabel, "共有元フォルダーが未選択です");
@@ -261,6 +269,8 @@ internal sealed class SyncWindow : Window
             }
         });
         createShareButton.Click += async (_, _) => await CreateShare();
+        issueJoinButton.Click += async (_, _) => await IssueJoinKey();
+        cancelJoinButton.Click += (_, _) => joinCancellation?.Cancel();
         writerStateButton.Click += (_, _) => ChoosePath(() =>
         {
             var picker = new OpenFolderDialog { Title = "書き込みピアの状態フォルダー" };
@@ -360,6 +370,7 @@ internal sealed class SyncWindow : Window
             syncTimer.Stop();
             cancellation?.Cancel();
             catchUpCancellation?.Cancel();
+            joinCancellation?.Cancel();
             serverCancellation?.Cancel();
             tray.Visible = false;
             tray.Dispose();
@@ -466,6 +477,118 @@ internal sealed class SyncWindow : Window
         }
     }
 
+    private bool? AskJoinRole()
+    {
+        var dialog = new Window { Owner = this, Title = "参加キーの権限", Width = 360,
+            Height = 210, WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            ResizeMode = ResizeMode.NoResize };
+        var panel = new StackPanel { Margin = new Thickness(20) };
+        panel.Children.Add(new TextBlock { Text = "参加する端末に許可する操作を選んでください。",
+            TextWrapping = TextWrapping.Wrap });
+        var role = new ComboBox { Margin = new Thickness(0, 12, 0, 12), SelectedIndex = 0 };
+        role.Items.Add("読み取り専用");
+        role.Items.Add("読み書き可能");
+        panel.Children.Add(role);
+        var buttons = new StackPanel { Orientation = Orientation.Horizontal,
+            HorizontalAlignment = HorizontalAlignment.Right };
+        var cancel = new Button { Content = "キャンセル", MinWidth = 80,
+            Margin = new Thickness(0, 0, 8, 0) };
+        var create = new Button { Content = "発行", MinWidth = 80, IsDefault = true };
+        cancel.Click += (_, _) => dialog.DialogResult = false;
+        create.Click += (_, _) => dialog.DialogResult = true;
+        buttons.Children.Add(cancel);
+        buttons.Children.Add(create);
+        panel.Children.Add(buttons);
+        dialog.Content = panel;
+        return dialog.ShowDialog() == true ? role.SelectedIndex == 1 : null;
+    }
+
+    private void ShowJoinKey(string key, bool writer)
+    {
+        var dialog = new Window { Owner = this, Title = "参加キー", Width = 530,
+            Height = 260, WindowStartupLocation = WindowStartupLocation.CenterOwner };
+        var panel = new StackPanel { Margin = new Thickness(20) };
+        panel.Children.Add(new TextBlock { Text = writer ? "読み書き可能な参加キー" : "読み取り専用の参加キー" });
+        panel.Children.Add(new TextBlock { Text = "相手の端末へこのキーを渡してください。参加受付中はこの画面を閉じても構いません。",
+            TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 8, 0, 8) });
+        var keyBox = new TextBox { Text = key, IsReadOnly = true, TextWrapping = TextWrapping.Wrap,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Height = 72 };
+        panel.Children.Add(keyBox);
+        var copy = new Button { Content = "キーをコピー", HorizontalAlignment = HorizontalAlignment.Right,
+            Margin = new Thickness(0, 8, 0, 0) };
+        copy.Click += (_, _) =>
+        {
+            try { Clipboard.SetText(key); }
+            catch (System.Runtime.InteropServices.ExternalException) { joinStatus.Text = "コピーできませんでした。キーを選択してコピーしてください。"; }
+        };
+        panel.Children.Add(copy);
+        dialog.Content = panel;
+        dialog.Show();
+    }
+
+    private async Task IssueJoinKey()
+    {
+        if (joining || syncing || writerServing || writerConfiguration is null || writerState is null) return;
+        var writer = AskJoinRole();
+        if (writer is null) return;
+        var current = writerConfiguration;
+        var state = writerState;
+        joinStatus.Text = "参加キーを発行しています…";
+        joining = true;
+        joinCancellation = new CancellationTokenSource();
+        UpdateControls();
+        try
+        {
+            var (issueStatus, issued) = await Task.Run(() => SyncCore.IssueJoinKey(current, writer.Value));
+            if (issueStatus != 0 || issued is null)
+            {
+                joinStatus.Text = "参加キーを発行できませんでした。共有の管理設定を確認してください。";
+                return;
+            }
+            ShowJoinKey(issued.Key, writer.Value);
+            joinStatus.Text = "参加端末からの接続を待っています。";
+            var token = joinCancellation.Token;
+            var delivered = await Task.Run(() => SyncCore.ServeJoin(current, state, issued.Room,
+                token, message => Dispatcher.BeginInvoke(() => joinStatus.Text = $"参加受付: {message}")));
+            if (delivered != 0)
+            {
+                joinStatus.Text = delivered == 7 ? "参加受付を中断しました。" :
+                    "参加パッケージを配送できませんでした。現在の共有設定は維持しています。";
+                return;
+            }
+            var (readyStatus, readiness) = await Task.Run(() => SyncCore.JoinReadiness(current, state, issued.Room));
+            if (readyStatus != 0 || readiness is null || !readiness.Ready)
+            {
+                joinStatus.Text = readiness is { Missing.Length: > 0 }
+                    ? $"既存の端末 {readiness.Missing.Length} 台の準備待ちです。世代は切り替えていません。"
+                    : "全端末の受領を確認できませんでした。世代は切り替えていません。";
+                return;
+            }
+            var (activationStatus, next) = await Task.Run(() => SyncCore.ActivateJoin(current, state, issued.Room));
+            if (activationStatus != 0 || next is null)
+            {
+                joinStatus.Text = "新しい世代を有効化できませんでした。設定を切り替えていません。";
+                return;
+            }
+            writerConfiguration = next;
+            writerConfigLabel.Text = next;
+            SavePreferences();
+            joinStatus.Text = "参加端末の受領を確認し、新しい世代を有効化しました。配信を開始できます。";
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or
+            DllNotFoundException or EntryPointNotFoundException or JsonException)
+        {
+            joinStatus.Text = "参加受付に失敗しました。アプリと保存領域を確認してください。";
+        }
+        finally
+        {
+            joinCancellation?.Dispose();
+            joinCancellation = null;
+            joining = false;
+            UpdateControls();
+        }
+    }
+
     private void ChoosePath(Action choose)
     {
         syncTimer.Stop();
@@ -567,17 +690,21 @@ internal sealed class SyncWindow : Window
             return;
         }
         bool ready = configuration is not null && destination is not null;
-        recoverReceiverButton.IsEnabled = ready && !syncing;
-        configButton.IsEnabled = destinationButton.IsEnabled = !syncing;
-        writerConfigButton.IsEnabled = writerStateButton.IsEnabled = !syncing && !writerServing;
-        createShareButton.IsEnabled = !syncing && !writerServing;
-        writerSourceButton.IsEnabled = !syncing && !writerServing;
-        refreshWriterButton.IsEnabled = !syncing && !writerServing && writerConfiguration is not null
+        bool busy = syncing || joining;
+        recoverReceiverButton.IsEnabled = ready && !busy;
+        configButton.IsEnabled = destinationButton.IsEnabled = !busy;
+        writerConfigButton.IsEnabled = writerStateButton.IsEnabled = !busy && !writerServing;
+        createShareButton.IsEnabled = !busy && !writerServing;
+        issueJoinButton.IsEnabled = !busy && !writerServing && writerConfiguration is not null
+            && writerState is not null;
+        cancelJoinButton.IsEnabled = joining && joinCancellation?.IsCancellationRequested == false;
+        writerSourceButton.IsEnabled = !busy && !writerServing;
+        refreshWriterButton.IsEnabled = !busy && !writerServing && writerConfiguration is not null
             && writerState is not null && writerSource is not null;
         reviewRecoveredSourceButton.IsEnabled = refreshWriterButton.IsEnabled;
         archiveRecoveredSourceButton.IsEnabled = refreshWriterButton.IsEnabled;
-        verifyRecoveredArchiveButton.IsEnabled = !syncing && !writerServing;
-        previewRecoveredArchiveButton.IsEnabled = !syncing && !writerServing
+        verifyRecoveredArchiveButton.IsEnabled = !busy && !writerServing;
+        previewRecoveredArchiveButton.IsEnabled = !busy && !writerServing
             && writerConfiguration is not null && writerState is not null;
         adoptRecoveredArchiveButton.IsEnabled = previewRecoveredArchiveButton.IsEnabled
             && adoptionPreviewArchive is not null
@@ -593,17 +720,17 @@ internal sealed class SyncWindow : Window
         deleteMissingButton.IsEnabled = loadMissingButton.IsEnabled
             && missingList.SelectedItem is SyncCore.MissingSourceFile;
         relocateMissingButton.IsEnabled = deleteMissingButton.IsEnabled;
-        loadWriterProtectionButton.IsEnabled = !syncing && !writerServing && writerConfiguration is not null
+        loadWriterProtectionButton.IsEnabled = !busy && !writerServing && writerConfiguration is not null
             && writerState is not null;
-        catchUpWriterButton.IsEnabled = !syncing && !writerServing && writerConfiguration is not null
+        catchUpWriterButton.IsEnabled = !busy && !writerServing && writerConfiguration is not null
             && writerState is not null;
         cancelCatchUpButton.IsEnabled = catchUpCancellation?.IsCancellationRequested == false;
-        startServerButton.IsEnabled = !syncing && !writerServing && writerConfiguration is not null && writerState is not null;
+        startServerButton.IsEnabled = !busy && !writerServing && writerConfiguration is not null && writerState is not null;
         stopServerButton.IsEnabled = writerServing && serverCancellation?.IsCancellationRequested == false;
         trayStartServer.Enabled = startServerButton.IsEnabled;
         trayStopServer.Enabled = stopServerButton.IsEnabled;
-        loadWriterHistoryButton.IsEnabled = !syncing && !writerServing && writerConfiguration is not null && writerState is not null;
-        inspectIsolatedButton.IsEnabled = !syncing && writerConfiguration is not null;
+        loadWriterHistoryButton.IsEnabled = !busy && !writerServing && writerConfiguration is not null && writerState is not null;
+        inspectIsolatedButton.IsEnabled = !busy && writerConfiguration is not null;
         loadWriterConflictsButton.IsEnabled = loadWriterHistoryButton.IsEnabled;
         restoreHistoryButton.IsEnabled = loadWriterHistoryButton.IsEnabled
             && writerHistoryList.SelectedItem is SyncCore.WriterHistoryEntry { CurrentHeads.Length: 1 };
@@ -615,12 +742,12 @@ internal sealed class SyncWindow : Window
             && writerConflictList.SelectedItem is SyncCore.WriterConflict { Versions.Length: >= 2 } conflict
             && !conflict.Versions.Any(version => version.Kind == "directory")
             && writerCandidateList.SelectedItem is SyncCore.WriterConflictVersion;
-        syncButton.IsEnabled = ready && !syncing;
-        traySync.Enabled = ready && !syncing;
-        tray.Text = syncing ? "P2P Sync - 同期中" : writerServing ? "P2P Sync - 配信中" : "P2P Sync";
+        syncButton.IsEnabled = ready && !busy;
+        traySync.Enabled = ready && !busy;
+        tray.Text = joining ? "P2P Sync - 参加受付中" : syncing ? "P2P Sync - 同期中" : writerServing ? "P2P Sync - 配信中" : "P2P Sync";
         cancelButton.IsEnabled = syncing && cancellation?.IsCancellationRequested == false;
-        autoSync.IsEnabled = ready;
-        if (ready && !syncing && autoSync.IsChecked == true)
+        autoSync.IsEnabled = ready && !joining;
+        if (ready && !busy && autoSync.IsChecked == true)
         {
             syncTimer.Start();
         }
@@ -1532,6 +1659,69 @@ internal static class SyncCore
             (0, JsonSerializer.Deserialize<CreatedShare>(json));
     }
 
+    internal sealed record IssuedJoinKey(
+        [property: JsonPropertyName("key")] string Key,
+        [property: JsonPropertyName("room")] string Room);
+
+    internal sealed record JoinReady(
+        [property: JsonPropertyName("ready")] bool Ready,
+        [property: JsonPropertyName("missing")] string[] Missing,
+        [property: JsonPropertyName("received")] string[] Received);
+
+    private static (int Status, T? Value) JoinResult<T>(Func<OriginalsCallback, int> invoke)
+    {
+        byte[]? json = null;
+        int status = invoke((_, data, length) =>
+        {
+            if (length > 64 * 1024) return;
+            json = new byte[(int)length];
+            Marshal.Copy(data, json, 0, json.Length);
+        });
+        return status != 0 || json is null ? (status == 0 ? 6 : status, default) :
+            (0, JsonSerializer.Deserialize<T>(json));
+    }
+
+    internal static (int Status, IssuedJoinKey? Key) IssueJoinKey(string config, bool writer)
+    {
+        var bytes = Encoding.UTF8.GetBytes(config);
+        return JoinResult<IssuedJoinKey>(callback => JoinIssueNative(bytes, (nuint)bytes.Length,
+            writer ? (byte)1 : (byte)0, 60 * 60, callback, IntPtr.Zero));
+    }
+
+    internal static int ServeJoin(string config, string state, string room,
+        CancellationToken cancellation, Action<string> status)
+    {
+        var configBytes = Encoding.UTF8.GetBytes(config);
+        var stateBytes = Encoding.UTF8.GetBytes(state);
+        var roomBytes = Encoding.UTF8.GetBytes(room);
+        return JoinServeNative(configBytes, (nuint)configBytes.Length,
+            stateBytes, (nuint)stateBytes.Length, roomBytes, (nuint)roomBytes.Length,
+            (_, data, length) =>
+            {
+                if (length <= 1024) status(Marshal.PtrToStringUTF8(data, (int)length) ?? "");
+            }, _ => cancellation.IsCancellationRequested ? (byte)1 : (byte)0, IntPtr.Zero);
+    }
+
+    internal static (int Status, JoinReady? Readiness) JoinReadiness(string config, string state, string room)
+    {
+        var configBytes = Encoding.UTF8.GetBytes(config);
+        var stateBytes = Encoding.UTF8.GetBytes(state);
+        var roomBytes = Encoding.UTF8.GetBytes(room);
+        return JoinResult<JoinReady>(callback => JoinReadinessNative(configBytes, (nuint)configBytes.Length,
+            stateBytes, (nuint)stateBytes.Length, roomBytes, (nuint)roomBytes.Length,
+            callback, IntPtr.Zero));
+    }
+
+    internal static (int Status, string? Configuration) ActivateJoin(string config, string state, string room)
+    {
+        var configBytes = Encoding.UTF8.GetBytes(config);
+        var stateBytes = Encoding.UTF8.GetBytes(state);
+        var roomBytes = Encoding.UTF8.GetBytes(room);
+        return JoinResult<string>(callback => JoinActivateNative(configBytes, (nuint)configBytes.Length,
+            stateBytes, (nuint)stateBytes.Length, roomBytes, (nuint)roomBytes.Length,
+            callback, IntPtr.Zero));
+    }
+
     internal static (int Status, ulong EventsAdded) RecoverReceiver(
         string config, string state, string destination, CancellationToken cancellation)
     {
@@ -2099,6 +2289,25 @@ internal static class SyncCore
     [DllImport("p2p_sync_core", EntryPoint = "p2p_sync_create_share_v1", CallingConvention = CallingConvention.Cdecl)]
     private static extern int CreateShareNative(byte[] output, nuint outputLength,
         byte[] displayName, nuint displayNameLength, OriginalsCallback callback, IntPtr context);
+
+    [DllImport("p2p_sync_core", EntryPoint = "p2p_sync_join_issue_v1", CallingConvention = CallingConvention.Cdecl)]
+    private static extern int JoinIssueNative(byte[] config, nuint configLength,
+        byte role, ulong ttlSeconds, OriginalsCallback callback, IntPtr context);
+
+    [DllImport("p2p_sync_core", EntryPoint = "p2p_sync_join_serve_v1", CallingConvention = CallingConvention.Cdecl)]
+    private static extern int JoinServeNative(byte[] config, nuint configLength,
+        byte[] state, nuint stateLength, byte[] room, nuint roomLength,
+        OriginalsCallback status, CancellationCallback cancellation, IntPtr context);
+
+    [DllImport("p2p_sync_core", EntryPoint = "p2p_sync_join_readiness_v1", CallingConvention = CallingConvention.Cdecl)]
+    private static extern int JoinReadinessNative(byte[] config, nuint configLength,
+        byte[] state, nuint stateLength, byte[] room, nuint roomLength,
+        OriginalsCallback callback, IntPtr context);
+
+    [DllImport("p2p_sync_core", EntryPoint = "p2p_sync_join_activate_v1", CallingConvention = CallingConvention.Cdecl)]
+    private static extern int JoinActivateNative(byte[] config, nuint configLength,
+        byte[] state, nuint stateLength, byte[] room, nuint roomLength,
+        OriginalsCallback callback, IntPtr context);
 
     [DllImport("p2p_sync_core", EntryPoint = "p2p_sync_rtc_bridge_run_v1", CallingConvention = CallingConvention.Cdecl)]
     private static extern int RtcBridgeNative(byte[] config, nuint configLength,
