@@ -141,6 +141,17 @@ struct JoinView: View {
             let joined = try await Task.detached(priority: .utility) {
                 try SyncCore.acceptJoin(draft: draft, package: package, output: share)
             }.value
+            let support = try FileManager.default.url(for: .applicationSupportDirectory,
+                                                      in: .userDomainMask, appropriateFor: nil, create: true)
+            let state = support.appendingPathComponent("P2PSync", isDirectory: true)
+            status = "管理端末の有効化を確認しています…"
+            try await Task.detached(priority: .utility) {
+                try SyncCore.confirmJoinActivation(draft: draft,
+                    joined: URL(fileURLWithPath: joined.server_configuration), state: state,
+                    cancellation: stop) { message in
+                    Task { @MainActor in route = rtcStatusText(message) }
+                }
+            }.value
             directBookmark = Data()
             directConfigPath = share.path
             if joined.role == "Writer" {
@@ -150,7 +161,7 @@ struct JoinView: View {
             pendingDraftPath = ""
             pendingPackagePath = ""
             pendingSharePath = ""
-            status = "参加データを検証・保存しました（\(joined.role == "Writer" ? "読み書き可能" : "読み取り専用")）。管理端末の有効化後に同期できます。"
+            status = "管理端末の有効化を確認しました（\(joined.role == "Writer" ? "読み書き可能" : "読み取り専用")）。同期できます。"
         } catch {
             status = stop.isCancelled() ? "参加を中断しました。前回の参加を再開できます。" :
                 "参加できませんでした。キーの期限、管理端末の受付、通信状態を確認してください。前回の参加は再開できます。"

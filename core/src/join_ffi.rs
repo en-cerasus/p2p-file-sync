@@ -283,6 +283,57 @@ pub unsafe extern "C" fn p2p_sync_join_apply_existing_v1(
     match outcome { Ok(Ok(())) => OK, Ok(Err(_)) => 4, Err(_) => 6 }
 }
 
+/// Notify the newly admitted device only after the signed generation is active.
+/// # Safety
+/// Inputs/callback context remain valid and thread safe for the blocking call.
+#[no_mangle]
+pub unsafe extern "C" fn p2p_sync_join_serve_activation_v1(
+    previous: *const u8, previous_len: usize,
+    current: *const u8, current_len: usize,
+    state: *const u8, state_len: usize,
+    room: *const u8, room_len: usize,
+    status: Option<OriginalsCallback>, cancellation: Option<CancellationCallback>,
+    context: *mut c_void,
+) -> i32 {
+    let (Some(previous), Some(current), Some(state), Some(room), Some(status), Some(cancellation)) = (
+        path(previous, previous_len), path(current, current_len),
+        path(state, state_len), input(room, room_len, 64), status, cancellation,
+    ) else { return INVALID_ARGUMENT };
+    let context_address = context as usize;
+    let cancelled = || cancellation(context_address as *mut c_void) != 0;
+    let outcome = catch_unwind(AssertUnwindSafe(||
+        join_transport::serve_new_peer_activation_via_rtc_once(previous, current, state, room,
+            &cancelled, &|message| status(context_address as *mut c_void,
+                message.as_ptr(), message.len()))));
+    if cancelled() { return 7; }
+    match outcome { Ok(Ok(())) => OK, Ok(Err(_)) => 4, Err(_) => 6 }
+}
+
+/// Confirm manager activation before exposing a newly joined share to the UI.
+/// # Safety
+/// Inputs/callback context remain valid and thread safe for the blocking call.
+#[no_mangle]
+pub unsafe extern "C" fn p2p_sync_join_confirm_activation_v1(
+    draft: *const u8, draft_len: usize,
+    joined: *const u8, joined_len: usize,
+    state: *const u8, state_len: usize,
+    status: Option<OriginalsCallback>, cancellation: Option<CancellationCallback>,
+    context: *mut c_void,
+) -> i32 {
+    let (Some(draft), Some(joined), Some(state), Some(status), Some(cancellation)) = (
+        path(draft, draft_len), path(joined, joined_len),
+        path(state, state_len), status, cancellation,
+    ) else { return INVALID_ARGUMENT };
+    let context_address = context as usize;
+    let cancelled = || cancellation(context_address as *mut c_void) != 0;
+    let outcome = catch_unwind(AssertUnwindSafe(||
+        join_transport::confirm_new_peer_activation_via_rtc(draft, joined, state,
+            &cancelled, &|message| status(context_address as *mut c_void,
+                message.as_ptr(), message.len()))));
+    if cancelled() { return 7; }
+    match outcome { Ok(Ok(())) => OK, Ok(Err(_)) => 4, Err(_) => 6 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -115,6 +115,8 @@ internal sealed class SyncWindow : Window
     private string? pendingJoinShare;
     private string? pendingNoticeConfig;
     private string[] pendingNoticePeers = [];
+    private string? pendingNewNoticePrevious;
+    private string? pendingNewNoticeRoom;
     private string? pendingManagerConfig;
     private string? pendingManagerState;
     private string? pendingManagerRoom;
@@ -559,7 +561,8 @@ internal sealed class SyncWindow : Window
     private async Task IssueJoinKey()
     {
         if (joining || syncing || writerServing || writerConfiguration is null || writerState is null
-            || pendingManagerRoom is not null || pendingNoticePeers.Length != 0) return;
+            || pendingManagerRoom is not null || pendingNoticePeers.Length != 0
+            || pendingNewNoticeRoom is not null) return;
         var writer = AskJoinRole();
         if (writer is null) return;
         var current = writerConfiguration;
@@ -610,7 +613,7 @@ internal sealed class SyncWindow : Window
             var (recovered, active) = await Task.Run(() => SyncCore.ActivateJoin(current, state, room));
             if (recovered == 0 && active is not null)
             {
-                await CompleteActiveManagerJoin(active, state, token);
+                await CompleteActiveManagerJoin(current, active, state, room, token);
                 return;
             }
             joinStatus.Text = "参加端末からの接続を待っています。";
@@ -680,10 +683,11 @@ internal sealed class SyncWindow : Window
             joinStatus.Text = "新しい世代を有効化できませんでした。設定は切り替えていません。";
             return;
         }
-        await CompleteActiveManagerJoin(next, state, token);
+        await CompleteActiveManagerJoin(current, next, state, room, token);
     }
 
-    private async Task CompleteActiveManagerJoin(string next, string state, CancellationToken token)
+    private async Task CompleteActiveManagerJoin(string previous, string next, string state,
+        string room, CancellationToken token)
     {
         writerConfiguration = next;
         writerConfigLabel.Text = next;
@@ -691,11 +695,14 @@ internal sealed class SyncWindow : Window
         writerStateLabel.Text = state;
         pendingNoticeConfig = next;
         pendingNoticePeers = pendingManagerPeers;
+        pendingNewNoticePrevious = previous;
+        pendingNewNoticeRoom = room;
         pendingManagerConfig = pendingManagerState = pendingManagerRoom = null;
         pendingManagerPeers = [];
         SavePreferences();
-        await NotifyExistingPeers(token);
-        if (pendingNoticePeers.Length == 0)
+        await NotifyJoiningPeer(token);
+        if (pendingNewNoticeRoom is null) await NotifyExistingPeers(token);
+        if (pendingNewNoticeRoom is null && pendingNoticePeers.Length == 0)
             joinStatus.Text = "全端末の切り替えを確認しました。新しい世代で配信を開始できます。";
     }
 
@@ -753,17 +760,36 @@ internal sealed class SyncWindow : Window
         SavePreferences();
     }
 
+    private async Task NotifyJoiningPeer(CancellationToken token)
+    {
+        if (pendingNewNoticePrevious is null || pendingNewNoticeRoom is null ||
+            pendingNoticeConfig is null || writerState is null) return;
+        joinStatus.Text = "参加端末の有効化確認を待っています…";
+        var status = await Task.Run(() => SyncCore.ServeJoinActivation(pendingNewNoticePrevious,
+            pendingNoticeConfig, writerState, pendingNewNoticeRoom, token,
+            message => Dispatcher.BeginInvoke(() => joinStatus.Text = $"参加確認: {message}")));
+        if (status != 0)
+        {
+            joinStatus.Text = status == 7 ? "参加確認を中断しました。後で再開できます。" :
+                "参加端末に有効化を通知できませんでした。後で再開できます。";
+            return;
+        }
+        pendingNewNoticePrevious = pendingNewNoticeRoom = null;
+        SavePreferences();
+    }
+
     private async Task ResumeNotices()
     {
-        if (joining || syncing || writerServing || pendingNoticeConfig is null ||
-            pendingNoticePeers.Length == 0 || writerState is null) return;
+        if (joining || syncing || writerServing || pendingNoticeConfig is null || writerState is null ||
+            (pendingNewNoticeRoom is null && pendingNoticePeers.Length == 0)) return;
         joining = true;
         joinCancellation = new CancellationTokenSource();
         UpdateControls();
         try
         {
-            await NotifyExistingPeers(joinCancellation.Token);
-            if (pendingNoticePeers.Length == 0)
+            await NotifyJoiningPeer(joinCancellation.Token);
+            if (pendingNewNoticeRoom is null) await NotifyExistingPeers(joinCancellation.Token);
+            if (pendingNewNoticeRoom is null && pendingNoticePeers.Length == 0)
                 joinStatus.Text = "全端末の切り替えを確認しました。新しい世代で配信を開始できます。";
         }
         finally
@@ -878,6 +904,18 @@ internal sealed class SyncWindow : Window
                 joinStatus.Text = "参加データを検証できませんでした。既存の設定は維持しています。";
                 return;
             }
+            joinStatus.Text = "管理端末の有効化を確認しています…";
+            var privateState = privateRoot;
+            Directory.CreateDirectory(privateState);
+            var confirmed = await Task.Run(() => SyncCore.ConfirmJoinActivation(draft,
+                joined.ServerConfiguration, privateState, token,
+                message => Dispatcher.BeginInvoke(() => joinStatus.Text = $"有効化確認: {message}")));
+            if (confirmed != 0)
+            {
+                joinStatus.Text = confirmed == 7 ? "有効化確認を中断しました。後で再開できます。" :
+                    "管理端末の有効化を確認できませんでした。後で再開できます。";
+                return;
+            }
             // Joined writers and direct receivers share one generation marker.
             // A manager created by CreateShare retains its separate State root.
             var state = privateRoot;
@@ -901,7 +939,7 @@ internal sealed class SyncWindow : Window
             }
             pendingJoinDraft = pendingJoinPackage = pendingJoinShare = null;
             SavePreferences();
-            joinStatus.Text = $"参加データを保存しました（{(joined.Role == "Writer" ? "読み書き可能" : "読み取り専用")}）。管理端末の有効化後に同期できます。";
+            joinStatus.Text = $"管理端末の有効化を確認しました（{(joined.Role == "Writer" ? "読み書き可能" : "読み取り専用")}）。同期できます。";
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or
             DllNotFoundException or EntryPointNotFoundException or JsonException)
@@ -1022,7 +1060,8 @@ internal sealed class SyncWindow : Window
         string? PendingJoinDraft = null, string? PendingJoinPackage = null, string? PendingJoinShare = null,
         string? PendingNoticeConfig = null, string[]? PendingNoticePeers = null,
         string? PendingManagerConfig = null, string? PendingManagerState = null,
-        string? PendingManagerRoom = null, string[]? PendingManagerPeers = null);
+        string? PendingManagerRoom = null, string[]? PendingManagerPeers = null,
+        string? PendingNewNoticePrevious = null, string? PendingNewNoticeRoom = null);
 
     private static string PreferencesPath => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "P2PSync", "preferences.json");
@@ -1050,6 +1089,10 @@ internal sealed class SyncWindow : Window
             pendingJoinShare = preferences.PendingJoinShare;
             pendingNoticeConfig = File.Exists(preferences.PendingNoticeConfig) ? preferences.PendingNoticeConfig : null;
             pendingNoticePeers = preferences.PendingNoticePeers ?? [];
+            pendingNewNoticePrevious = File.Exists(preferences.PendingNewNoticePrevious)
+                ? preferences.PendingNewNoticePrevious : null;
+            pendingNewNoticeRoom = pendingNewNoticePrevious is not null && pendingNoticeConfig is not null
+                ? preferences.PendingNewNoticeRoom : null;
             pendingManagerConfig = File.Exists(preferences.PendingManagerConfig) ? preferences.PendingManagerConfig : null;
             pendingManagerState = Directory.Exists(preferences.PendingManagerState) ? preferences.PendingManagerState : null;
             pendingManagerRoom = pendingManagerConfig is not null && pendingManagerState is not null
@@ -1078,7 +1121,8 @@ internal sealed class SyncWindow : Window
                 writerConfiguration, writerState, writerSource,
                 pendingJoinDraft, pendingJoinPackage, pendingJoinShare,
                 pendingNoticeConfig, pendingNoticePeers,
-                pendingManagerConfig, pendingManagerState, pendingManagerRoom, pendingManagerPeers);
+                pendingManagerConfig, pendingManagerState, pendingManagerRoom, pendingManagerPeers,
+                pendingNewNoticePrevious, pendingNewNoticeRoom);
             using (var file = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
                 JsonSerializer.Serialize(file, preferences);
@@ -1116,14 +1160,15 @@ internal sealed class SyncWindow : Window
         writerConfigButton.IsEnabled = writerStateButton.IsEnabled = !busy && !writerServing;
         createShareButton.IsEnabled = !busy && !writerServing;
         issueJoinButton.IsEnabled = !busy && !writerServing && writerConfiguration is not null
-            && writerState is not null && pendingManagerRoom is null && pendingNoticePeers.Length == 0;
+            && writerState is not null && pendingManagerRoom is null && pendingNoticePeers.Length == 0
+            && pendingNewNoticeRoom is null;
         resumeManagerJoinButton.IsEnabled = !busy && !writerServing && pendingManagerConfig is not null
             && pendingManagerState is not null && pendingManagerRoom is not null;
         enterJoinButton.IsEnabled = !busy && !writerServing;
         resumeJoinButton.IsEnabled = !busy && !writerServing && pendingJoinDraft is not null
             && pendingJoinPackage is not null && pendingJoinShare is not null;
         resumeNoticeButton.IsEnabled = !busy && !writerServing && pendingNoticeConfig is not null
-            && pendingNoticePeers.Length > 0 && writerState is not null;
+            && (pendingNoticePeers.Length > 0 || pendingNewNoticeRoom is not null) && writerState is not null;
         catchUpJoinedButton.IsEnabled = !busy && !writerServing && JoinedConfigDirectory() is not null;
         cancelJoinButton.IsEnabled = joining && joinCancellation?.IsCancellationRequested == false;
         writerSourceButton.IsEnabled = !busy && !writerServing;
@@ -2216,6 +2261,31 @@ internal static class SyncCore
             }, _ => cancellation.IsCancellationRequested ? (byte)1 : (byte)0, IntPtr.Zero);
     }
 
+    internal static int ServeJoinActivation(string previous, string current, string state,
+        string room, CancellationToken cancellation, Action<string> status)
+    {
+        var a = Encoding.UTF8.GetBytes(previous);
+        var b = Encoding.UTF8.GetBytes(current);
+        var c = Encoding.UTF8.GetBytes(state);
+        var d = Encoding.UTF8.GetBytes(room);
+        return JoinServeActivationNative(a, (nuint)a.Length, b, (nuint)b.Length,
+            c, (nuint)c.Length, d, (nuint)d.Length,
+            (_, data, length) => { if (length <= 1024) status(Marshal.PtrToStringUTF8(data, (int)length) ?? ""); },
+            _ => cancellation.IsCancellationRequested ? (byte)1 : (byte)0, IntPtr.Zero);
+    }
+
+    internal static int ConfirmJoinActivation(string draft, string joined, string state,
+        CancellationToken cancellation, Action<string> status)
+    {
+        var a = Encoding.UTF8.GetBytes(draft);
+        var b = Encoding.UTF8.GetBytes(joined);
+        var c = Encoding.UTF8.GetBytes(state);
+        return JoinConfirmActivationNative(a, (nuint)a.Length, b, (nuint)b.Length,
+            c, (nuint)c.Length,
+            (_, data, length) => { if (length <= 1024) status(Marshal.PtrToStringUTF8(data, (int)length) ?? ""); },
+            _ => cancellation.IsCancellationRequested ? (byte)1 : (byte)0, IntPtr.Zero);
+    }
+
     internal static (int Status, string? Configuration) ActivateJoin(string config, string state, string room)
     {
         var configBytes = Encoding.UTF8.GetBytes(config);
@@ -2837,6 +2907,17 @@ internal static class SyncCore
     [DllImport("p2p_sync_core", EntryPoint = "p2p_sync_join_notify_existing_v1", CallingConvention = CallingConvention.Cdecl)]
     private static extern int JoinNotifyExistingNative(byte[] config, nuint configLength,
         byte[] state, nuint stateLength, byte[] peer, nuint peerLength,
+        OriginalsCallback status, CancellationCallback cancellation, IntPtr context);
+
+    [DllImport("p2p_sync_core", EntryPoint = "p2p_sync_join_serve_activation_v1", CallingConvention = CallingConvention.Cdecl)]
+    private static extern int JoinServeActivationNative(byte[] previous, nuint previousLength,
+        byte[] current, nuint currentLength, byte[] state, nuint stateLength,
+        byte[] room, nuint roomLength, OriginalsCallback status,
+        CancellationCallback cancellation, IntPtr context);
+
+    [DllImport("p2p_sync_core", EntryPoint = "p2p_sync_join_confirm_activation_v1", CallingConvention = CallingConvention.Cdecl)]
+    private static extern int JoinConfirmActivationNative(byte[] draft, nuint draftLength,
+        byte[] joined, nuint joinedLength, byte[] state, nuint stateLength,
         OriginalsCallback status, CancellationCallback cancellation, IntPtr context);
 
     [DllImport("p2p_sync_core", EntryPoint = "p2p_sync_rtc_bridge_run_v1", CallingConvention = CallingConvention.Cdecl)]

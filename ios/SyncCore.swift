@@ -163,6 +163,38 @@ enum SyncCore {
         return try JSONDecoder().decode(JoinedShare.self, from: json)
     }
 
+    static func confirmJoinActivation(draft: URL, joined: URL, state: URL,
+                                      cancellation: Cancellation,
+                                      onStatus: @escaping @Sendable (String) -> Void) throws {
+        let a = Array(draft.path.utf8)
+        let b = Array(joined.path.utf8)
+        let c = Array(state.path.utf8)
+        var callbacks = RTCContext(cancellation: cancellation, onStatus: onStatus)
+        let result = withUnsafeMutablePointer(to: &callbacks) { context in
+            a.withUnsafeBufferPointer { draftBytes in
+                b.withUnsafeBufferPointer { joinedBytes in
+                    c.withUnsafeBufferPointer { stateBytes in
+                        p2p_sync_join_confirm_activation_v1(draftBytes.baseAddress, draftBytes.count,
+                            joinedBytes.baseAddress, joinedBytes.count,
+                            stateBytes.baseAddress, stateBytes.count,
+                            { context, data, length in
+                                guard let context, let data else { return }
+                                let callbacks = context.assumingMemoryBound(to: RTCContext.self).pointee
+                                if let message = String(data: Data(bytes: data, count: length), encoding: .utf8) {
+                                    callbacks.onStatus(message)
+                                }
+                            }, { context in
+                                guard let context else { return 0 }
+                                return context.assumingMemoryBound(to: RTCContext.self)
+                                    .pointee.cancellation.isCancelled() ? 1 : 0
+                            }, UnsafeMutableRawPointer(context))
+                    }
+                }
+            }
+        }
+        guard result == P2P_SYNC_OK else { throw CoreError.joinFailed(result) }
+    }
+
     struct StagedExistingJoin: Decodable, Sendable {
         let server_configuration: String
         let direct_configuration: String

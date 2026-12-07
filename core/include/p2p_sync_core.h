@@ -380,6 +380,17 @@ int32_t p2p_sync_join_apply_existing_v1(const uint8_t *previous, size_t previous
                                          const uint8_t *state, size_t state_len,
                                          p2p_sync_originals_callback status,
                                          p2p_sync_cancel_callback cancellation, void *context);
+int32_t p2p_sync_join_serve_activation_v1(const uint8_t *previous, size_t previous_len,
+                                          const uint8_t *current, size_t current_len,
+                                          const uint8_t *state, size_t state_len,
+                                          const uint8_t *room, size_t room_len,
+                                          p2p_sync_originals_callback status,
+                                          p2p_sync_cancel_callback cancellation, void *context);
+int32_t p2p_sync_join_confirm_activation_v1(const uint8_t *draft, size_t draft_len,
+                                            const uint8_t *joined, size_t joined_len,
+                                            const uint8_t *state, size_t state_len,
+                                            p2p_sync_originals_callback status,
+                                            p2p_sync_cancel_callback cancellation, void *context);
 
 #ifdef __cplusplus
 }

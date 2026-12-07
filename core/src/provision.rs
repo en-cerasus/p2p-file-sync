@@ -665,7 +665,7 @@ fn copy_limited(source: &Path, destination: &Path, limit: u64) -> Result<()> {
 pub fn accept_join_package(draft: &Path, package: &Path, output: &Path) -> Result<JoinedShare> {
     let parent = fs::canonicalize(output.parent().context("joined share has no parent")?)?;
     let output = parent.join(output.file_name().context("joined share has no name")?);
-    if output.try_exists()? { bail!("joined share already exists"); }
+    if output.try_exists()? { return reopen_accepted_join(draft, package, &output); }
     let temporary = tempfile::Builder::new().prefix(".p2psync-joined-").tempdir_in(&parent)?;
     let target = temporary.path();
     for name in ["ca.der", "manager-certificate.der", "previous-server.json",
@@ -741,6 +741,55 @@ pub fn accept_join_package(draft: &Path, package: &Path, output: &Path) -> Resul
     });
     write_new(&target.join("share.json"), &serde_json::to_vec_pretty(&metadata)?)?;
     fs::rename(target, &output)?;
+    Ok(JoinedShare { share: verified.share, peer: verified.device,
+        role: verified.role, generation: verified.generation,
+        direct_configuration: output.join("direct.json"),
+        server_configuration: output.join("server.json") })
+}
+
+/// Resume after acceptance was persisted but activation was not confirmed.
+/// Check the signed package again and bind the private output to the same
+/// draft, package, role and generation before returning its paths.
+fn reopen_accepted_join(draft: &Path, package: &Path, output: &Path) -> Result<JoinedShare> {
+    let verified = verify_join_package(draft, output)?;
+    let incoming = verify_join_package(draft, package)?;
+    if verified.share != incoming.share || verified.device != incoming.device
+        || verified.generation != incoming.generation || verified.role != incoming.role
+        || read_limited(&output.join("package.json"), 4096)?
+            != read_limited(&package.join("package.json"), 4096)?
+        || read_limited(&output.join("migration/transition.bin"), 48 * 1024)?
+            != read_limited(&package.join("migration/transition.bin"), 48 * 1024)? {
+        bail!("accepted join differs from received package");
+    }
+    for name in ["event-key.bin", "private-key.der", "join-request.bin"] {
+        if read_limited(&output.join(name), 64 * 1024)? != read_limited(&draft.join(name), 64 * 1024)? {
+            bail!("accepted join differs from local draft");
+        }
+    }
+    let started: StartedJoin = serde_json::from_slice(&read_limited(&draft.join("join.json"), 4096)?)?;
+    let prepared: PreparedRegistration = serde_json::from_slice(
+        &read_limited(&output.join("registration.json"), 16 * 1024)?)?;
+    let server: serde_json::Value = serde_json::from_slice(
+        &read_limited(&output.join("server.json"), 256 * 1024)?)?;
+    let direct: serde_json::Value = serde_json::from_slice(
+        &read_limited(&output.join("direct.json"), 256 * 1024)?)?;
+    let rtc: serde_json::Value = serde_json::from_slice(
+        &read_limited(&output.join("rtc.json"), 4096)?)?;
+    let next: serde_json::Value = serde_json::from_slice(
+        &read_limited(&output.join("next-server.json"), 256 * 1024)?)?;
+    let manifest: JoinPackageManifest = serde_json::from_slice(
+        &read_limited(&output.join("package.json"), 4096)?)?;
+    if server["share"] != verified.share || direct["share"] != verified.share
+        || server["generation"] != verified.generation
+        || direct["generation"] != verified.generation
+        || server["members"] != next["members"] || direct["members"] != next["members"]
+        || direct["server_pin"] != started.manager_certificate_pin
+        || direct["event_peer"] != started.manager_peer
+        || rtc["signal_url"] != started.signal_url || rtc["room"] != manifest.sync_room
+        || read_limited(&output.join("certificate.der"), 64 * 1024)?
+            != URL_SAFE_NO_PAD.decode(&prepared.certificate_der)? {
+        bail!("accepted join configuration differs from signed package");
+    }
     Ok(JoinedShare { share: verified.share, peer: verified.device,
         role: verified.role, generation: verified.generation,
         direct_configuration: output.join("direct.json"),
@@ -1643,7 +1692,15 @@ mod tests {
             joined.server_configuration.parent().unwrap().join("rtc.json")).unwrap()).unwrap();
         assert_eq!(joined_rtc["mode"], "listen");
         assert!(joined_rtc.get("turn_username").is_none());
+        let resumed = accept_join_package(&draft, &package, &root.path().join("joined")).unwrap();
+        assert_eq!(resumed.server_configuration, joined.server_configuration);
+        let direct_path = root.path().join("joined/direct.json");
+        let intact_direct = fs::read(&direct_path).unwrap();
+        let mut changed: serde_json::Value = serde_json::from_slice(&intact_direct).unwrap();
+        changed["server_pin"] = "00".repeat(32).into();
+        fs::write(&direct_path, serde_json::to_vec(&changed).unwrap()).unwrap();
         assert!(accept_join_package(&draft, &package, &root.path().join("joined")).is_err());
+        fs::write(&direct_path, intact_direct).unwrap();
         let mut reader = Sender::open(&joined.server_configuration,
             &root.path().join("joined-state")).unwrap();
         assert!(reader.publish(&source.join("chart.tja")).is_err());

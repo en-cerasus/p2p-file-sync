@@ -28,6 +28,7 @@ const MAGIC: &[u8; 16] = b"P2PSYNC-JOIN-1\0\0";
 const VERIFIED_RECEIPT: u8 = 1;
 const ACTIVATION_MAGIC: &[u8; 16] = b"P2PSYNC-ACTIVE\0\0";
 const EXISTING_PEER_DOMAIN: &[u8] = b"p2p-file-sync/existing-peer-delivery/v1\0";
+const NEW_PEER_ACTIVE_DOMAIN: &[u8] = b"p2p-file-sync/new-peer-active/v1\0";
 const MAX_FILES: u32 = 100_000;
 const MAX_TOTAL: u64 = 1 << 40;
 
@@ -641,8 +642,6 @@ fn activation_material(current: &Path, state_root: &Path, peer: [u8; 32])
     let bundle = root.join(migration["bundle"].as_str().context("missing migration bundle")?);
     host::verify_generation_bundle(&previous, current, &administrator, &bundle)
         .map_err(|error| anyhow::anyhow!("invalid active migration: {error:?}"))?;
-    drop(host::Sender::open(current, state_root)
-        .map_err(|error| anyhow::anyhow!("generation is not active: {error:?}"))?);
     let old = host::read_sender_roster(&previous)
         .map_err(|error| anyhow::anyhow!("invalid old roster: {error:?}"))?;
     let new = host::read_sender_roster(current)
@@ -656,8 +655,27 @@ fn activation_material(current: &Path, state_root: &Path, peer: [u8; 32])
     if transition.is_empty() || transition.len() > 48 * 1024 {
         bail!("invalid active transition");
     }
+    let digest = crate::sha256(&transition);
+    require_active_generation(current, state_root, digest)?;
     Ok((previous, old.membership().share, old.membership().generation,
-        new.membership().generation, crate::sha256(&transition)))
+        new.membership().generation, digest))
+}
+
+fn require_active_generation(current: &Path, state_root: &Path, digest: [u8; 32])
+    -> Result<()>
+{
+    let config: serde_json::Value = serde_json::from_slice(&fs::read(current)?)?;
+    let share = config["share"].as_str().context("missing active share ID")?;
+    let generation = config["generation"].as_u64().context("missing active generation")?;
+    let mut expected = [0; 40];
+    expected[..8].copy_from_slice(&generation.to_be_bytes());
+    expected[8..].copy_from_slice(&digest);
+    let marker = state_root.join(share.to_ascii_lowercase()).join("active-generation");
+    let actual = fs::read(marker)?;
+    if actual != expected { bail!("manager has not activated the signed generation"); }
+    drop(host::Sender::open(current, state_root)
+        .map_err(|error| anyhow::anyhow!("activated generation is unusable: {error:?}"))?);
+    Ok(())
 }
 
 pub fn serve_existing_peer_activation_once(
@@ -773,6 +791,161 @@ pub fn apply_existing_peer_activation_via_rtc(
         old.membership().generation, peer);
     with_client_bridge(share_signal_url(previous)?, room, cancelled, status,
         |address| apply_existing_peer_activation_once(previous, staged, state_root, address))
+}
+
+fn new_peer_challenge(nonce: [u8; 32], share: [u8; 16], generation: u64,
+    room: [u8; 16]) -> Vec<u8>
+{
+    let mut bytes = NEW_PEER_ACTIVE_DOMAIN.to_vec();
+    bytes.extend_from_slice(&nonce);
+    bytes.extend_from_slice(&share);
+    bytes.extend_from_slice(&generation.to_be_bytes());
+    bytes.extend_from_slice(&room);
+    bytes
+}
+
+fn new_peer_activation_material(previous: &Path, current: &Path, state_root: &Path,
+    room: &str) -> Result<([u8; 32], [u8; 16], u64, [u8; 32])>
+{
+    provision::parse_hex::<16>(room)?;
+    let current_root = current.parent().context("missing active manager directory")?;
+    let previous_root = previous.parent().context("missing previous manager directory")?;
+    let config: serde_json::Value = serde_json::from_slice(&fs::read(current)?)?;
+    let migration = &config["migration"];
+    let bundle = current_root.join(migration["bundle"].as_str()
+        .context("missing active migration bundle")?);
+    host::verify_generation_bundle(previous, current,
+        &current_root.join(migration["administrator_public_key"].as_str()
+            .context("missing generation authority")?), &bundle)
+        .map_err(|error| anyhow::anyhow!("invalid activated join: {error:?}"))?;
+    let prepared: provision::PreparedRegistration = serde_json::from_slice(&fs::read(
+        previous_root.join("invitations").join(format!("{room}.prepared.json")))?)?;
+    let peer = provision::parse_hex::<32>(&prepared.device)?;
+    let old = host::read_sender_roster(previous)
+        .map_err(|error| anyhow::anyhow!("invalid old roster: {error:?}"))?;
+    let new = host::read_sender_roster(current)
+        .map_err(|error| anyhow::anyhow!("invalid new roster: {error:?}"))?;
+    if old.membership().members.contains(&peer)
+        || !new.membership().members.contains(&peer)
+        || old.membership().share != new.membership().share
+        || old.membership().generation.checked_add(1) != Some(new.membership().generation) {
+        bail!("new device is not admitted by this active generation");
+    }
+    let transition = fs::read(bundle.join("transition.bin"))?;
+    if transition.is_empty() || transition.len() > 48 * 1024 {
+        bail!("invalid active transition");
+    }
+    let digest = crate::sha256(&transition);
+    require_active_generation(current, state_root, digest)?;
+    Ok((peer, new.membership().share, new.membership().generation,
+        digest))
+}
+
+/// Confirm that the manager actually activated the joined generation. The
+/// joining device signs a fresh challenge, and the manager waits for its ACK.
+pub fn serve_new_peer_activation_once(
+    previous: &Path, current: &Path, state_root: &Path, room: &str,
+    listener: TcpListener, cancelled: &dyn Fn() -> bool,
+) -> Result<()> {
+    if !listener.local_addr()?.ip().is_loopback() { bail!("activation listener must bind loopback"); }
+    let (peer, share, generation, digest) =
+        new_peer_activation_material(previous, current, state_root, room)?;
+    let room_bytes = provision::parse_hex::<16>(room)?;
+    let tcp = accept_until_cancelled(&listener, cancelled)?;
+    tcp.set_read_timeout(Some(Duration::from_secs(60)))?;
+    tcp.set_write_timeout(Some(Duration::from_secs(60)))?;
+    let mut stream = secure_stream_server(tcp, current)?;
+    let mut nonce = [0; 32];
+    getrandom::fill(&mut nonce).map_err(|error| anyhow::anyhow!("random challenge: {error}"))?;
+    stream.write_all(&nonce)?;
+    stream.flush()?;
+    let mut claimant = [0; 32];
+    let mut signature = [0; 64];
+    stream.read_exact(&mut claimant)?;
+    stream.read_exact(&mut signature)?;
+    if claimant != peer { bail!("unexpected joining device"); }
+    VerifyingKey::from_bytes(&peer)?.verify(
+        &new_peer_challenge(nonce, share, generation, room_bytes),
+        &Signature::from_bytes(&signature))?;
+    stream.write_all(ACTIVATION_MAGIC)?;
+    stream.write_all(&generation.to_be_bytes())?;
+    stream.write_all(&digest)?;
+    stream.flush()?;
+    let mut receipt = [0];
+    stream.read_exact(&mut receipt)?;
+    if receipt != [VERIFIED_RECEIPT] { bail!("joining device did not confirm activation"); }
+    Ok(())
+}
+
+pub fn confirm_new_peer_activation_once(
+    draft: &Path, joined: &Path, state_root: &Path, address: SocketAddr,
+) -> Result<()> {
+    if !address.ip().is_loopback() { bail!("activation bridge must listen on loopback"); }
+    let started: StartedJoin = serde_json::from_slice(&fs::read(draft.join("join.json"))?)?;
+    let root = joined.parent().context("missing joined share directory")?;
+    let direct: serde_json::Value = serde_json::from_slice(&fs::read(root.join("direct.json"))?)?;
+    let pin = decode_pin(direct["server_pin"].as_str().context("missing manager pin")?)?;
+    if pin != provision::parse_hex::<32>(&started.manager_certificate_pin)? {
+        bail!("joined share manager pin changed");
+    }
+    let seed: [u8; 32] = fs::read(root.join("event-key.bin"))?.try_into()
+        .map_err(|_| anyhow::anyhow!("invalid joined device key"))?;
+    let signer = SigningKey::from_bytes(&seed);
+    let peer = signer.verifying_key().to_bytes();
+    if peer != provision::parse_hex::<32>(&started.peer)? { bail!("joined device key changed"); }
+    let share = provision::parse_hex::<16>(&started.share)?;
+    let generation = started.invitation_generation.checked_add(1)
+        .context("generation overflow")?;
+    let room = provision::parse_hex::<16>(&started.room)?;
+    let tcp = TcpStream::connect_timeout(&address, Duration::from_secs(30))?;
+    tcp.set_read_timeout(Some(Duration::from_secs(60)))?;
+    tcp.set_write_timeout(Some(Duration::from_secs(60)))?;
+    let mut stream = secure_stream_client(tcp, pin)?;
+    let mut nonce = [0; 32];
+    stream.read_exact(&mut nonce)?;
+    let signature = signer.sign(&new_peer_challenge(nonce, share, generation, room));
+    stream.write_all(&peer)?;
+    stream.write_all(&signature.to_bytes())?;
+    stream.flush()?;
+    let mut magic = [0; 16];
+    let mut announced_generation = [0; 8];
+    let mut digest = [0; 32];
+    stream.read_exact(&mut magic)?;
+    stream.read_exact(&mut announced_generation)?;
+    stream.read_exact(&mut digest)?;
+    let config: serde_json::Value = serde_json::from_slice(&fs::read(joined)?)?;
+    let transition = fs::read(root.join("migration/transition.bin"))?;
+    if &magic != ACTIVATION_MAGIC || config["share"] != started.share
+        || config["generation"].as_u64() != Some(generation)
+        || u64::from_be_bytes(announced_generation) != generation
+        || transition.is_empty() || transition.len() > 48 * 1024
+        || crate::sha256(&transition) != digest {
+        bail!("manager activation differs from joined share");
+    }
+    drop(host::Sender::open(joined, state_root)
+        .map_err(|error| anyhow::anyhow!("could not open joined generation: {error:?}"))?);
+    stream.write_all(&[VERIFIED_RECEIPT])?;
+    stream.flush()?;
+    Ok(())
+}
+
+pub fn serve_new_peer_activation_via_rtc_once(
+    previous: &Path, current: &Path, state_root: &Path, room: &str,
+    cancelled: &(dyn Fn() -> bool + Sync), status: &(dyn Fn(&str) + Sync),
+) -> Result<()> {
+    new_peer_activation_material(previous, current, state_root, room)?;
+    with_manager_bridge(share_signal_url(current)?, room.to_owned(), cancelled, status,
+        |listener, stop| serve_new_peer_activation_once(previous, current, state_root,
+            room, listener, stop))
+}
+
+pub fn confirm_new_peer_activation_via_rtc(
+    draft: &Path, joined: &Path, state_root: &Path,
+    cancelled: &(dyn Fn() -> bool + Sync), status: &(dyn Fn(&str) + Sync),
+) -> Result<()> {
+    let started: StartedJoin = serde_json::from_slice(&fs::read(draft.join("join.json"))?)?;
+    with_client_bridge(started.signal_url, started.room, cancelled, status,
+        |address| confirm_new_peer_activation_once(draft, joined, state_root, address))
 }
 
 #[cfg(test)]
@@ -995,6 +1168,44 @@ mod tests {
         manager_thread.join().unwrap().unwrap();
         drop(Sender::open(&staged.server_configuration, &peer_state).unwrap());
         assert!(Sender::open(&joined.server_configuration, &peer_state).is_err());
+    }
+
+    #[test]
+    fn joining_device_confirms_only_the_activated_signed_generation() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = provision::create_share(&root.path().join("manager"), "Windows").unwrap();
+        let state = root.path().join("manager-state");
+        drop(Sender::open(&manager.server_configuration, &state).unwrap());
+        let invite = provision::issue_invitation(&manager.server_configuration, Role::Reader,
+            600, provision::DEFAULT_SIGNAL_URL).unwrap();
+        let draft = root.path().join("draft");
+        provision::begin_join(&invite.key, "iPhone", &draft).unwrap();
+        provision::prepare_registration(&manager.server_configuration,
+            &fs::read(draft.join("join-request.bin")).unwrap()).unwrap();
+        let package = provision::export_join_package(&manager.server_configuration,
+            &state, &invite.room).unwrap();
+        let joined = provision::accept_join_package(&draft, &package,
+            &root.path().join("joined")).unwrap();
+        provision::record_join_delivery_receipt(&manager.server_configuration,
+            &state, &invite.room, &joined.peer).unwrap();
+        let staged = provision::stage_join_generation(&manager.server_configuration,
+            &state, &invite.room).unwrap();
+        assert!(new_peer_activation_material(&manager.server_configuration,
+            &staged.configuration, &state, &invite.room).is_err());
+        let active = provision::activate_ready_join_generation(&manager.server_configuration,
+            &state, &invite.room).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let previous = manager.server_configuration.clone();
+        let room = invite.room.clone();
+        let manager_thread = std::thread::spawn(move ||
+            serve_new_peer_activation_once(&previous, &active, &state,
+                &room, listener, &|| false));
+        let peer_state = root.path().join("peer-state");
+        confirm_new_peer_activation_once(&draft, &joined.server_configuration,
+            &peer_state, address).unwrap();
+        manager_thread.join().unwrap().unwrap();
+        drop(Sender::open(&joined.server_configuration, &peer_state).unwrap());
     }
 
     #[test]
