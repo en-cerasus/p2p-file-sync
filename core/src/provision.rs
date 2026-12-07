@@ -290,12 +290,61 @@ pub fn join_readiness(configuration: &Path, state_root: &Path, room: &str)
 pub fn activate_ready_join_generation(
     configuration: &Path, state_root: &Path, room: &str,
 ) -> Result<PathBuf> {
+    if let Some(active) = recover_activated_join_generation(configuration, state_root, room)? {
+        return Ok(active);
+    }
     let readiness = join_readiness(configuration, state_root, room)?;
     if !readiness.ready { bail!("join generation is still waiting for peers"); }
     let staged = stage_join_generation(configuration, state_root, room)?;
     host::activate_verified_generation(configuration, &staged.configuration, state_root)
         .map_err(|error| anyhow::anyhow!("activate join generation: {error:?}"))?;
     Ok(staged.configuration)
+}
+
+/// Recover the outcome of an interrupted activation response without opening
+/// or creating a new active marker. The signed staged transition, receipt
+/// room and already-written active marker must all identify the same change.
+fn recover_activated_join_generation(configuration: &Path, state_root: &Path, room: &str)
+    -> Result<Option<PathBuf>>
+{
+    if room.len() != 32 || !room.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        bail!("invalid invitation room");
+    }
+    let current: serde_json::Value = serde_json::from_slice(&read_limited(configuration, 256 * 1024)?)?;
+    let share = current["share"].as_str().context("missing share ID")?;
+    let generation = current["generation"].as_u64().context("missing old generation")?
+        .checked_add(1).context("generation overflow")?;
+    let root = configuration.parent().context("missing manager directory")?;
+    let base = if root.file_name().is_some_and(|name| name.to_string_lossy().parse::<u64>().is_ok())
+        && root.parent().and_then(Path::file_name).is_some_and(|name| name == "generations") {
+        root.parent().and_then(Path::parent).context("missing share root")?
+    } else { root };
+    let staged = base.join("generations").join(generation.to_string());
+    let manifest_path = staged.join("stage-join.json");
+    if !manifest_path.is_file() { return Ok(None); }
+    let manifest: StagedJoinManifest = serde_json::from_slice(&read_limited(&manifest_path, 4096)?)?;
+    if manifest.room != room || manifest.generation != generation {
+        bail!("staged join differs from the requested invitation");
+    }
+    let transition = read_limited(&staged.join("migration/transition.bin"), 48 * 1024)?;
+    let mut expected = [0; 40];
+    expected[..8].copy_from_slice(&generation.to_be_bytes());
+    expected[8..].copy_from_slice(&crate::sha256(&transition));
+    let marker = state_root.join(share.to_ascii_lowercase()).join("active-generation");
+    let active = match read_limited(&marker, 40) {
+        Ok(active) => active,
+        Err(error) if error.downcast_ref::<io::Error>()
+            .is_some_and(|error| error.kind() == io::ErrorKind::NotFound) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if active != expected { return Ok(None); }
+    let next = staged.join("server.json");
+    host::verify_generation_bundle(configuration, &next,
+        &staged.join("authority-public.bin"), &staged.join("migration"))
+        .map_err(|error| anyhow::anyhow!("invalid activated join: {error:?}"))?;
+    drop(Sender::open(&next, state_root)
+        .map_err(|error| anyhow::anyhow!("could not reopen active join: {error:?}"))?);
+    Ok(Some(next))
 }
 
 /// Activation preflight. A changed old generation must never be replaced by
@@ -1301,6 +1350,8 @@ mod tests {
         drop(active);
         let next = activate_ready_join_generation(&manager.server_configuration,
             &state, &invite.room).unwrap();
+        assert_eq!(activate_ready_join_generation(&manager.server_configuration,
+            &state, &invite.room).unwrap(), next);
         drop(Sender::open(&next, &state).unwrap());
         assert!(Sender::open(&manager.server_configuration, &state).is_err());
     }
