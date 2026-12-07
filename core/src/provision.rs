@@ -172,6 +172,130 @@ pub struct StagedJoinGeneration {
     pub checkpoint_files: usize,
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+struct GenerationReceipt {
+    room: String,
+    generation: u64,
+    transition_digest: String,
+    configuration_digest: String,
+    peer: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct JoinReadiness {
+    pub generation: u64,
+    pub received: Vec<String>,
+    pub missing: Vec<String>,
+    pub ready: bool,
+}
+
+fn join_delivery_requirements(configuration: &Path, state_root: &Path, room: &str)
+    -> Result<(GenerationReceipt, Vec<String>)>
+{
+    let package = export_join_package(configuration, state_root, room)?;
+    let manifest: JoinPackageManifest = serde_json::from_slice(
+        &read_limited(&package.join("package.json"), 4096)?)?;
+    let roster = host::read_sender_roster(configuration)
+        .map_err(|error| anyhow::anyhow!("invalid active roster: {error:?}"))?;
+    let root = configuration.parent().context("missing manager share directory")?;
+    let metadata: serde_json::Value = serde_json::from_slice(&read_limited(&root.join("share.json"), 4096)?)?;
+    let manager = parse_hex::<32>(metadata["peer"].as_str().context("missing manager peer")?)?;
+    if !roster.membership().members.contains(&manager)
+        || roster.membership().members.contains(&parse_hex::<32>(&manifest.device)?)
+        || roster.membership().generation.checked_add(1) != Some(manifest.generation) {
+        bail!("join delivery does not add one new device");
+    }
+    let mut required: Vec<String> = roster.membership().members.iter()
+        .filter(|peer| **peer != manager).map(|peer| hex(peer)).collect();
+    required.push(manifest.device.clone());
+    required.sort();
+    let mut configuration_material = b"p2p-file-sync/join-delivery-config/v1\0".to_vec();
+    for (name, limit) in [("next-server.json", 256 * 1024),
+        ("registration.json", 16 * 1024), ("package.json", 4096)] {
+        let bytes = read_limited(&package.join(name), limit)?;
+        configuration_material.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+        configuration_material.extend_from_slice(&bytes);
+    }
+    let receipt = GenerationReceipt { room: room.to_owned(), generation: manifest.generation,
+        transition_digest: hex(&crate::sha256(&read_limited(
+            &package.join("migration/transition.bin"), 48 * 1024)?)),
+        configuration_digest: hex(&crate::sha256(&configuration_material)),
+        peer: String::new() };
+    Ok((receipt, required))
+}
+
+/// Record one verified delivery acknowledgement in the manager's private
+/// share directory. No generation switch or source mutation occurs here.
+pub fn record_join_delivery_receipt(
+    configuration: &Path, state_root: &Path, room: &str, peer: &str,
+) -> Result<()> {
+    let (mut receipt, required) = join_delivery_requirements(configuration, state_root, room)?;
+    if !required.iter().any(|member| member == peer) {
+        bail!("peer is not required for this generation delivery");
+    }
+    receipt.peer = peer.to_owned();
+    let root = configuration.parent().context("missing manager share directory")?;
+    let directory = root.join("join-receipts").join(room);
+    fs::create_dir_all(&directory)?;
+    let path = directory.join(format!("{peer}.json"));
+    let mut staged = tempfile::NamedTempFile::new_in(&directory)?;
+    staged.write_all(&serde_json::to_vec(&receipt)?)?;
+    staged.as_file().sync_all()?;
+    match staged.persist_noclobber(&path) {
+        Ok(_) => {
+            #[cfg(unix)]
+            fs::File::open(&directory)?.sync_all()?;
+        }
+        Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
+            let existing: GenerationReceipt = serde_json::from_slice(&read_limited(&path, 4096)?)?;
+            if existing != receipt { bail!("join receipt belongs to another generation"); }
+        }
+        Err(error) => return Err(error.error.into()),
+    }
+    Ok(())
+}
+
+/// Return the peers that still need a verified package receipt. A changed
+/// source checkpoint makes this fail instead of approving a stale transition.
+pub fn join_readiness(configuration: &Path, state_root: &Path, room: &str)
+    -> Result<JoinReadiness>
+{
+    let (template, required) = join_delivery_requirements(configuration, state_root, room)?;
+    let root = configuration.parent().context("missing manager share directory")?;
+    let mut received = Vec::new();
+    let mut missing = Vec::new();
+    for peer in required {
+        let path = root.join("join-receipts").join(room).join(format!("{peer}.json"));
+        match read_limited(&path, 4096) {
+            Ok(bytes) => {
+                let record: GenerationReceipt = serde_json::from_slice(&bytes)?;
+                if record != (GenerationReceipt { peer: peer.clone(), ..template.clone() }) {
+                    bail!("join receipt does not match the staged transition");
+                }
+                received.push(peer);
+            }
+            Err(error) if error.downcast_ref::<io::Error>()
+                .is_some_and(|io| io.kind() == io::ErrorKind::NotFound) => missing.push(peer),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(JoinReadiness { generation: template.generation,
+        ready: missing.is_empty(), received, missing })
+}
+
+/// Activate only after every old peer and the new device acknowledged the
+/// same verified package. The caller must stop all local sender sessions.
+pub fn activate_ready_join_generation(
+    configuration: &Path, state_root: &Path, room: &str,
+) -> Result<PathBuf> {
+    let readiness = join_readiness(configuration, state_root, room)?;
+    if !readiness.ready { bail!("join generation is still waiting for peers"); }
+    let staged = stage_join_generation(configuration, state_root, room)?;
+    host::activate_verified_generation(configuration, &staged.configuration, state_root)
+        .map_err(|error| anyhow::anyhow!("activate join generation: {error:?}"))?;
+    Ok(staged.configuration)
+}
+
 /// Activation preflight. A changed old generation must never be replaced by
 /// the earlier staged checkpoint, even when its signed bundle is internally
 /// valid. Opening the current sender may run its normal archive maintenance.
@@ -1026,7 +1150,7 @@ pub struct CreatedShare {
     pub bind: SocketAddr,
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
@@ -1127,6 +1251,56 @@ pub fn create_share(output: &Path, display_name: &str) -> Result<CreatedShare> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn join_activation_waits_for_matching_durable_receipts() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = create_share(&root.path().join("share"), "Windows").unwrap();
+        let state = root.path().join("state");
+        drop(Sender::open(&manager.server_configuration, &state).unwrap());
+        let invite = issue_invitation(&manager.server_configuration, Role::Reader,
+            600, DEFAULT_SIGNAL_URL).unwrap();
+        let draft = root.path().join("draft");
+        let joining = begin_join(&invite.key, "iPhone", &draft).unwrap();
+        prepare_registration(&manager.server_configuration,
+            &fs::read(draft.join("join-request.bin")).unwrap()).unwrap();
+        let before = join_readiness(&manager.server_configuration, &state, &invite.room).unwrap();
+        assert_eq!(before.missing, vec![joining.peer.clone()]);
+        assert!(!before.ready);
+        assert!(activate_ready_join_generation(&manager.server_configuration,
+            &state, &invite.room).is_err());
+        assert!(record_join_delivery_receipt(&manager.server_configuration,
+            &state, &invite.room, &manager.peer).is_err());
+        record_join_delivery_receipt(&manager.server_configuration,
+            &state, &invite.room, &joining.peer).unwrap();
+        record_join_delivery_receipt(&manager.server_configuration,
+            &state, &invite.room, &joining.peer).unwrap();
+        let package = export_join_package(&manager.server_configuration, &state,
+            &invite.room).unwrap();
+        let next_config = package.join("next-server.json");
+        let intact_config = fs::read(&next_config).unwrap();
+        let mut altered: serde_json::Value = serde_json::from_slice(&intact_config).unwrap();
+        altered["client_identities"][&joining.peer] = "00".repeat(32).into();
+        fs::write(&next_config, serde_json::to_vec(&altered).unwrap()).unwrap();
+        assert!(join_readiness(&manager.server_configuration, &state, &invite.room).is_err());
+        fs::write(&next_config, intact_config).unwrap();
+        let path = manager.server_configuration.parent().unwrap()
+            .join("join-receipts").join(&invite.room)
+            .join(format!("{}.json", joining.peer));
+        let intact = fs::read(&path).unwrap();
+        fs::write(&path, b"invalid receipt").unwrap();
+        assert!(join_readiness(&manager.server_configuration, &state, &invite.room).is_err());
+        fs::write(&path, intact).unwrap();
+        assert!(join_readiness(&manager.server_configuration, &state, &invite.room).unwrap().ready);
+        let active = Sender::open(&manager.server_configuration, &state).unwrap();
+        assert!(activate_ready_join_generation(&manager.server_configuration,
+            &state, &invite.room).is_err());
+        drop(active);
+        let next = activate_ready_join_generation(&manager.server_configuration,
+            &state, &invite.room).unwrap();
+        drop(Sender::open(&next, &state).unwrap());
+        assert!(Sender::open(&manager.server_configuration, &state).is_err());
+    }
 
     #[test]
     fn manager_signs_only_a_valid_device_csr() {
@@ -1308,6 +1482,12 @@ mod tests {
         let verified = verify_join_package(&second_draft, &second_package).unwrap();
         assert_eq!(verified.generation, 3);
         assert_eq!(verified.role, Role::Writer);
+        record_join_delivery_receipt(&first_stage.configuration, &state,
+            &second.room, &verified.device).unwrap();
+        assert_eq!(join_readiness(&first_stage.configuration, &state,
+            &second.room).unwrap().missing, vec![joined.peer.clone()]);
+        assert!(activate_ready_join_generation(&first_stage.configuration,
+            &state, &second.room).is_err());
         let existing = verify_existing_peer_transition(&joined.server_configuration,
             &joined_state, &second_package).unwrap();
         assert_eq!(existing.generation, 3);
@@ -1334,6 +1514,13 @@ mod tests {
             &staged_peer.server_configuration, &joined_state).unwrap();
         drop(Sender::open(&staged_peer.server_configuration, &joined_state).unwrap());
         assert!(Sender::open(&joined.server_configuration, &joined_state).is_err());
+        record_join_delivery_receipt(&first_stage.configuration, &state,
+            &second.room, &joined.peer).unwrap();
+        assert!(join_readiness(&first_stage.configuration, &state, &second.room).unwrap().ready);
+        let activated = activate_ready_join_generation(&first_stage.configuration,
+            &state, &second.room).unwrap();
+        assert_eq!(activated, second_stage.configuration);
+        drop(Sender::open(&activated, &state).unwrap());
         assert_eq!(fs::read(&source).unwrap(), b"song");
     }
 

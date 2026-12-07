@@ -580,7 +580,11 @@ pub fn serve_join_via_rtc_once(
     cancelled: &(dyn Fn() -> bool + Sync), status: &(dyn Fn(&str) + Sync),
 ) -> Result<()> {
     with_manager_bridge(share_signal_url(configuration)?, room.to_owned(), cancelled, status,
-        |listener, stop| serve_once_with_cancel(configuration, state_root, room, listener, stop))
+        |listener, stop| serve_once_with_cancel(configuration, state_root, room, listener, stop))?;
+    let root = configuration.parent().context("missing manager share directory")?;
+    let prepared: provision::PreparedRegistration = serde_json::from_slice(&fs::read(
+        root.join("invitations").join(format!("{room}.prepared.json")))?)?;
+    provision::record_join_delivery_receipt(configuration, state_root, room, &prepared.device)
 }
 
 pub fn fetch_join_via_rtc(
@@ -602,7 +606,9 @@ pub fn serve_existing_peer_via_rtc_once(
         roster.membership().generation, peer);
     with_manager_bridge(share_signal_url(configuration)?, room, cancelled, status,
         |listener, stop| serve_existing_peer_once_with_cancel(
-            configuration, state_root, join_room, peer, listener, stop))
+            configuration, state_root, join_room, peer, listener, stop))?;
+    provision::record_join_delivery_receipt(configuration, state_root, join_room,
+        &provision::hex(&peer))
 }
 
 pub fn fetch_existing_peer_via_rtc(
@@ -654,8 +660,10 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let manager_stop = stop.clone();
         let manager_room = invite.room.clone();
+        let manager_config = manager.server_configuration.clone();
+        let manager_state = state.clone();
         let manager_thread = std::thread::spawn(move ||
-            serve_join_via_rtc_once(&manager.server_configuration, &state, &manager_room,
+            serve_join_via_rtc_once(&manager_config, &manager_state, &manager_room,
                 &|| manager_stop.load(Ordering::Relaxed), &|_| {}));
         let received = fetch_join_via_rtc(&draft, &root.path().join("received"),
             &|| stop.load(Ordering::Relaxed), &|_| {});
@@ -664,6 +672,8 @@ mod tests {
         let package = received.unwrap();
         served.unwrap();
         assert_eq!(provision::verify_join_package(&draft, &package).unwrap().generation, 2);
+        assert!(provision::join_readiness(&manager.server_configuration,
+            &state, &invite.room).unwrap().ready);
     }
 
     #[test]
@@ -697,10 +707,12 @@ mod tests {
             &fs::read(second_draft.join("join-request.bin")).unwrap()).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let manager_stop = stop.clone();
-        let manager_room = second.room;
+        let manager_room = second.room.clone();
+        let manager_config = first_stage.configuration.clone();
+        let delivery_state = manager_state.clone();
         let peer = provision::parse_hex::<32>(&joined.peer).unwrap();
         let manager_thread = std::thread::spawn(move ||
-            serve_existing_peer_via_rtc_once(&first_stage.configuration, &manager_state,
+            serve_existing_peer_via_rtc_once(&manager_config, &delivery_state,
                 &manager_room, peer, &|| manager_stop.load(Ordering::Relaxed), &|_| {}));
         let staged = fetch_existing_peer_via_rtc(&joined.server_configuration, &peer_state,
             &root.path().join("received"), &|| stop.load(Ordering::Relaxed), &|_| {});
@@ -709,6 +721,10 @@ mod tests {
         let staged = staged.unwrap();
         served.unwrap();
         assert_eq!(staged.generation, 3);
+        let readiness = provision::join_readiness(&first_stage.configuration,
+            &manager_state, &second.room).unwrap();
+        assert!(!readiness.ready);
+        assert!(readiness.received.contains(&joined.peer));
         host::activate_verified_generation(&joined.server_configuration,
             &staged.server_configuration, &peer_state).unwrap();
         drop(Sender::open(&staged.server_configuration, &peer_state).unwrap());
