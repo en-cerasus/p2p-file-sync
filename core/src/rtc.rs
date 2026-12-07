@@ -43,6 +43,14 @@ pub struct BridgeConfig {
 }
 
 impl BridgeConfig {
+    /// Build the ordinary STUN-only route for an authenticated bootstrap.
+    /// TURN remains disabled until explicitly configured elsewhere.
+    pub fn direct(signal_url: String, room: String, local_tcp: SocketAddr, mode: BridgeMode) -> Self {
+        Self { signal_url, room, local_tcp, mode, turn_username: None,
+            turn_password: None, relay_byte_limit: None,
+            test_turn_url: None, test_relay_only: false }
+    }
+
     fn validate(&self) -> Result<()> {
         let local_test = self.signal_url.starts_with("ws://127.0.0.1:")
             || self.signal_url.starts_with("ws://localhost:");
@@ -207,6 +215,11 @@ pub fn run(configuration: &Path, cancelled: &dyn Fn() -> bool,
     let bytes = fs::read(configuration)?;
     if bytes.len() > 4096 { bail!("WebRTC configuration too large"); }
     let config: BridgeConfig = serde_json::from_slice(&bytes)?;
+    run_config(&config, cancelled, status)
+}
+
+pub fn run_config(config: &BridgeConfig, cancelled: &dyn Fn() -> bool,
+    status: &dyn Fn(&str)) -> Result<()> {
     config.validate()?;
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let mut relay_bytes_total = 0u64;

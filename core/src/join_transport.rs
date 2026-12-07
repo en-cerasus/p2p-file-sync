@@ -6,8 +6,8 @@ use std::{
     io::{self, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
-    sync::Arc,
-    time::Duration,
+    sync::{atomic::{AtomicBool, Ordering}, Arc},
+    time::{Duration, Instant},
 };
 
 use anyhow::{bail, Context, Result};
@@ -21,7 +21,7 @@ use rustls::{
     ServerConnection, SignatureScheme, StreamOwned,
 };
 
-use crate::{host, provision::{self, StartedJoin}};
+use crate::{host, provision::{self, StartedJoin}, rtc::{self, BridgeConfig, BridgeMode}};
 
 const ALPN: &[u8] = b"p2p-file-sync/join/1";
 const MAGIC: &[u8; 16] = b"P2PSYNC-JOIN-1\0\0";
@@ -280,10 +280,33 @@ pub fn serve_once(
     room: &str,
     listener: TcpListener,
 ) -> Result<()> {
+    serve_once_with_cancel(configuration, state_root, room, listener, &|| false)
+}
+
+fn accept_until_cancelled(listener: &TcpListener, cancelled: &dyn Fn() -> bool) -> Result<TcpStream> {
+    listener.set_nonblocking(true)?;
+    let deadline = Instant::now() + Duration::from_secs(10 * 60);
+    loop {
+        if cancelled() { bail!("join delivery cancelled"); }
+        match listener.accept() {
+            Ok((tcp, _)) => { tcp.set_nonblocking(false)?; return Ok(tcp); }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline { bail!("join delivery timed out"); }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+pub fn serve_once_with_cancel(
+    configuration: &Path, state_root: &Path, room: &str,
+    listener: TcpListener, cancelled: &dyn Fn() -> bool,
+) -> Result<()> {
     if !listener.local_addr()?.ip().is_loopback() {
         bail!("join registrar must bind loopback");
     }
-    let (tcp, _) = listener.accept()?;
+    let tcp = accept_until_cancelled(&listener, cancelled)?;
     tcp.set_read_timeout(Some(Duration::from_secs(60)))?;
     tcp.set_write_timeout(Some(Duration::from_secs(60)))?;
     let mut stream = secure_stream_server(tcp, configuration)?;
@@ -400,6 +423,15 @@ pub fn serve_existing_peer_once(
     configuration: &Path, state_root: &Path, join_room: &str,
     expected_peer: [u8; 32], listener: TcpListener,
 ) -> Result<()> {
+    serve_existing_peer_once_with_cancel(configuration, state_root, join_room,
+        expected_peer, listener, &|| false)
+}
+
+pub fn serve_existing_peer_once_with_cancel(
+    configuration: &Path, state_root: &Path, join_room: &str,
+    expected_peer: [u8; 32], listener: TcpListener,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<()> {
     if !listener.local_addr()?.ip().is_loopback() { bail!("delivery listener must bind loopback"); }
     let roster = host::read_sender_roster(configuration)
         .map_err(|error| anyhow::anyhow!("invalid manager roster: {error:?}"))?;
@@ -410,7 +442,7 @@ pub fn serve_existing_peer_once(
     if SigningKey::from_bytes(&manager_seed).verifying_key().to_bytes() == expected_peer {
         bail!("cannot deliver to the local manager");
     }
-    let (tcp, _) = listener.accept()?;
+    let tcp = accept_until_cancelled(&listener, cancelled)?;
     tcp.set_read_timeout(Some(Duration::from_secs(60)))?;
     tcp.set_write_timeout(Some(Duration::from_secs(60)))?;
     let mut stream = secure_stream_server(tcp, configuration)?;
@@ -475,10 +507,212 @@ pub fn fetch_existing_peer_generation(
     Ok(staged)
 }
 
+fn share_signal_url(configuration: &Path) -> Result<String> {
+    let root = configuration.parent().context("missing share directory")?;
+    let bytes = fs::read(root.join("rtc.json"))?;
+    if bytes.len() > 4096 { bail!("WebRTC configuration too large"); }
+    let rtc: serde_json::Value = serde_json::from_slice(&bytes)?;
+    Ok(rtc["signal_url"].as_str().context("missing signaling URL")?.to_owned())
+}
+
+fn with_manager_bridge<T>(
+    signal_url: String, room: String, cancelled: &(dyn Fn() -> bool + Sync),
+    status: &(dyn Fn(&str) + Sync),
+    serve: impl FnOnce(TcpListener, &dyn Fn() -> bool) -> Result<T>,
+) -> Result<T> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let config = BridgeConfig::direct(signal_url, room, listener.local_addr()?, BridgeMode::Connect);
+    let stop = AtomicBool::new(false);
+    let finished = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let bridge = scope.spawn(|| {
+            let outcome = rtc::run_config(&config,
+                &|| stop.load(Ordering::Relaxed) || cancelled(), status);
+            finished.store(true, Ordering::Relaxed);
+            outcome
+        });
+        let outcome = serve(listener, &|| cancelled() || finished.load(Ordering::Relaxed));
+        stop.store(true, Ordering::Relaxed);
+        let bridge_result = bridge.join().map_err(|_| anyhow::anyhow!("WebRTC bridge panicked"))?;
+        bridge_result?;
+        outcome
+    })
+}
+
+fn with_client_bridge<T>(
+    signal_url: String, room: String, cancelled: &(dyn Fn() -> bool + Sync),
+    status: &(dyn Fn(&str) + Sync),
+    fetch: impl FnOnce(SocketAddr) -> Result<T>,
+) -> Result<T> {
+    let reservation = TcpListener::bind("127.0.0.1:0")?;
+    let address = reservation.local_addr()?;
+    drop(reservation);
+    let config = BridgeConfig::direct(signal_url, room, address, BridgeMode::Listen);
+    let stop = AtomicBool::new(false);
+    let ready = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let bridge = scope.spawn(|| rtc::run_config(&config,
+            &|| stop.load(Ordering::Relaxed) || cancelled(),
+            &|phase| {
+                status(phase);
+                if phase == "ready" { ready.store(true, Ordering::Relaxed); }
+            }));
+        let deadline = Instant::now() + Duration::from_secs(2 * 60);
+        let outcome = loop {
+            if cancelled() { break Err(anyhow::anyhow!("join delivery cancelled")); }
+            if bridge.is_finished() { break Err(anyhow::anyhow!("WebRTC bridge ended before connection")); }
+            if Instant::now() >= deadline { break Err(anyhow::anyhow!("WebRTC connection timed out")); }
+            if ready.load(Ordering::Relaxed) { break fetch(address); }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        stop.store(true, Ordering::Relaxed);
+        let bridge_result = bridge.join().map_err(|_| anyhow::anyhow!("WebRTC bridge panicked"))?;
+        bridge_result?;
+        outcome
+    })
+}
+
+/// Run a manager's invitation room through the existing STUN-only bridge.
+/// The caller can stop waiting with `cancelled`; a verified package receipt is
+/// required before this returns success.
+pub fn serve_join_via_rtc_once(
+    configuration: &Path, state_root: &Path, room: &str,
+    cancelled: &(dyn Fn() -> bool + Sync), status: &(dyn Fn(&str) + Sync),
+) -> Result<()> {
+    with_manager_bridge(share_signal_url(configuration)?, room.to_owned(), cancelled, status,
+        |listener, stop| serve_once_with_cancel(configuration, state_root, room, listener, stop))
+}
+
+pub fn fetch_join_via_rtc(
+    draft: &Path, output: &Path,
+    cancelled: &(dyn Fn() -> bool + Sync), status: &(dyn Fn(&str) + Sync),
+) -> Result<PathBuf> {
+    let started: StartedJoin = serde_json::from_slice(&fs::read(draft.join("join.json"))?)?;
+    with_client_bridge(started.signal_url, started.room, cancelled, status,
+        |address| fetch_package(draft, address, output))
+}
+
+pub fn serve_existing_peer_via_rtc_once(
+    configuration: &Path, state_root: &Path, join_room: &str, peer: [u8; 32],
+    cancelled: &(dyn Fn() -> bool + Sync), status: &(dyn Fn(&str) + Sync),
+) -> Result<()> {
+    let roster = host::read_sender_roster(configuration)
+        .map_err(|error| anyhow::anyhow!("invalid manager roster: {error:?}"))?;
+    let room = existing_peer_delivery_room(roster.membership().share,
+        roster.membership().generation, peer);
+    with_manager_bridge(share_signal_url(configuration)?, room, cancelled, status,
+        |listener, stop| serve_existing_peer_once_with_cancel(
+            configuration, state_root, join_room, peer, listener, stop))
+}
+
+pub fn fetch_existing_peer_via_rtc(
+    configuration: &Path, state_root: &Path, output: &Path,
+    cancelled: &(dyn Fn() -> bool + Sync), status: &(dyn Fn(&str) + Sync),
+) -> Result<provision::StagedExistingPeerTransition> {
+    let roster = host::read_sender_roster(configuration)
+        .map_err(|error| anyhow::anyhow!("invalid existing peer roster: {error:?}"))?;
+    let root = configuration.parent().context("missing peer share directory")?;
+    let seed: [u8; 32] = fs::read(root.join("event-key.bin"))?.try_into()
+        .map_err(|_| anyhow::anyhow!("invalid existing peer key"))?;
+    let peer = SigningKey::from_bytes(&seed).verifying_key().to_bytes();
+    let room = existing_peer_delivery_room(roster.membership().share,
+        roster.membership().generation, peer);
+    with_client_bridge(share_signal_url(configuration)?, room, cancelled, status,
+        |address| fetch_existing_peer_generation(configuration, state_root, address, output))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{auth::Role, host::Sender};
+
+    #[test]
+    fn cancelled_join_bridge_returns_without_waiting_for_a_remote_peer() {
+        let start = Instant::now();
+        assert!(with_client_bridge(provision::DEFAULT_SIGNAL_URL.to_owned(),
+            "0".repeat(32), &|| true, &|_| {}, |_| -> Result<()> {
+                panic!("cancelled join must not fetch a package")
+            }).is_err());
+        assert!(with_manager_bridge(provision::DEFAULT_SIGNAL_URL.to_owned(),
+            "1".repeat(32), &|| true, &|_| {}, |listener, stop| {
+                accept_until_cancelled(&listener, stop).map(|_| ())
+            }).is_err());
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    #[ignore = "requires live Cloudflare signaling and WebRTC"]
+    fn live_join_uses_the_existing_webrtc_bridge() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = provision::create_share(&root.path().join("manager"), "Windows").unwrap();
+        let state = root.path().join("manager-state");
+        drop(Sender::open(&manager.server_configuration, &state).unwrap());
+        let invite = provision::issue_invitation(&manager.server_configuration, Role::Reader,
+            600, provision::DEFAULT_SIGNAL_URL).unwrap();
+        let draft = root.path().join("draft");
+        provision::begin_join(&invite.key, "iPhone", &draft).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let manager_stop = stop.clone();
+        let manager_room = invite.room.clone();
+        let manager_thread = std::thread::spawn(move ||
+            serve_join_via_rtc_once(&manager.server_configuration, &state, &manager_room,
+                &|| manager_stop.load(Ordering::Relaxed), &|_| {}));
+        let received = fetch_join_via_rtc(&draft, &root.path().join("received"),
+            &|| stop.load(Ordering::Relaxed), &|_| {});
+        stop.store(true, Ordering::Relaxed);
+        let served = manager_thread.join().unwrap();
+        let package = received.unwrap();
+        served.unwrap();
+        assert_eq!(provision::verify_join_package(&draft, &package).unwrap().generation, 2);
+    }
+
+    #[test]
+    #[ignore = "requires live Cloudflare signaling and WebRTC"]
+    fn live_existing_peer_delivery_uses_the_webrtc_bridge() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = provision::create_share(&root.path().join("manager"), "Windows").unwrap();
+        let manager_state = root.path().join("manager-state");
+        drop(Sender::open(&manager.server_configuration, &manager_state).unwrap());
+        let first = provision::issue_invitation(&manager.server_configuration, Role::Reader,
+            600, provision::DEFAULT_SIGNAL_URL).unwrap();
+        let draft = root.path().join("first-draft");
+        provision::begin_join(&first.key, "existing peer", &draft).unwrap();
+        provision::prepare_registration(&manager.server_configuration,
+            &fs::read(draft.join("join-request.bin")).unwrap()).unwrap();
+        let first_package = provision::export_join_package(&manager.server_configuration,
+            &manager_state, &first.room).unwrap();
+        let joined = provision::accept_join_package(&draft, &first_package,
+            &root.path().join("joined")).unwrap();
+        let first_stage = provision::stage_join_generation(&manager.server_configuration,
+            &manager_state, &first.room).unwrap();
+        host::activate_verified_generation(&manager.server_configuration,
+            &first_stage.configuration, &manager_state).unwrap();
+        let peer_state = root.path().join("peer-state");
+        drop(Sender::open(&joined.server_configuration, &peer_state).unwrap());
+        let second = provision::issue_invitation(&first_stage.configuration, Role::Writer,
+            600, provision::DEFAULT_SIGNAL_URL).unwrap();
+        let second_draft = root.path().join("second-draft");
+        provision::begin_join(&second.key, "new peer", &second_draft).unwrap();
+        provision::prepare_registration(&first_stage.configuration,
+            &fs::read(second_draft.join("join-request.bin")).unwrap()).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let manager_stop = stop.clone();
+        let manager_room = second.room;
+        let peer = provision::parse_hex::<32>(&joined.peer).unwrap();
+        let manager_thread = std::thread::spawn(move ||
+            serve_existing_peer_via_rtc_once(&first_stage.configuration, &manager_state,
+                &manager_room, peer, &|| manager_stop.load(Ordering::Relaxed), &|_| {}));
+        let staged = fetch_existing_peer_via_rtc(&joined.server_configuration, &peer_state,
+            &root.path().join("received"), &|| stop.load(Ordering::Relaxed), &|_| {});
+        stop.store(true, Ordering::Relaxed);
+        let served = manager_thread.join().unwrap();
+        let staged = staged.unwrap();
+        served.unwrap();
+        assert_eq!(staged.generation, 3);
+        host::activate_verified_generation(&joined.server_configuration,
+            &staged.server_configuration, &peer_state).unwrap();
+        drop(Sender::open(&staged.server_configuration, &peer_state).unwrap());
+    }
 
     #[test]
     fn existing_peer_receives_and_stages_next_generation_over_pinned_tls() {
