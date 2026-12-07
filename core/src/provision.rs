@@ -172,6 +172,48 @@ pub struct StagedJoinGeneration {
     pub checkpoint_files: usize,
 }
 
+/// Activation preflight. A changed old generation must never be replaced by
+/// the earlier staged checkpoint, even when its signed bundle is internally
+/// valid. Opening the current sender may run its normal archive maintenance.
+pub fn staged_join_is_current(configuration: &Path, state_root: &Path, room: &str) -> Result<bool> {
+    if room.len() != 32 || !room.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        bail!("invalid invitation room");
+    }
+    let root = configuration.parent().context("server configuration has no parent")?;
+    let current: serde_json::Value = serde_json::from_slice(&read_limited(configuration, 256 * 1024)?)?;
+    let next_generation = current["generation"].as_u64().context("invalid share generation")?
+        .checked_add(1).context("generation overflow")?;
+    let base = if root.file_name().is_some_and(|name| name.to_string_lossy().parse::<u64>().is_ok())
+        && root.parent().and_then(Path::file_name).is_some_and(|name| name == "generations") {
+        root.parent().and_then(Path::parent).context("missing share root")?
+    } else { root };
+    let staged = base.join("generations").join(next_generation.to_string());
+    let manifest: StagedJoinManifest = serde_json::from_slice(
+        &read_limited(&staged.join("stage-join.json"), 4096)?)?;
+    if manifest.room != room || manifest.generation != next_generation {
+        bail!("wrong staged invitation room or generation");
+    }
+    let metadata: serde_json::Value = serde_json::from_slice(
+        &read_limited(&root.join("share.json"), 4096)?)?;
+    let authority = parse_hex::<32>(metadata["authority"].as_str().context("missing authority")?)?;
+    let prepared: PreparedRegistration = serde_json::from_slice(&read_limited(
+        &root.join("invitations").join(format!("{room}.prepared.json")), 16 * 1024)?)?;
+    if read_limited(&staged.join("previous-server.json"), 256 * 1024)?
+            != read_limited(configuration, 256 * 1024)?
+        || read_limited(&staged.join("authority-public.bin"), 32)? != authority
+        || manifest.device != prepared.device || manifest.request_digest != prepared.request_digest {
+        bail!("staged join does not match active share and registration");
+    }
+    host::verify_generation_bundle(&staged.join("previous-server.json"),
+        &staged.join("server.json"), &staged.join("authority-public.bin"),
+        &staged.join("migration"))
+        .map_err(|error| anyhow::anyhow!("invalid staged join generation: {error:?}"))?;
+    let mut sender = Sender::open(configuration, state_root)
+        .map_err(|error| anyhow::anyhow!("open current generation: {error:?}"))?;
+    sender.staged_generation_is_current(&staged.join("migration").join("checkpoint.bin"))
+        .map_err(|error| anyhow::anyhow!("compare current generation: {error:?}"))
+}
+
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct JoinPackageManifest {
     pub share: String,
@@ -408,6 +450,9 @@ pub fn export_join_package(configuration: &Path, state_root: &Path, room: &str)
     -> Result<PathBuf>
 {
     let staged = stage_join_generation(configuration, state_root, room)?;
+    if !staged_join_is_current(configuration, state_root, room)? {
+        bail!("share changed after the join checkpoint was staged");
+    }
     let current_root = configuration.parent().context("server configuration has no parent")?;
     let next_root = staged.configuration.parent().context("staged configuration has no parent")?;
     let package_root = current_root.join("join-packages");
@@ -939,6 +984,7 @@ mod tests {
         drop(sender);
         let staged = stage_join_generation(&share.server_configuration, &state, &issued.room).unwrap();
         assert_eq!(staged.generation, 2);
+        assert!(staged_join_is_current(&share.server_configuration, &state, &issued.room).unwrap());
         assert_eq!(staged.device, expected_device);
         assert_eq!(staged.checkpoint_files, 1);
         assert_eq!(fs::read(&share.server_configuration).unwrap(), original_config);
@@ -963,6 +1009,36 @@ mod tests {
             hex(&crate::sha256(&fs::read(package.join("manager-certificate.der")).unwrap())));
         Sender::open(&share.server_configuration, &state).unwrap();
         Sender::open(&staged.configuration, &state).unwrap();
+    }
+
+    #[test]
+    fn changed_source_generation_blocks_staged_join_activation() {
+        let root = tempfile::tempdir().unwrap();
+        let share = create_share(&root.path().join("share"), "Windows").unwrap();
+        let issued = issue_invitation(&share.server_configuration, Role::Reader, 600,
+            DEFAULT_SIGNAL_URL).unwrap();
+        let draft = root.path().join("draft");
+        begin_join(&issued.key, "iPhone", &draft).unwrap();
+        prepare_registration(&share.server_configuration,
+            &fs::read(draft.join("join-request.bin")).unwrap()).unwrap();
+        let state = root.path().join("state");
+        let source = root.path().join("first.tja");
+        fs::write(&source, b"first").unwrap();
+        let mut sender = Sender::open(&share.server_configuration, &state).unwrap();
+        sender.publish(&source).unwrap();
+        drop(sender);
+        stage_join_generation(&share.server_configuration, &state, &issued.room).unwrap();
+        assert!(staged_join_is_current(&share.server_configuration, &state, &issued.room).unwrap());
+        let next = root.path().join("second.tja");
+        fs::write(&next, b"second").unwrap();
+        let mut sender = Sender::open(&share.server_configuration, &state).unwrap();
+        sender.publish(&next).unwrap();
+        drop(sender);
+        assert!(!staged_join_is_current(&share.server_configuration, &state, &issued.room).unwrap());
+        assert!(export_join_package(&share.server_configuration, &state, &issued.room).is_err());
+        assert_eq!(fs::read(&source).unwrap(), b"first");
+        assert_eq!(fs::read(&next).unwrap(), b"second");
+        Sender::open(&share.server_configuration, &state).unwrap();
     }
 
     #[test]

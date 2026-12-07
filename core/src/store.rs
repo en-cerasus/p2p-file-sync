@@ -721,6 +721,12 @@ impl Store {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         self.index.refresh(&tx, &self.membership)?;
+        let pending: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM file_intent)", [], |row| row.get(0),
+        )?;
+        if pending {
+            return Err(StoreError::PendingFileOperations);
+        }
         let replica = &self.index.replica;
         let mut events: Vec<_> = self
             .index

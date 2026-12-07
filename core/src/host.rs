@@ -2397,6 +2397,20 @@ impl Sender {
         Ok(count)
     }
 
+    /// Ensure a staged transition still describes this complete old-generation
+    /// state. The caller must stop old-generation services before using this
+    /// as an activation gate; checking alone does not freeze future writes.
+    pub fn staged_generation_is_current(&mut self, checkpoint_path: &Path) -> Result<bool, HostError> {
+        let _lock = self.lock_state()?;
+        let bytes = read_bounded(checkpoint_path, MAX_CHECKPOINT_BYTES)?;
+        let (expected, trailing) = postcard::take_from_bytes::<GenerationCheckpoint>(&bytes)
+            .map_err(|_| HostError::Configuration)?;
+        if !trailing.is_empty() { return Err(HostError::Configuration); }
+        let current = self.store.generation_checkpoint(std::time::SystemTime::now())
+            .map_err(HostError::Store)?;
+        Ok(current == expected)
+    }
+
     pub fn serve(&mut self, socket: TcpStream) -> Result<(), HostError> {
         self.check_generation()?;
         // Another handle may have published while this listener was idle.
