@@ -234,6 +234,220 @@ pub struct VerifiedJoinPackage {
     pub checkpoint_files: usize,
 }
 
+/// Verify that an already registered peer can move to the manager's staged
+/// join generation. Opening the current sender may perform normal maintenance,
+/// but this never activates the proposed generation.
+#[derive(Debug, Serialize)]
+pub struct VerifiedExistingPeerTransition {
+    pub generation: u64,
+    pub new_peer: String,
+    pub role: Role,
+    pub checkpoint_files: usize,
+}
+
+pub fn verify_existing_peer_transition(
+    configuration: &Path, state_root: &Path, package: &Path,
+) -> Result<VerifiedExistingPeerTransition> {
+    let root = configuration.parent().context("missing peer share directory")?;
+    let current: serde_json::Value = serde_json::from_slice(&read_limited(configuration, 256 * 1024)?)?;
+    let direct: serde_json::Value = serde_json::from_slice(&read_limited(&root.join("direct.json"), 256 * 1024)?)?;
+    let rtc: serde_json::Value = serde_json::from_slice(&read_limited(&root.join("rtc.json"), 4096)?)?;
+    let metadata: serde_json::Value = serde_json::from_slice(&read_limited(&root.join("share.json"), 4096)?)?;
+    let manifest: JoinPackageManifest = serde_json::from_slice(&read_limited(&package.join("package.json"), 4096)?)?;
+    let next: serde_json::Value = serde_json::from_slice(&read_limited(&package.join("next-server.json"), 256 * 1024)?)?;
+    let prepared: PreparedRegistration = serde_json::from_slice(&read_limited(&package.join("registration.json"), 16 * 1024)?)?;
+    let own = metadata["peer"].as_str().context("missing local peer")?;
+    let manager = direct["event_peer"].as_str().context("missing trusted manager")?;
+    let manager_pin = direct["server_pin"].as_str().context("missing trusted manager pin")?;
+    let share = current["share"].as_str().context("missing share")?;
+    let generation = current["generation"].as_u64().context("missing generation")?;
+    let next_generation = generation.checked_add(1).context("generation overflow")?;
+    let authority = parse_hex::<32>(metadata["authority"].as_str().context("missing authority")?)?;
+    let own_seed: [u8; 32] = read_limited(&root.join("event-key.bin"), 32)?
+        .try_into().map_err(|_| anyhow::anyhow!("invalid local event key"))?;
+    if own == manager || manifest.share != share || manifest.generation != next_generation
+        || manifest.manager_peer != manager || manifest.manager_certificate_pin != manager_pin
+        || next["share"] != share || next["generation"] != next_generation
+        || direct["share"] != share || direct["generation"] != generation
+        || rtc["signal_url"] != manifest.signal_url || rtc["room"] != manifest.sync_room
+        || metadata["share"] != share || prepared.device != manifest.device
+        || SigningKey::from_bytes(&own_seed).verifying_key().to_bytes() != parse_hex::<32>(own)?
+        || crate::sha256(&read_limited(&root.join("certificate.der"), 64 * 1024)?)
+            != parse_hex::<32>(metadata["certificate_pin"].as_str()
+                .context("missing local certificate pin")?)?
+        || read_limited(&package.join("authority-public.bin"), 32)?.as_slice() != authority
+        || crate::sha256(&read_limited(&package.join("manager-certificate.der"), 64 * 1024)?)
+            != parse_hex::<32>(manager_pin)?
+        || read_limited(&package.join("ca.der"), 64 * 1024)?
+            != read_limited(&root.join("ca.der"), 64 * 1024)?
+    { bail!("join transition differs from trusted peer settings"); }
+    let old_members = current["members"].as_object().context("invalid old roster")?;
+    let new_members = next["members"].as_object().context("invalid next roster")?;
+    let old_identities = current["client_identities"].as_object().context("missing peer identities")?;
+    let new_identities = next["client_identities"].as_object().context("missing next identities")?;
+    let pins = next["client_pins"].as_array().context("missing next certificate pins")?;
+    let pin_set: std::collections::BTreeSet<_> = pins.iter().filter_map(|pin| pin.as_str()).collect();
+    if old_members.len() + 1 != new_members.len() || new_identities.len() + 1 != new_members.len()
+        || pin_set.len() != pins.len() || pin_set.len() != new_identities.len()
+        || new_identities.values().any(|pin| !pin.as_str().is_some_and(|pin| pin_set.contains(pin)))
+        || old_members.get(own).is_none() || old_members.contains_key(&prepared.device)
+        || new_identities.get(&prepared.device).and_then(|pin| pin.as_str())
+            != Some(prepared.certificate_pin.as_str())
+        || new_identities.contains_key(manager)
+    { bail!("join transition changes existing membership"); }
+    for (peer, role) in old_members {
+        if new_members.get(peer) != Some(role) { bail!("join transition changes an existing role"); }
+        if peer == manager { continue; }
+        let old_pin = if peer == own { metadata["certificate_pin"].as_str() }
+            else { old_identities.get(peer).and_then(|pin| pin.as_str()) };
+        if old_pin.is_none() || new_identities.get(peer).and_then(|pin| pin.as_str()) != old_pin {
+            bail!("join transition changes an existing certificate pin");
+        }
+    }
+    if old_identities.get(manager).and_then(|pin| pin.as_str()) != Some(manager_pin)
+        || direct["members"] != current["members"] {
+        bail!("local manager binding is inconsistent");
+    }
+    let role = match new_members.get(&prepared.device).and_then(|value| value.as_str()) {
+        Some("reader") => Role::Reader,
+        Some("writer") => Role::Writer,
+        _ => bail!("missing admitted role"),
+    };
+    let admission = Admission::verify(&URL_SAFE_NO_PAD.decode(&prepared.admission_wire)?,
+        authority, parse_hex::<16>(share)?, next_generation,
+        parse_hex::<32>(&prepared.device)?, parse_hex::<32>(&prepared.certificate_pin)?,
+        u64::try_from(OffsetDateTime::now_utc().unix_timestamp())?)
+        .map_err(|error| anyhow::anyhow!("invalid admission: {error:?}"))?;
+    if admission.invitation.role != role || admission.invitation.manager_peer != parse_hex::<32>(manager)?
+        || admission.invitation.manager_certificate_pin != parse_hex::<32>(manager_pin)?
+        || admission.invitation.signal_url != manifest.signal_url {
+        bail!("admission differs from new member");
+    }
+    let count = host::verify_generation_bundle(configuration, &package.join("next-server.json"),
+        &package.join("authority-public.bin"), &package.join("migration"))
+        .map_err(|error| anyhow::anyhow!("invalid signed migration: {error:?}"))?;
+    let mut sender = Sender::open(configuration, state_root)
+        .map_err(|error| anyhow::anyhow!("open current peer: {error:?}"))?;
+    if !sender.staged_generation_is_current(&package.join("migration/checkpoint.bin"))
+        .map_err(|error| anyhow::anyhow!("compare current peer: {error:?}"))? {
+        bail!("peer changed after the join checkpoint was staged");
+    }
+    Ok(VerifiedExistingPeerTransition { generation: next_generation,
+        new_peer: prepared.device, role, checkpoint_files: count })
+}
+
+#[derive(Debug, Serialize)]
+pub struct StagedExistingPeerTransition {
+    pub server_configuration: PathBuf,
+    pub direct_configuration: PathBuf,
+    pub generation: u64,
+}
+
+/// Build an existing peer's own next-generation settings from a verified
+/// manager package. Private device keys and the current configuration stay in
+/// place; activation requires a separate coordinated switch.
+pub fn stage_existing_peer_transition(
+    configuration: &Path, state_root: &Path, package: &Path,
+) -> Result<StagedExistingPeerTransition> {
+    let manager_bytes = read_limited(&package.join("next-server.json"), 256 * 1024)?;
+    let verified = verify_existing_peer_transition(configuration, state_root, package)?;
+    if read_limited(&package.join("next-server.json"), 256 * 1024)? != manager_bytes {
+        bail!("join package changed during verification");
+    }
+    let current_root = configuration.parent().context("missing peer share directory")?;
+    let base = if current_root.file_name().is_some_and(|name| name.to_string_lossy().parse::<u64>().is_ok())
+        && current_root.parent().and_then(Path::file_name).is_some_and(|name| name == "generations") {
+        current_root.parent().and_then(Path::parent).context("missing peer share root")?
+    } else { current_root };
+    let generations = base.join("generations");
+    fs::create_dir_all(&generations)?;
+    let lock = OpenOptions::new().read(true).write(true).create(true)
+        .truncate(false).open(base.join(".generation-stage.lock"))?;
+    lock.lock()?;
+    let output = generations.join(verified.generation.to_string());
+    let old_bytes = read_limited(configuration, 256 * 1024)?;
+    let mut server: serde_json::Value = serde_json::from_slice(&old_bytes)?;
+    let mut direct: serde_json::Value = serde_json::from_slice(&read_limited(&current_root.join("direct.json"), 256 * 1024)?)?;
+    let metadata: serde_json::Value = serde_json::from_slice(&read_limited(&current_root.join("share.json"), 4096)?)?;
+    let manager: serde_json::Value = serde_json::from_slice(&manager_bytes)?;
+    let own = metadata["peer"].as_str().context("missing local peer")?;
+    let manager_peer = direct["event_peer"].as_str().context("missing manager peer")?;
+    let manager_pin = direct["server_pin"].as_str().context("missing manager pin")?;
+    let mut identities = manager["client_identities"].as_object()
+        .context("missing next identities")?.clone();
+    identities.remove(own);
+    identities.insert(manager_peer.to_owned(), manager_pin.into());
+    let pins: Vec<_> = identities.values().cloned().collect();
+    let migration = json!({
+        "previous_server": "previous-server.json",
+        "administrator_public_key": "authority-public.bin",
+        "bundle": "migration",
+    });
+    server["generation"] = verified.generation.into();
+    server["members"] = manager["members"].clone();
+    server["client_identities"] = identities.into();
+    server["client_pins"] = pins.into();
+    server["migration"] = migration.clone();
+    direct["generation"] = verified.generation.into();
+    direct["members"] = manager["members"].clone();
+    direct["migration"] = migration;
+    let server_bytes = serde_json::to_vec_pretty(&server)?;
+    let direct_bytes = serde_json::to_vec_pretty(&direct)?;
+    let retained_files = ["ca.der", "certificate.der", "private-key.der", "event-key.bin",
+        "share.json", "rtc.json"];
+    if output.try_exists()? {
+        if read_limited(&output.join("previous-server.json"), 256 * 1024)? != old_bytes
+            || read_limited(&output.join("server.json"), 256 * 1024)? != server_bytes
+            || read_limited(&output.join("direct.json"), 256 * 1024)? != direct_bytes
+            || read_limited(&output.join("migration/transition.bin"), 48 * 1024)?
+                != read_limited(&package.join("migration/transition.bin"), 48 * 1024)? {
+            bail!("existing generation stage differs from the verified transition");
+        }
+        for name in retained_files {
+            if read_limited(&output.join(name), 256 * 1024)?
+                != read_limited(&current_root.join(name), 256 * 1024)? {
+                bail!("existing generation stage changed private peer files");
+            }
+        }
+        host::verify_generation_bundle(&output.join("previous-server.json"),
+            &output.join("server.json"), &output.join("authority-public.bin"),
+            &output.join("migration"))
+            .map_err(|error| anyhow::anyhow!("invalid existing peer stage: {error:?}"))?;
+        return Ok(StagedExistingPeerTransition { server_configuration: output.join("server.json"),
+            direct_configuration: output.join("direct.json"), generation: verified.generation });
+    }
+    let temporary = tempfile::Builder::new().prefix(".p2psync-peer-generation-")
+        .tempdir_in(&generations)?;
+    let target = temporary.path();
+    for name in retained_files {
+        copy_limited(&current_root.join(name), &target.join(name), 256 * 1024)?;
+    }
+    write_new(&target.join("previous-server.json"), &old_bytes)?;
+    write_new(&target.join("server.json"), &server_bytes)?;
+    write_new(&target.join("direct.json"), &direct_bytes)?;
+    copy_limited(&package.join("authority-public.bin"), &target.join("authority-public.bin"), 32)?;
+    let migration_root = target.join("migration");
+    fs::create_dir(&migration_root)?;
+    for name in ["checkpoint.bin", "transition.bin"] {
+        let limit = if name == "checkpoint.bin" { 128 * 1024 * 1024 } else { 48 * 1024 };
+        copy_limited(&package.join("migration").join(name), &migration_root.join(name), limit)?;
+    }
+    let (checkpoint, _, _) = host::load_verified_generation_bundle(
+        &target.join("previous-server.json"), &target.join("server.json"),
+        &target.join("authority-public.bin"), &package.join("migration"))
+        .map_err(|error| anyhow::anyhow!("invalid existing peer transition: {error:?}"))?;
+    let source = BlobStore::open_existing(package.join("migration/files"))?;
+    let destination = BlobStore::open(migration_root.join("files"))?;
+    checkpoint.stage_contents(&source, &destination)
+        .map_err(|error| anyhow::anyhow!("copy existing peer contents: {error:?}"))?;
+    host::verify_generation_bundle(&target.join("previous-server.json"),
+        &target.join("server.json"), &target.join("authority-public.bin"), &migration_root)
+        .map_err(|error| anyhow::anyhow!("invalid prepared peer generation: {error:?}"))?;
+    fs::rename(target, &output)?;
+    Ok(StagedExistingPeerTransition { server_configuration: output.join("server.json"),
+        direct_configuration: output.join("direct.json"), generation: verified.generation })
+}
+
 #[derive(Debug, Serialize)]
 pub struct JoinedShare {
     pub share: String,
@@ -1061,6 +1275,12 @@ mod tests {
             &fs::read(first_draft.join("join-request.bin")).unwrap()).unwrap();
         let first_stage = stage_join_generation(&share.server_configuration,
             &state, &first.room).unwrap();
+        let first_package = export_join_package(&share.server_configuration,
+            &state, &first.room).unwrap();
+        let joined = accept_join_package(&first_draft, &first_package,
+            &root.path().join("joined-first")).unwrap();
+        let joined_state = root.path().join("joined-state");
+        drop(Sender::open(&joined.server_configuration, &joined_state).unwrap());
         assert!(staged_join_is_current(&share.server_configuration, &state, &first.room).unwrap());
         let active_sender = Sender::open(&share.server_configuration, &state).unwrap();
         assert!(matches!(host::activate_verified_generation(&share.server_configuration,
@@ -1088,6 +1308,32 @@ mod tests {
         let verified = verify_join_package(&second_draft, &second_package).unwrap();
         assert_eq!(verified.generation, 3);
         assert_eq!(verified.role, Role::Writer);
+        let existing = verify_existing_peer_transition(&joined.server_configuration,
+            &joined_state, &second_package).unwrap();
+        assert_eq!(existing.generation, 3);
+        assert_eq!(existing.new_peer, verified.device);
+        assert_eq!(existing.role, Role::Writer);
+        let next_config = second_package.join("next-server.json");
+        let intact_config = fs::read(&next_config).unwrap();
+        let mut altered: serde_json::Value = serde_json::from_slice(&intact_config).unwrap();
+        altered["client_identities"][&joined.peer] = "00".repeat(32).into();
+        fs::write(&next_config, serde_json::to_vec(&altered).unwrap()).unwrap();
+        assert!(verify_existing_peer_transition(&joined.server_configuration,
+            &joined_state, &second_package).is_err());
+        fs::write(&next_config, intact_config).unwrap();
+        let original_key = fs::read(root.path().join("joined-first/event-key.bin")).unwrap();
+        let staged_peer = stage_existing_peer_transition(&joined.server_configuration,
+            &joined_state, &second_package).unwrap();
+        let retried = stage_existing_peer_transition(&joined.server_configuration,
+            &joined_state, &second_package).unwrap();
+        assert_eq!(staged_peer.server_configuration, retried.server_configuration);
+        assert_eq!(fs::read(root.path().join("joined-first/event-key.bin")).unwrap(), original_key);
+        assert_eq!(fs::read(staged_peer.server_configuration.parent().unwrap()
+            .join("event-key.bin")).unwrap(), original_key);
+        host::activate_verified_generation(&joined.server_configuration,
+            &staged_peer.server_configuration, &joined_state).unwrap();
+        drop(Sender::open(&staged_peer.server_configuration, &joined_state).unwrap());
+        assert!(Sender::open(&joined.server_configuration, &joined_state).is_err());
         assert_eq!(fs::read(&source).unwrap(), b"song");
     }
 
