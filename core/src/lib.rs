@@ -9,6 +9,7 @@ pub mod direct;
 pub mod generation;
 pub mod host;
 pub mod invite;
+pub mod join_transport;
 pub mod isolation;
 mod local_target;
 pub mod materialize;

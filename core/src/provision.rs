@@ -172,7 +172,7 @@ pub struct StagedJoinGeneration {
     pub checkpoint_files: usize,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct JoinPackageManifest {
     pub share: String,
     pub generation: u64,
@@ -413,7 +413,6 @@ pub fn export_join_package(configuration: &Path, state_root: &Path, room: &str)
     let package_root = current_root.join("join-packages");
     fs::create_dir_all(&package_root)?;
     let output = package_root.join(room);
-    if output.try_exists()? { bail!("join package already exported"); }
     let metadata: serde_json::Value = serde_json::from_slice(&fs::read(current_root.join("share.json"))?)?;
     let rtc: serde_json::Value = serde_json::from_slice(&fs::read(current_root.join("rtc.json"))?)?;
     let registration = fs::read(current_root.join("invitations")
@@ -430,6 +429,19 @@ pub fn export_join_package(configuration: &Path, state_root: &Path, room: &str)
         signal_url: rtc["signal_url"].as_str().context("missing signaling URL")?.to_owned(),
         sync_room: rtc["room"].as_str().context("missing sync room")?.to_owned(),
     };
+    if output.try_exists()? {
+        let existing: JoinPackageManifest = serde_json::from_slice(
+            &read_limited(&output.join("package.json"), 4096)?)?;
+        if existing != manifest ||
+            read_limited(&output.join("registration.json"), 16 * 1024)? != registration {
+            bail!("existing join package belongs to another registration");
+        }
+        host::verify_generation_bundle(&output.join("previous-server.json"),
+            &output.join("next-server.json"), &output.join("authority-public.bin"),
+            &output.join("migration"))
+            .map_err(|error| anyhow::anyhow!("verify existing join package: {error:?}"))?;
+        return Ok(output);
+    }
     let temporary = tempfile::Builder::new().prefix(".p2psync-package-")
         .tempdir_in(&package_root)?;
     let target = temporary.path();
@@ -602,6 +614,20 @@ pub fn prepare_registration(configuration: &Path, request_wire: &[u8])
 {
     let now = u64::try_from(OffsetDateTime::now_utc().unix_timestamp())?;
     prepare_registration_at(configuration, request_wire, now)
+}
+
+/// Check the signed request's room before reserving an invitation for it.
+/// The room is transport routing, not an authentication decision by itself.
+pub fn invitation_room_for_request(configuration: &Path, request_wire: &[u8]) -> Result<String> {
+    let root = configuration.parent().context("server configuration has no parent")?;
+    let server: serde_json::Value = serde_json::from_slice(&read_limited(configuration, 256 * 1024)?)?;
+    let metadata: serde_json::Value = serde_json::from_slice(&read_limited(&root.join("share.json"), 4096)?)?;
+    let share = parse_hex::<16>(server["share"].as_str().context("missing share ID")?)?;
+    let authority = parse_hex::<32>(metadata["authority"].as_str().context("missing authority")?)?;
+    let generation = server["generation"].as_u64().context("missing generation")?;
+    let (_, invitation) = JoinRequest::verify(request_wire, authority, share, generation, 0)
+        .map_err(|error| anyhow::anyhow!("invalid join request: {error:?}"))?;
+    Ok(invitation.signaling_room())
 }
 
 fn prepare_registration_at(configuration: &Path, request_wire: &[u8], now: u64)
