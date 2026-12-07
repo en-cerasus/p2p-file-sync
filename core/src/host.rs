@@ -3010,7 +3010,7 @@ pub(crate) fn load_verified_generation_bundle(
     Ok((checkpoint, previous, count))
 }
 
-fn read_sender_roster(configuration: &Path) -> Result<Roster, HostError> {
+pub(crate) fn read_sender_roster(configuration: &Path) -> Result<Roster, HostError> {
     let config: SenderConfig =
         serde_json::from_slice(&read_bounded(configuration, MAX_CONFIG_BYTES)?)
             .map_err(|_| HostError::Configuration)?;

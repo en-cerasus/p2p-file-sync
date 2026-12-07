@@ -952,7 +952,7 @@ fn prepare_registration_at(configuration: &Path, request_wire: &[u8], now: u64)
     Ok(prepared)
 }
 
-fn parse_hex<const N: usize>(value: &str) -> Result<[u8; N]> {
+pub(crate) fn parse_hex<const N: usize>(value: &str) -> Result<[u8; N]> {
     if value.len() != N * 2 { bail!("invalid share metadata"); }
     let mut bytes = [0; N];
     for (index, byte) in bytes.iter_mut().enumerate() {

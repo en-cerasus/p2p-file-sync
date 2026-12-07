@@ -11,6 +11,7 @@ use std::{
 };
 
 use anyhow::{bail, Context, Result};
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use rustls::{
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
     crypto::{ring::default_provider, verify_tls12_signature, verify_tls13_signature},
@@ -20,11 +21,12 @@ use rustls::{
     ServerConnection, SignatureScheme, StreamOwned,
 };
 
-use crate::provision::{self, StartedJoin};
+use crate::{host, provision::{self, StartedJoin}};
 
 const ALPN: &[u8] = b"p2p-file-sync/join/1";
 const MAGIC: &[u8; 16] = b"P2PSYNC-JOIN-1\0\0";
 const VERIFIED_RECEIPT: u8 = 1;
+const EXISTING_PEER_DOMAIN: &[u8] = b"p2p-file-sync/existing-peer-delivery/v1\0";
 const MAX_FILES: u32 = 100_000;
 const MAX_TOTAL: u64 = 1 << 40;
 
@@ -234,6 +236,8 @@ fn receive_package(stream: &mut impl Read, target: &Path) -> Result<()> {
     if count < 9 || count > MAX_FILES {
         bail!("invalid join package file count");
     }
+    // A valid empty share has no migration/files entries on the wire.
+    fs::create_dir_all(target.join("migration/files"))?;
     let mut total = 0u64;
     for _ in 0..count {
         let mut name_length = [0; 2];
@@ -371,10 +375,178 @@ fn decode_pin(value: &str) -> Result<[u8; 32]> {
     Ok(pin)
 }
 
+/// Each existing peer gets its own signaling room for a generation delivery.
+/// The room is an address, not an authentication credential.
+pub fn existing_peer_delivery_room(share: [u8; 16], generation: u64, peer: [u8; 32]) -> String {
+    let mut material = EXISTING_PEER_DOMAIN.to_vec();
+    material.extend_from_slice(&share);
+    material.extend_from_slice(&generation.to_be_bytes());
+    material.extend_from_slice(&peer);
+    crate::sha256(&material)[..16].iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn existing_peer_challenge(nonce: [u8; 32], share: [u8; 16], generation: u64) -> Vec<u8> {
+    let mut message = EXISTING_PEER_DOMAIN.to_vec();
+    message.extend_from_slice(&nonce);
+    message.extend_from_slice(&share);
+    message.extend_from_slice(&generation.to_be_bytes());
+    message
+}
+
+/// Deliver a verified join generation to one already registered peer. The
+/// existing peer proves possession of its current event key before receiving
+/// any package data. The caller must bridge the peer-specific WebRTC room.
+pub fn serve_existing_peer_once(
+    configuration: &Path, state_root: &Path, join_room: &str,
+    expected_peer: [u8; 32], listener: TcpListener,
+) -> Result<()> {
+    if !listener.local_addr()?.ip().is_loopback() { bail!("delivery listener must bind loopback"); }
+    let roster = host::read_sender_roster(configuration)
+        .map_err(|error| anyhow::anyhow!("invalid manager roster: {error:?}"))?;
+    if !roster.membership().members.contains(&expected_peer) { bail!("unknown existing peer"); }
+    let root = configuration.parent().context("missing manager share directory")?;
+    let manager_seed: [u8; 32] = fs::read(root.join("event-key.bin"))?.try_into()
+        .map_err(|_| anyhow::anyhow!("invalid manager event key"))?;
+    if SigningKey::from_bytes(&manager_seed).verifying_key().to_bytes() == expected_peer {
+        bail!("cannot deliver to the local manager");
+    }
+    let (tcp, _) = listener.accept()?;
+    tcp.set_read_timeout(Some(Duration::from_secs(60)))?;
+    tcp.set_write_timeout(Some(Duration::from_secs(60)))?;
+    let mut stream = secure_stream_server(tcp, configuration)?;
+    let mut nonce = [0; 32];
+    getrandom::fill(&mut nonce).map_err(|error| anyhow::anyhow!("random challenge: {error}"))?;
+    stream.write_all(&nonce)?;
+    stream.flush()?;
+    let mut peer = [0; 32];
+    let mut signature = [0; 64];
+    stream.read_exact(&mut peer)?;
+    stream.read_exact(&mut signature)?;
+    if peer != expected_peer { bail!("unexpected existing peer"); }
+    let verifier = VerifyingKey::from_bytes(&peer)?;
+    verifier.verify(&existing_peer_challenge(nonce, roster.membership().share,
+        roster.membership().generation), &Signature::from_bytes(&signature))?;
+    let package = provision::export_join_package(configuration, state_root, join_room)?;
+    send_package(&mut stream, &package)?;
+    let mut receipt = [0];
+    stream.read_exact(&mut receipt)?;
+    if receipt != [VERIFIED_RECEIPT] { bail!("existing peer did not stage the generation"); }
+    Ok(())
+}
+
+/// Fetch, verify, and stage an existing peer's generation before acknowledging
+/// the manager. The old configuration and source files remain untouched.
+pub fn fetch_existing_peer_generation(
+    configuration: &Path, state_root: &Path, address: SocketAddr, output: &Path,
+) -> Result<provision::StagedExistingPeerTransition> {
+    if !address.ip().is_loopback() { bail!("delivery bridge must listen on loopback"); }
+    let root = configuration.parent().context("missing peer share directory")?;
+    let direct: serde_json::Value = serde_json::from_slice(&fs::read(root.join("direct.json"))?)?;
+    let pin = decode_pin(direct["server_pin"].as_str().context("missing manager pin")?)?;
+    let roster = host::read_sender_roster(configuration)
+        .map_err(|error| anyhow::anyhow!("invalid existing peer roster: {error:?}"))?;
+    let seed: [u8; 32] = fs::read(root.join("event-key.bin"))?.try_into()
+        .map_err(|_| anyhow::anyhow!("invalid existing peer key"))?;
+    let signer = SigningKey::from_bytes(&seed);
+    let peer = signer.verifying_key().to_bytes();
+    if !roster.membership().members.contains(&peer) { bail!("peer is not in the current roster"); }
+    let tcp = TcpStream::connect_timeout(&address, Duration::from_secs(30))?;
+    tcp.set_read_timeout(Some(Duration::from_secs(60)))?;
+    tcp.set_write_timeout(Some(Duration::from_secs(60)))?;
+    let mut stream = secure_stream_client(tcp, pin)?;
+    let mut nonce = [0; 32];
+    stream.read_exact(&mut nonce)?;
+    let signature = signer.sign(&existing_peer_challenge(nonce, roster.membership().share,
+        roster.membership().generation));
+    stream.write_all(&peer)?;
+    stream.write_all(&signature.to_bytes())?;
+    stream.flush()?;
+    let parent = fs::canonicalize(output.parent().context("package has no parent")?)?;
+    let output = parent.join(output.file_name().context("package has no name")?);
+    if output.try_exists()? { bail!("delivery package already exists"); }
+    let temporary = tempfile::Builder::new().prefix(".p2psync-peer-delivery-").tempdir_in(&parent)?;
+    receive_package(&mut stream, temporary.path())?;
+    provision::verify_existing_peer_transition(configuration, state_root, temporary.path())?;
+    let staged = provision::stage_existing_peer_transition(configuration, state_root, temporary.path())?;
+    fs::rename(temporary.path(), &output)?;
+    #[cfg(unix)] File::open(&parent)?.sync_all()?;
+    stream.write_all(&[VERIFIED_RECEIPT])?;
+    stream.flush()?;
+    Ok(staged)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{auth::Role, host::Sender};
+
+    #[test]
+    fn existing_peer_receives_and_stages_next_generation_over_pinned_tls() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = provision::create_share(&root.path().join("manager"), "Windows").unwrap();
+        let manager_state = root.path().join("manager-state");
+        drop(Sender::open(&manager.server_configuration, &manager_state).unwrap());
+        let first = provision::issue_invitation(&manager.server_configuration, Role::Reader,
+            600, provision::DEFAULT_SIGNAL_URL).unwrap();
+        let first_draft = root.path().join("first-draft");
+        provision::begin_join(&first.key, "iPhone", &first_draft).unwrap();
+        provision::prepare_registration(&manager.server_configuration,
+            &fs::read(first_draft.join("join-request.bin")).unwrap()).unwrap();
+        let first_package = provision::export_join_package(&manager.server_configuration,
+            &manager_state, &first.room).unwrap();
+        let joined = provision::accept_join_package(&first_draft, &first_package,
+            &root.path().join("joined")).unwrap();
+        let first_stage = provision::stage_join_generation(&manager.server_configuration,
+            &manager_state, &first.room).unwrap();
+        host::activate_verified_generation(&manager.server_configuration,
+            &first_stage.configuration, &manager_state).unwrap();
+        let peer_state = root.path().join("peer-state");
+        drop(Sender::open(&joined.server_configuration, &peer_state).unwrap());
+        let second = provision::issue_invitation(&first_stage.configuration, Role::Writer,
+            600, provision::DEFAULT_SIGNAL_URL).unwrap();
+        let second_draft = root.path().join("second-draft");
+        provision::begin_join(&second.key, "new Windows", &second_draft).unwrap();
+        provision::prepare_registration(&first_stage.configuration,
+            &fs::read(second_draft.join("join-request.bin")).unwrap()).unwrap();
+        let existing_id = provision::parse_hex::<32>(&joined.peer).unwrap();
+        let share = provision::parse_hex::<16>(&manager.share).unwrap();
+        assert_ne!(existing_peer_delivery_room(share, 2, existing_id),
+            existing_peer_delivery_room(share, 3, existing_id));
+        let refused_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let refused_address = refused_listener.local_addr().unwrap();
+        let refused_config = first_stage.configuration.clone();
+        let refused_state = manager_state.clone();
+        let refused_room = second.room.clone();
+        let refused_server = std::thread::spawn(move ||
+            serve_existing_peer_once(&refused_config, &refused_state, &refused_room,
+                existing_id, refused_listener));
+        let manager_pin = crate::sha256(&fs::read(first_package.join("manager-certificate.der")).unwrap());
+        let mut unregistered = secure_stream_client(TcpStream::connect(refused_address).unwrap(),
+            manager_pin).unwrap();
+        let mut challenge = [0; 32];
+        unregistered.read_exact(&mut challenge).unwrap();
+        unregistered.write_all(&[0; 96]).unwrap();
+        drop(unregistered);
+        assert!(refused_server.join().unwrap().is_err());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let room = second.room.clone();
+        let manager_config = first_stage.configuration.clone();
+        let manager_thread = std::thread::spawn(move ||
+            serve_existing_peer_once(&manager_config, &manager_state, &room,
+                existing_id, listener));
+        let original_key = fs::read(root.path().join("joined/event-key.bin")).unwrap();
+        let staged = fetch_existing_peer_generation(&joined.server_configuration, &peer_state,
+            address, &root.path().join("received-peer-package")).unwrap();
+        manager_thread.join().unwrap().unwrap();
+        assert_eq!(staged.generation, 3);
+        assert_eq!(fs::read(staged.server_configuration.parent().unwrap()
+            .join("event-key.bin")).unwrap(), original_key);
+        host::activate_verified_generation(&joined.server_configuration,
+            &staged.server_configuration, &peer_state).unwrap();
+        drop(Sender::open(&staged.server_configuration, &peer_state).unwrap());
+        assert!(Sender::open(&joined.server_configuration, &peer_state).is_err());
+    }
 
     #[test]
     fn join_package_crosses_pinned_tls_without_private_keys() {
