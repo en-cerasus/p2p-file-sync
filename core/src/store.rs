@@ -13,7 +13,7 @@ use crate::{
     archive::{archives_on, record_archive},
     auth::Roster,
     compaction::{self, CompactionPlan, LocalHistorySnapshot, RejoinBundle},
-    generation::{CheckpointProtection, GenerationBaseline, GenerationCheckpoint},
+    generation::{CheckpointProtection, GenerationAncestor, GenerationBaseline, GenerationCheckpoint},
     materialize::AppliedFile,
     replica::{
         Apply, Change, ContentHash, EntryKind, Event, EventId, ObjectId, PeerId, Reject, Replica,
@@ -81,6 +81,7 @@ struct Index {
     signed_events: BTreeMap<EventId, Vec<u8>>,
     protections: BTreeMap<(ObjectId, EventId, EventId), Protection>,
     baseline: Option<(VersionVector, Roster)>,
+    prior: Option<Box<GenerationAncestor>>,
 }
 
 pub struct Store {
@@ -227,14 +228,14 @@ impl Store {
         path: impl AsRef<Path>,
         baseline: GenerationBaseline,
     ) -> Result<Self, StoreError> {
-        let (roster, checkpoint, replica, digest) = baseline.into_store_parts();
+        let (roster, checkpoint, replica, digest, prior) = baseline.into_store_parts();
         if checkpoint.frontier != *replica.clock() {
             return Err(StoreError::WrongBaseline);
         }
         Self::open_internal(
             path.as_ref(),
             roster.membership().clone(),
-            Some((checkpoint, replica, roster, digest)),
+            Some((checkpoint, replica, roster, digest, prior)),
             None,
         )
     }
@@ -242,7 +243,7 @@ impl Store {
     fn open_internal(
         path: &Path,
         membership: Membership,
-        baseline: Option<(GenerationCheckpoint, Replica, Roster, ContentHash)>,
+        baseline: Option<(GenerationCheckpoint, Replica, Roster, ContentHash, GenerationAncestor)>,
         compact: Option<(Roster, ContentHash, VersionVector)>,
     ) -> Result<Self, StoreError> {
         let pruned_trial = compact.is_some();
@@ -366,7 +367,7 @@ impl Store {
         let mut index = Index::default();
         match (stored, baseline) {
             (None, None) => {}
-            (stored, Some((checkpoint, replica, roster, digest))) => {
+            (stored, Some((checkpoint, replica, roster, digest, prior))) => {
                 if let Some(stored) = stored {
                     if stored != digest {
                         return Err(StoreError::WrongBaseline);
@@ -397,7 +398,7 @@ impl Store {
                         )?;
                     }
                 }
-                index = Index::from_baseline(checkpoint, replica, roster)?;
+                index = Index::from_baseline(checkpoint, replica, roster, prior)?;
             }
             (Some(_), None) => return Err(StoreError::WrongBaseline),
         }
@@ -713,8 +714,8 @@ impl Store {
         &mut self,
         now: SystemTime,
     ) -> Result<GenerationCheckpoint, StoreError> {
-        // Exporting a second transition will require a chain of checkpoints.
-        if self.index.baseline.is_some() {
+        if self.index.baseline.is_some() && self.index.prior.is_none() {
+            // A compact replay baseline has no signed migration ancestry.
             return Err(StoreError::WrongBaseline);
         }
         let tx = self
@@ -728,13 +729,15 @@ impl Store {
             return Err(StoreError::PendingFileOperations);
         }
         let replica = &self.index.replica;
-        let mut events: Vec<_> = self
+        if self.index.event_order.iter().any(|id| !self.index.signed_events.contains_key(id)) {
+            return Err(StoreError::InvalidRecord);
+        }
+        let events: Vec<_> = self
             .index
-            .event_order
-            .iter()
+            .signed_events
+            .keys()
             .map(|&id| replica.get(id).cloned().ok_or(StoreError::InvalidRecord))
             .collect::<Result<_, _>>()?;
-        events.sort_unstable_by_key(|event| event.id);
         let signed_events = events
             .iter()
             .map(|event| {
@@ -772,6 +775,7 @@ impl Store {
             heads,
             protected,
             archives: archives_on(&tx, now)?,
+            prior: self.index.prior.clone(),
         })
     }
 
@@ -1346,6 +1350,7 @@ impl Index {
         checkpoint: GenerationCheckpoint,
         replica: Replica,
         roster: Roster,
+        prior: GenerationAncestor,
     ) -> Result<Self, StoreError> {
         let membership = roster.membership();
         let mut protections = BTreeMap::new();
@@ -1376,6 +1381,7 @@ impl Index {
                 .collect(),
             protections,
             baseline: Some((checkpoint.frontier, roster)),
+            prior: Some(Box::new(prior)),
             ..Self::default()
         })
     }

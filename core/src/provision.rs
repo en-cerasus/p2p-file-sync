@@ -1027,7 +1027,7 @@ mod tests {
         let mut sender = Sender::open(&share.server_configuration, &state).unwrap();
         sender.publish(&source).unwrap();
         drop(sender);
-        stage_join_generation(&share.server_configuration, &state, &issued.room).unwrap();
+        let staged = stage_join_generation(&share.server_configuration, &state, &issued.room).unwrap();
         assert!(staged_join_is_current(&share.server_configuration, &state, &issued.room).unwrap());
         let next = root.path().join("second.tja");
         fs::write(&next, b"second").unwrap();
@@ -1036,9 +1036,59 @@ mod tests {
         drop(sender);
         assert!(!staged_join_is_current(&share.server_configuration, &state, &issued.room).unwrap());
         assert!(export_join_package(&share.server_configuration, &state, &issued.room).is_err());
+        assert!(matches!(host::activate_verified_generation(&share.server_configuration,
+            &staged.configuration, &state), Err(host::HostError::InactiveGeneration)));
         assert_eq!(fs::read(&source).unwrap(), b"first");
         assert_eq!(fs::read(&next).unwrap(), b"second");
         Sender::open(&share.server_configuration, &state).unwrap();
+    }
+
+    #[test]
+    fn manager_can_stage_a_second_join_after_verified_first_transition() {
+        let root = tempfile::tempdir().unwrap();
+        let share = create_share(&root.path().join("share"), "Windows").unwrap();
+        let state = root.path().join("state");
+        let source = root.path().join("song.tja");
+        fs::write(&source, b"song").unwrap();
+        let mut sender = Sender::open(&share.server_configuration, &state).unwrap();
+        sender.publish(&source).unwrap();
+        drop(sender);
+        let first = issue_invitation(&share.server_configuration, Role::Reader, 600,
+            DEFAULT_SIGNAL_URL).unwrap();
+        let first_draft = root.path().join("first-draft");
+        begin_join(&first.key, "iPhone", &first_draft).unwrap();
+        prepare_registration(&share.server_configuration,
+            &fs::read(first_draft.join("join-request.bin")).unwrap()).unwrap();
+        let first_stage = stage_join_generation(&share.server_configuration,
+            &state, &first.room).unwrap();
+        assert!(staged_join_is_current(&share.server_configuration, &state, &first.room).unwrap());
+        let active_sender = Sender::open(&share.server_configuration, &state).unwrap();
+        assert!(matches!(host::activate_verified_generation(&share.server_configuration,
+            &first_stage.configuration, &state), Err(host::HostError::RejoinIncomplete)));
+        drop(active_sender);
+        host::activate_verified_generation(&share.server_configuration,
+            &first_stage.configuration, &state).unwrap();
+        host::activate_verified_generation(&share.server_configuration,
+            &first_stage.configuration, &state).unwrap();
+        drop(Sender::open(&first_stage.configuration, &state).unwrap());
+        assert!(Sender::open(&share.server_configuration, &state).is_err());
+
+        let second = issue_invitation(&first_stage.configuration, Role::Writer, 600,
+            DEFAULT_SIGNAL_URL).unwrap();
+        let second_draft = root.path().join("second-draft");
+        begin_join(&second.key, "second Windows", &second_draft).unwrap();
+        prepare_registration(&first_stage.configuration,
+            &fs::read(second_draft.join("join-request.bin")).unwrap()).unwrap();
+        let second_stage = stage_join_generation(&first_stage.configuration,
+            &state, &second.room).unwrap();
+        assert_eq!(second_stage.generation, 3);
+        assert!(staged_join_is_current(&first_stage.configuration, &state, &second.room).unwrap());
+        let second_package = export_join_package(&first_stage.configuration,
+            &state, &second.room).unwrap();
+        let verified = verify_join_package(&second_draft, &second_package).unwrap();
+        assert_eq!(verified.generation, 3);
+        assert_eq!(verified.role, Role::Writer);
+        assert_eq!(fs::read(&source).unwrap(), b"song");
     }
 
     #[test]

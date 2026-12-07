@@ -393,6 +393,62 @@ fn migration_baseline_rejects_old_events_and_preserves_deleted_identity() {
 }
 
 #[test]
+fn repeated_generation_keeps_revoked_peers_signed_history() {
+    use p2p_sync_core::generation::{GenerationBaseline, GenerationTransition};
+    let folder = tempfile::tempdir().unwrap();
+    let blobs = BlobStore::open(folder.path().join("files")).unwrap();
+    let retained = PeerSigningKey::from_bytes(&[71; 32]);
+    let removed = PeerSigningKey::from_bytes(&[72; 32]);
+    let newcomer = PeerSigningKey::from_bytes(&[73; 32]);
+    let admin = PeerSigningKey::from_bytes(&[74; 32]);
+    let share = [75; 16];
+    let first_roster = Roster::new(share, 1, [
+        (retained.verifying_key().to_bytes(), Role::Writer),
+        (removed.verifying_key().to_bytes(), Role::Writer),
+    ].into());
+    let first_file = folder.path().join("first.tja");
+    std::fs::write(&first_file, b"first").unwrap();
+    let mut first = Store::open(folder.path().join("first.db"),
+        first_roster.membership().clone()).unwrap();
+    let first_id = publish_file(&first_file, &mut first, &first_roster,
+        &removed, &blobs, None, "first.tja").unwrap();
+    let first_checkpoint = first.generation_checkpoint(std::time::SystemTime::now()).unwrap();
+    let first_bytes = first_checkpoint.encode().unwrap();
+    let second_roles = [(retained.verifying_key().to_bytes(), Role::Writer)].into();
+    let first_transition = GenerationTransition { share, previous: 1, next: 2,
+        checkpoint: sha256(&first_bytes), members: second_roles }.sign(&admin).unwrap();
+    let second_baseline = GenerationBaseline::load(&first_transition, &first_bytes,
+        &admin.verifying_key(), &first_roster, &blobs).unwrap();
+    let second_roster = Roster::new(share, 2,
+        [(retained.verifying_key().to_bytes(), Role::Writer)].into());
+    let mut second = Store::open_with_baseline(folder.path().join("second.db"),
+        second_baseline).unwrap();
+    let second_file = folder.path().join("second.tja");
+    std::fs::write(&second_file, b"second").unwrap();
+    let second_id = publish_file(&second_file, &mut second, &second_roster,
+        &retained, &blobs, None, "second.tja").unwrap();
+    let second_checkpoint = second.generation_checkpoint(std::time::SystemTime::now()).unwrap();
+    assert_eq!(second_checkpoint.events.len(), 2);
+    let second_bytes = second_checkpoint.encode().unwrap();
+    let second_transition = GenerationTransition { share, previous: 2, next: 3,
+        checkpoint: sha256(&second_bytes), members: [
+            (retained.verifying_key().to_bytes(), Role::Writer),
+            (newcomer.verifying_key().to_bytes(), Role::Reader),
+        ].into() }.sign(&admin).unwrap();
+    let third = GenerationBaseline::load(&second_transition, &second_bytes,
+        &admin.verifying_key(), &second_roster, &blobs).unwrap();
+    assert!(third.replica().get(first_id).is_some());
+    assert!(third.replica().get(second_id).is_some());
+    assert_eq!(third.replica().clock(), &second_checkpoint.frontier);
+    drop(second);
+    let reopened = Store::open_with_baseline(folder.path().join("second.db"),
+        GenerationBaseline::load(&first_transition, &first_bytes,
+            &admin.verifying_key(), &first_roster, &blobs).unwrap()).unwrap();
+    assert!(reopened.replica().get(first_id).is_some());
+    assert!(reopened.replica().get(second_id).is_some());
+}
+
+#[test]
 fn shared_move_keeps_the_file_identity_and_hash_and_refuses_collisions() {
     use p2p_sync_core::{
         projection::Projection,

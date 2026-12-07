@@ -56,4 +56,28 @@ fn migrated_tombstone_blocks_automatic_republication_of_a_stale_source_file() {
     assert_eq!(std::fs::read(&chart).unwrap(), b"deleted from the share, still on disk");
     assert!(matches!(Sender::open(&original, &state),
         Err(HostError::InactiveGeneration)));
+
+    let third = setup.join("sender/third.json");
+    let third_bundle = root.join("third-migration");
+    configuration["generation"] = 3.into();
+    configuration.as_object_mut().unwrap().remove("migration");
+    std::fs::write(&third, configuration.to_string()).unwrap();
+    upgraded.prepare_generation(&third, &administrator, &third_bundle).unwrap();
+    let third_checkpoint: GenerationCheckpoint = postcard::from_bytes(
+        &std::fs::read(third_bundle.join("checkpoint.bin")).unwrap()).unwrap();
+    assert_eq!(third_checkpoint.events.len(), 2);
+    assert_eq!(third_checkpoint.heads, checkpoint.heads);
+    configuration["migration"] = serde_json::json!({
+        "previous_server": next,
+        "administrator_public_key": administrator_public,
+        "bundle": third_bundle,
+    });
+    std::fs::write(&third, configuration.to_string()).unwrap();
+    drop(upgraded);
+    p2p_sync_core::host::activate_verified_generation(&next, &third, &state).unwrap();
+    let mut third_sender = Sender::open(&third, &state).unwrap();
+    assert!(matches!(third_sender.refresh_tree(&source),
+        Err(HostError::Publish(PublishError::NameConflict))));
+    assert_eq!(std::fs::read(&chart).unwrap(), b"deleted from the share, still on disk");
+    assert!(matches!(Sender::open(&next, &state), Err(HostError::InactiveGeneration)));
 }

@@ -18,7 +18,7 @@ use crate::{
 const DOMAIN: &[u8] = b"p2p-file-sync/generation-transition/v1\0";
 const MAX_MEMBERS: usize = 1024;
 pub(crate) const MAX_TRANSITION_BYTES: usize = 48 * 1024;
-const CHECKPOINT_VERSION: u8 = 2;
+const CHECKPOINT_VERSION: u8 = 3;
 
 /// Metadata captured from one consistent view of the old generation.
 /// Earlier events provide the names and bases of deleted or moved objects.
@@ -33,6 +33,29 @@ pub struct GenerationCheckpoint {
     pub heads: Vec<EventId>,
     pub protected: Vec<CheckpointProtection>,
     pub archives: Vec<ArchivedFile>,
+    pub(crate) prior: Option<Box<GenerationAncestor>>,
+}
+
+/// The exact signed transition that established the current generation,
+/// including its old checkpoint. Nested checkpoints retain earlier proofs.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) struct GenerationAncestor {
+    previous_roles: BTreeMap<PeerId, Role>,
+    transition_wire: Vec<u8>,
+    checkpoint_bytes: Vec<u8>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct LegacyCheckpoint {
+    version: u8,
+    share: [u8; 16],
+    generation: u64,
+    frontier: VersionVector,
+    events: Vec<Event>,
+    signed_events: Vec<Vec<u8>>,
+    heads: Vec<EventId>,
+    protected: Vec<CheckpointProtection>,
+    archives: Vec<ArchivedFile>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -46,7 +69,51 @@ impl GenerationCheckpoint {
     pub(crate) const VERSION: u8 = CHECKPOINT_VERSION;
 
     pub fn encode(&self) -> Result<Vec<u8>, postcard::Error> {
+        if self.version == 2 && self.prior.is_none() {
+            return postcard::to_allocvec(&LegacyCheckpoint {
+                version: self.version,
+                share: self.share,
+                generation: self.generation,
+                frontier: self.frontier.clone(),
+                events: self.events.clone(),
+                signed_events: self.signed_events.clone(),
+                heads: self.heads.clone(),
+                protected: self.protected.clone(),
+                archives: self.archives.clone(),
+            });
+        }
         postcard::to_allocvec(self)
+    }
+
+    pub(crate) fn decode(bytes: &[u8]) -> Result<Self, TransitionError> {
+        if let Ok((checkpoint, rest)) = postcard::take_from_bytes::<Self>(bytes) {
+            if rest.is_empty()
+                && checkpoint.version == CHECKPOINT_VERSION
+                && postcard::to_allocvec(&checkpoint).ok().as_deref() == Some(bytes)
+            {
+                return Ok(checkpoint);
+            }
+        }
+        let (legacy, rest) = postcard::take_from_bytes::<LegacyCheckpoint>(bytes)
+            .map_err(|_| TransitionError::Invalid)?;
+        if !rest.is_empty()
+            || legacy.version != 2
+            || postcard::to_allocvec(&legacy).ok().as_deref() != Some(bytes)
+        {
+            return Err(TransitionError::Invalid);
+        }
+        Ok(Self {
+            version: legacy.version,
+            share: legacy.share,
+            generation: legacy.generation,
+            frontier: legacy.frontier,
+            events: legacy.events,
+            signed_events: legacy.signed_events,
+            heads: legacy.heads,
+            protected: legacy.protected,
+            archives: legacy.archives,
+            prior: None,
+        })
     }
 
     /// Validate all required blobs without modifying the bundle.
@@ -62,17 +129,110 @@ impl GenerationCheckpoint {
         Ok(contents.len())
     }
 
-    fn verify_history(&self, roster: &Roster) -> Result<Replica, TransitionError> {
+    fn verify_history(
+        &self,
+        roster: &Roster,
+        administrator: Option<&VerifyingKey>,
+    ) -> Result<Replica, TransitionError> {
+        self.verify_history_inner(roster, administrator, 0)
+    }
+
+    fn verify_history_inner(
+        &self,
+        roster: &Roster,
+        administrator: Option<&VerifyingKey>,
+        depth: usize,
+    ) -> Result<Replica, TransitionError> {
+        if depth > 64
+            || self.share != roster.membership().share
+            || self.generation != roster.membership().generation
+            || !matches!(self.version, 2 | CHECKPOINT_VERSION)
+            || self.version == 2 && (self.prior.is_some() || self.generation != 1)
+        {
+            return Err(TransitionError::InvalidHistory);
+        }
         if self.events.len() != self.signed_events.len() {
             return Err(TransitionError::InvalidHistory);
         }
+        let (mut replica, inherited_frontier, inherited_events) = if let Some(proof) = &self.prior {
+            let administrator = administrator.ok_or(TransitionError::InvalidHistory)?;
+            if proof.previous_roles.len() > MAX_MEMBERS
+                || !proof
+                    .previous_roles
+                    .values()
+                    .any(|role| *role == Role::Writer)
+                || proof.previous_roles.contains_key(administrator.as_bytes())
+            {
+                return Err(TransitionError::InvalidHistory);
+            }
+            let previous = self
+                .generation
+                .checked_sub(1)
+                .ok_or(TransitionError::InvalidHistory)?;
+            let previous_roster = Roster::new(self.share, previous, proof.previous_roles.clone());
+            let transition = GenerationTransition::verify(
+                &proof.transition_wire,
+                administrator,
+                self.share,
+                previous,
+            )?;
+            if transition.next != self.generation
+                || transition.members != *roster.roles()
+                || transition.checkpoint != crate::sha256(&proof.checkpoint_bytes)
+            {
+                return Err(TransitionError::InvalidHistory);
+            }
+            let checkpoint = Self::decode(&proof.checkpoint_bytes)?;
+            let replica = checkpoint.verify_history_inner(
+                &previous_roster,
+                Some(administrator),
+                depth + 1,
+            )?;
+            let known: BTreeMap<_, _> = checkpoint
+                .events
+                .iter()
+                .cloned()
+                .zip(checkpoint.signed_events.iter().cloned())
+                .map(|(event, wire)| (event.id, (event, wire)))
+                .collect();
+            if known.len() != checkpoint.events.len() {
+                return Err(TransitionError::InvalidHistory);
+            }
+            (replica, Some(checkpoint.frontier), known)
+        } else {
+            if self.generation > 1 && self.version == CHECKPOINT_VERSION {
+                return Err(TransitionError::InvalidHistory);
+            }
+            (Replica::default(), None, BTreeMap::new())
+        };
+        let mut seen = std::collections::BTreeSet::new();
         let mut ordered = Vec::with_capacity(self.events.len());
         for (event, wire) in self.events.iter().zip(&self.signed_events) {
-            if roster.verify_event(wire).ok().as_ref() != Some(event)
-                || !event
-                    .context
-                    .keys()
-                    .all(|peer| roster.membership().members.contains(peer))
+            if !seen.insert(event.id) {
+                return Err(TransitionError::InvalidHistory);
+            }
+            if let Some((old_event, old_wire)) = inherited_events.get(&event.id) {
+                if old_event != event || old_wire != wire {
+                    return Err(TransitionError::InvalidHistory);
+                }
+                continue;
+            }
+            if roster.verify_event(wire).ok().as_ref() != Some(event) {
+                return Err(TransitionError::InvalidHistory);
+            }
+            if let Some(frontier) = &inherited_frontier {
+                if frontier.iter().any(|(peer, sequence)| {
+                    event.context.get(peer).copied().unwrap_or(0) < *sequence
+                }) || event.context.iter().any(|(peer, sequence)| {
+                    !roster.membership().members.contains(peer)
+                        && frontier.get(peer) != Some(sequence)
+                }) {
+                    return Err(TransitionError::InvalidHistory);
+                }
+            } else if event
+                .context
+                .keys()
+                .any(|peer| !roster.membership().members.contains(peer))
             {
                 return Err(TransitionError::InvalidHistory);
             }
@@ -86,7 +246,9 @@ impl GenerationCheckpoint {
             ordered.push((rank, event));
         }
         ordered.sort_unstable_by_key(|(rank, event)| (*rank, event.id));
-        let mut replica = Replica::default();
+        if inherited_events.keys().any(|id| !seen.contains(id)) {
+            return Err(TransitionError::InvalidHistory);
+        }
         for (_, event) in ordered {
             if replica.apply(event.clone()) != Ok(Apply::Added) {
                 return Err(TransitionError::InvalidHistory);
@@ -234,6 +396,7 @@ pub struct GenerationBaseline {
     checkpoint: GenerationCheckpoint,
     replica: Replica,
     transition_digest: ContentHash,
+    prior: GenerationAncestor,
 }
 
 #[derive(Debug)]
@@ -254,25 +417,34 @@ impl GenerationBaseline {
     pub(crate) fn matches_roster(&self, roster: &Roster) -> bool {
         self.roster.membership() == roster.membership() && self.roster.roles() == roster.roles()
     }
-    pub(crate) fn into_store_parts(self) -> (Roster, GenerationCheckpoint, Replica, ContentHash) {
+    pub(crate) fn into_store_parts(
+        self,
+    ) -> (
+        Roster,
+        GenerationCheckpoint,
+        Replica,
+        ContentHash,
+        GenerationAncestor,
+    ) {
         (
             self.roster,
             self.checkpoint,
             self.replica,
             self.transition_digest,
+            self.prior,
         )
     }
     pub fn load(
-        transition: &[u8],
+        transition_wire: &[u8],
         bytes: &[u8],
         administrator: &VerifyingKey,
         previous: &Roster,
         contents: &BlobStore,
     ) -> Result<Self, BaselineError> {
         let old = previous.membership();
-        let transition_digest = crate::sha256(transition);
+        let transition_digest = crate::sha256(transition_wire);
         let transition =
-            GenerationTransition::verify(transition, administrator, old.share, old.generation)
+            GenerationTransition::verify(transition_wire, administrator, old.share, old.generation)
                 .map_err(BaselineError::Transition)?;
         if old.members.contains(administrator.as_bytes())
             || transition.members.contains_key(administrator.as_bytes())
@@ -280,7 +452,7 @@ impl GenerationBaseline {
             return Err(BaselineError::Transition(TransitionError::Invalid));
         }
         let (checkpoint, replica) = transition
-            .reconstruct(bytes, previous)
+            .reconstruct(bytes, previous, Some(administrator))
             .map_err(BaselineError::Transition)?;
         checkpoint
             .verify_contents(contents)
@@ -290,6 +462,11 @@ impl GenerationBaseline {
             checkpoint,
             replica,
             transition_digest,
+            prior: GenerationAncestor {
+                previous_roles: previous.roles().clone(),
+                transition_wire: transition_wire.to_vec(),
+                checkpoint_bytes: bytes.to_vec(),
+            },
         })
     }
 
@@ -330,7 +507,17 @@ impl GenerationTransition {
         bytes: &[u8],
         old_roster: &Roster,
     ) -> Result<GenerationCheckpoint, TransitionError> {
-        self.reconstruct(bytes, old_roster)
+        self.reconstruct(bytes, old_roster, None)
+            .map(|(checkpoint, _)| checkpoint)
+    }
+
+    pub fn verify_checkpoint_with_authority(
+        &self,
+        bytes: &[u8],
+        old_roster: &Roster,
+        administrator: &VerifyingKey,
+    ) -> Result<GenerationCheckpoint, TransitionError> {
+        self.reconstruct(bytes, old_roster, Some(administrator))
             .map(|(checkpoint, _)| checkpoint)
     }
 
@@ -338,15 +525,12 @@ impl GenerationTransition {
         &self,
         bytes: &[u8],
         old_roster: &Roster,
+        administrator: Option<&VerifyingKey>,
     ) -> Result<(GenerationCheckpoint, Replica), TransitionError> {
         if crate::sha256(bytes) != self.checkpoint {
             return Err(TransitionError::WrongCheckpoint);
         }
-        let (checkpoint, trailing) = postcard::take_from_bytes::<GenerationCheckpoint>(bytes)
-            .map_err(|_| TransitionError::Invalid)?;
-        if !trailing.is_empty() || checkpoint.version != CHECKPOINT_VERSION {
-            return Err(TransitionError::Invalid);
-        }
+        let checkpoint = GenerationCheckpoint::decode(bytes)?;
         if checkpoint.share != self.share
             || checkpoint.generation != self.previous
             || old_roster.membership().share != self.share
@@ -354,7 +538,7 @@ impl GenerationTransition {
         {
             return Err(TransitionError::WrongScope);
         }
-        let replica = checkpoint.verify_history(old_roster)?;
+        let replica = checkpoint.verify_history(old_roster, administrator)?;
         Ok((checkpoint, replica))
     }
 
@@ -474,10 +658,15 @@ mod tests {
         let retained = SigningKey::from_bytes(&[52; 32]);
         let removed = SigningKey::from_bytes(&[53; 32]);
         let share = [54; 16];
-        let old = Roster::new(share, 1, [
-            (retained.verifying_key().to_bytes(), Role::Writer),
-            (removed.verifying_key().to_bytes(), Role::Writer),
-        ].into());
+        let old = Roster::new(
+            share,
+            1,
+            [
+                (retained.verifying_key().to_bytes(), Role::Writer),
+                (removed.verifying_key().to_bytes(), Role::Writer),
+            ]
+            .into(),
+        );
         let checkpoint = GenerationCheckpoint {
             version: GenerationCheckpoint::VERSION,
             share,
@@ -488,37 +677,147 @@ mod tests {
             heads: Vec::new(),
             protected: Vec::new(),
             archives: Vec::new(),
+            prior: None,
         };
         let bytes = checkpoint.encode().unwrap();
         let transition = GenerationTransition {
-            share, previous: 1, next: 2, checkpoint: crate::sha256(&bytes),
+            share,
+            previous: 1,
+            next: 2,
+            checkpoint: crate::sha256(&bytes),
             members: [(retained.verifying_key().to_bytes(), Role::Writer)].into(),
         };
         let wire = transition.sign(&admin).unwrap();
         let temporary = tempfile::tempdir().unwrap();
         let blobs = BlobStore::open(temporary.path().join("files")).unwrap();
-        let mut next = GenerationBaseline::load(
-            &wire, &bytes, &admin.verifying_key(), &old, &blobs,
-        ).unwrap();
+        let mut next =
+            GenerationBaseline::load(&wire, &bytes, &admin.verifying_key(), &old, &blobs).unwrap();
         let event = |key: &SigningKey| Event {
-            id: EventId { peer: key.verifying_key().to_bytes(), sequence: 1 },
+            id: EventId {
+                peer: key.verifying_key().to_bytes(),
+                sequence: 1,
+            },
             context: VersionVector::new(),
             object: [55; 16],
             change: Change::Create(Entry {
-                parent: None, name: "chart".into(), kind: EntryKind::Directory,
+                parent: None,
+                name: "chart".into(),
+                kind: EntryKind::Directory,
             }),
         };
-        let stale_new = Roster::new(share, 2, [
-            (retained.verifying_key().to_bytes(), Role::Writer),
-            (removed.verifying_key().to_bytes(), Role::Writer),
-        ].into());
+        let stale_new = Roster::new(
+            share,
+            2,
+            [
+                (retained.verifying_key().to_bytes(), Role::Writer),
+                (removed.verifying_key().to_bytes(), Role::Writer),
+            ]
+            .into(),
+        );
         let forged = stale_new.sign_event(&removed, &event(&removed)).unwrap();
-        assert!(matches!(next.receive(&forged),
-            Err(BaselineError::Authentication(AuthError::UnknownPeer))));
+        assert!(matches!(
+            next.receive(&forged),
+            Err(BaselineError::Authentication(AuthError::UnknownPeer))
+        ));
         let old_scope = old.sign_event(&removed, &event(&removed)).unwrap();
-        assert!(matches!(next.receive(&old_scope),
-            Err(BaselineError::Authentication(AuthError::WrongScope))));
+        assert!(matches!(
+            next.receive(&old_scope),
+            Err(BaselineError::Authentication(AuthError::WrongScope))
+        ));
         let valid = stale_new.sign_event(&retained, &event(&retained)).unwrap();
         assert_eq!(next.receive(&valid).unwrap(), Apply::Added);
+    }
+
+    #[test]
+    fn legacy_checkpoint_decodes_and_later_generation_requires_ancestry() {
+        let admin = SigningKey::from_bytes(&[81; 32]);
+        let writer = SigningKey::from_bytes(&[82; 32]);
+        let share = [83; 16];
+        let roster = Roster::new(
+            share,
+            1,
+            [(writer.verifying_key().to_bytes(), Role::Writer)].into(),
+        );
+        let legacy = LegacyCheckpoint {
+            version: 2,
+            share,
+            generation: 1,
+            frontier: VersionVector::new(),
+            events: Vec::new(),
+            signed_events: Vec::new(),
+            heads: Vec::new(),
+            protected: Vec::new(),
+            archives: Vec::new(),
+        };
+        let bytes = postcard::to_allocvec(&legacy).unwrap();
+        let decoded = GenerationCheckpoint::decode(&bytes).unwrap();
+        assert_eq!(decoded.version, 2);
+        assert!(decoded.prior.is_none());
+        assert_eq!(decoded.encode().unwrap(), bytes);
+        let transition = GenerationTransition {
+            share,
+            previous: 1,
+            next: 2,
+            checkpoint: crate::sha256(&bytes),
+            members: roster.roles().clone(),
+        };
+        assert_eq!(
+            transition.verify_checkpoint(&bytes, &roster).unwrap(),
+            decoded
+        );
+        // Keep the directory alive while loading the old on-disk format.
+        let root = tempfile::tempdir().unwrap();
+        let blobs = BlobStore::open(root.path().join("blobs")).unwrap();
+        assert!(GenerationBaseline::load(
+            &transition.sign(&admin).unwrap(),
+            &bytes,
+            &admin.verifying_key(),
+            &roster,
+            &blobs
+        )
+        .is_ok());
+
+        let mut second = decoded;
+        second.version = GenerationCheckpoint::VERSION;
+        second.generation = 2;
+        let second_roster = Roster::new(share, 2, roster.roles().clone());
+        let second_bytes = second.encode().unwrap();
+        let second_transition = GenerationTransition {
+            share,
+            previous: 2,
+            next: 3,
+            checkpoint: crate::sha256(&second_bytes),
+            members: second_roster.roles().clone(),
+        };
+        assert_eq!(
+            second_transition.verify_checkpoint_with_authority(
+                &second_bytes,
+                &second_roster,
+                &admin.verifying_key()
+            ),
+            Err(TransitionError::InvalidHistory)
+        );
+        second.prior = Some(Box::new(GenerationAncestor {
+            previous_roles: roster.roles().clone(),
+            transition_wire: transition.sign(&admin).unwrap(),
+            checkpoint_bytes: bytes,
+        }));
+        let second_bytes = second.encode().unwrap();
+        let second_transition = GenerationTransition {
+            checkpoint: crate::sha256(&second_bytes),
+            ..second_transition
+        };
+        assert!(second_transition
+            .verify_checkpoint_with_authority(&second_bytes, &second_roster, &admin.verifying_key())
+            .is_ok());
+        second.prior.as_mut().unwrap().checkpoint_bytes[0] ^= 1;
+        let damaged = second.encode().unwrap();
+        let damaged_transition = GenerationTransition {
+            checkpoint: crate::sha256(&damaged),
+            ..second_transition
+        };
+        assert!(damaged_transition
+            .verify_checkpoint_with_authority(&damaged, &second_roster, &admin.verifying_key())
+            .is_err());
     }
 }

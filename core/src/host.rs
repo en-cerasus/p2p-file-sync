@@ -2384,7 +2384,7 @@ impl Sender {
             .sign(&administrator)
             .map_err(HostError::Transition)?;
         transition
-            .verify_checkpoint(&bytes, &self.roster)
+            .verify_checkpoint_with_authority(&bytes, &self.roster, &administrator.verifying_key())
             .map_err(HostError::Transition)?;
 
         fs::create_dir(output).map_err(HostError::Io)?;
@@ -2403,9 +2403,8 @@ impl Sender {
     pub fn staged_generation_is_current(&mut self, checkpoint_path: &Path) -> Result<bool, HostError> {
         let _lock = self.lock_state()?;
         let bytes = read_bounded(checkpoint_path, MAX_CHECKPOINT_BYTES)?;
-        let (expected, trailing) = postcard::take_from_bytes::<GenerationCheckpoint>(&bytes)
+        let expected = GenerationCheckpoint::decode(&bytes)
             .map_err(|_| HostError::Configuration)?;
-        if !trailing.is_empty() { return Err(HostError::Configuration); }
         let current = self.store.generation_checkpoint(std::time::SystemTime::now())
             .map_err(HostError::Store)?;
         Ok(current == expected)
@@ -2870,6 +2869,88 @@ pub fn verify_generation_bundle(
         .map(|(_, _, count)| count)
 }
 
+/// Switch one local sender to a verified next generation after all sender
+/// sessions have stopped. The previous database, configuration and contents
+/// remain intact. Retrying after a crash finishes the same signed transition.
+/// Distribution to the other registered peers is a separate prerequisite for
+/// a product-level membership change.
+pub fn activate_verified_generation(
+    previous_configuration: &Path,
+    next_configuration: &Path,
+    state_root: &Path,
+) -> Result<(), HostError> {
+    let state_root = fs::canonicalize(state_root).map_err(HostError::Io)?;
+    let previous_configuration = fs::canonicalize(previous_configuration).map_err(HostError::Io)?;
+    let next_configuration = fs::canonicalize(next_configuration).map_err(HostError::Io)?;
+    let previous: SenderConfig = serde_json::from_slice(
+        &read_bounded(&previous_configuration, MAX_CONFIG_BYTES)?
+    ).map_err(|_| HostError::Configuration)?;
+    let next: SenderConfig = serde_json::from_slice(
+        &read_bounded(&next_configuration, MAX_CONFIG_BYTES)?
+    ).map_err(|_| HostError::Configuration)?;
+    if previous.share != next.share || previous.generation.checked_add(1) != Some(next.generation) {
+        return Err(HostError::Configuration);
+    }
+    let next_directory = next_configuration.parent().ok_or(HostError::Configuration)?;
+    let migration = next.migration.as_ref().ok_or(HostError::Configuration)?;
+    let referenced_previous = fs::canonicalize(next_directory.join(&migration.previous_server))
+        .map_err(HostError::Io)?;
+    if referenced_previous != previous_configuration
+        && read_bounded(&referenced_previous, MAX_CONFIG_BYTES)?
+            != read_bounded(&previous_configuration, MAX_CONFIG_BYTES)? {
+        return Err(HostError::Configuration);
+    }
+    let administrator_public = next_directory.join(&migration.administrator_public_key);
+    let bundle = next_directory.join(&migration.bundle);
+    let share_root = state_root.join(previous.share.to_ascii_lowercase());
+    let session = OpenOptions::new().read(true).write(true).create(true)
+        .truncate(false).open(share_root.join("rejoin-run.lock")).map_err(HostError::Io)?;
+    session.try_lock().map_err(|_| HostError::RejoinIncomplete)?;
+    if share_root.join("rejoin-switch.json").try_exists().map_err(HostError::Io)?
+        || share_root.join("compaction-switch.json").try_exists().map_err(HostError::Io)? {
+        return Err(HostError::RejoinIncomplete);
+    }
+    let (checkpoint, _, _) = load_verified_generation_bundle(
+        &previous_configuration, &next_configuration, &administrator_public, &bundle)?;
+    let marker = share_root.join("active-generation");
+    let active = match read_bounded(&marker, 40) {
+        Ok(bytes) => Some(bytes),
+        Err(HostError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    let transition_wire = read_bounded(&bundle.join("transition.bin"), MAX_TRANSITION_BYTES as u64)?;
+    let expected_new_marker = generation_marker_bytes(next.generation, crate::sha256(&transition_wire));
+    if active.as_deref() != Some(expected_new_marker.as_slice()) {
+        let old_roster = read_sender_roster(&previous_configuration)?;
+        let old_root = share_root.join(previous.generation.to_string());
+        if !old_root.join("sync.db").is_file() { return Err(HostError::Configuration); }
+        let old_contents = BlobStore::open_existing(old_root.join("files")).map_err(HostError::Io)?;
+        let (mut old_store, old_digest) = open_host_store(&old_root, &old_contents, &old_roster,
+            previous_configuration.parent().ok_or(HostError::Configuration)?,
+            previous.migration.as_ref(), None)?;
+        let old_marker = old_digest.map(|digest| generation_marker_bytes(previous.generation, digest));
+        if active.as_deref() != old_marker.as_ref().map(|bytes| bytes.as_slice())
+            || old_store.generation_checkpoint(std::time::SystemTime::now())
+                .map_err(HostError::Store)? != checkpoint {
+            return Err(HostError::InactiveGeneration);
+        }
+    }
+    let new_roster = read_sender_roster(&next_configuration)?;
+    let new_root = share_root.join(next.generation.to_string());
+    fs::create_dir_all(&new_root).map_err(HostError::Io)?;
+    let new_contents = BlobStore::open(new_root.join("files")).map_err(HostError::Io)?;
+    let (_new_store, new_digest) = open_host_store(&new_root, &new_contents, &new_roster,
+        next_directory, Some(migration), None)?;
+    let new_digest = new_digest.ok_or(HostError::Configuration)?;
+    let new_marker = generation_marker_bytes(next.generation, new_digest);
+    if new_marker != expected_new_marker { return Err(HostError::Configuration); }
+    if active.as_deref() == Some(new_marker.as_slice()) { return Ok(()); }
+    replace_bundle_file(&marker, &new_marker)?;
+    #[cfg(unix)]
+    File::open(&share_root).and_then(|directory| directory.sync_all()).map_err(HostError::Io)?;
+    Ok(())
+}
+
 /// Review an isolated archive using only the verified migration references in
 /// the current sender configuration. The sender state need not be opened.
 pub fn verify_isolated_archive_from_config(
@@ -2920,7 +3001,7 @@ pub(crate) fn load_verified_generation_bundle(
     }
     let bytes = read_bounded(&bundle.join("checkpoint.bin"), MAX_CHECKPOINT_BYTES)?;
     let checkpoint = transition
-        .verify_checkpoint(&bytes, &previous)
+        .verify_checkpoint_with_authority(&bytes, &previous, &admin)
         .map_err(HostError::Transition)?;
     let blobs = BlobStore::open_existing(bundle.join("files")).map_err(HostError::Io)?;
     let count = checkpoint
