@@ -366,6 +366,20 @@ struct WriterView: View {
     private func stateFolder() throws -> URL {
         let support = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
                                                   appropriateFor: nil, create: true)
+        // Joined shares use the same state root as DirectSyncView. Both the
+        // sender cache and receiver must observe one active-generation marker.
+        // Existing manually configured writers keep their previous state root.
+        if !internalConfigPath.isEmpty, let configFolder,
+           configFolder.path == internalConfigPath {
+            let base = configFolder.deletingLastPathComponent().lastPathComponent == "generations"
+                ? configFolder.deletingLastPathComponent().deletingLastPathComponent()
+                : configFolder
+            if FileManager.default.fileExists(atPath: base.appendingPathComponent("join-request.bin").path) {
+                let folder = support.appendingPathComponent("P2PSync", isDirectory: true)
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                return folder
+            }
+        }
         let folder = support.appendingPathComponent("P2PSync/WriterState", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         return folder

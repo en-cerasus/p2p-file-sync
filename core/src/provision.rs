@@ -186,11 +186,12 @@ pub struct JoinReadiness {
     pub generation: u64,
     pub received: Vec<String>,
     pub missing: Vec<String>,
+    pub existing: Vec<String>,
     pub ready: bool,
 }
 
 fn join_delivery_requirements(configuration: &Path, state_root: &Path, room: &str)
-    -> Result<(GenerationReceipt, Vec<String>)>
+    -> Result<(GenerationReceipt, Vec<String>, String)>
 {
     let package = export_join_package(configuration, state_root, room)?;
     let manifest: JoinPackageManifest = serde_json::from_slice(
@@ -221,7 +222,7 @@ fn join_delivery_requirements(configuration: &Path, state_root: &Path, room: &st
             &package.join("migration/transition.bin"), 48 * 1024)?)),
         configuration_digest: hex(&crate::sha256(&configuration_material)),
         peer: String::new() };
-    Ok((receipt, required))
+    Ok((receipt, required, manifest.device))
 }
 
 /// Record one verified delivery acknowledgement in the manager's private
@@ -229,7 +230,7 @@ fn join_delivery_requirements(configuration: &Path, state_root: &Path, room: &st
 pub fn record_join_delivery_receipt(
     configuration: &Path, state_root: &Path, room: &str, peer: &str,
 ) -> Result<()> {
-    let (mut receipt, required) = join_delivery_requirements(configuration, state_root, room)?;
+    let (mut receipt, required, _) = join_delivery_requirements(configuration, state_root, room)?;
     if !required.iter().any(|member| member == peer) {
         bail!("peer is not required for this generation delivery");
     }
@@ -260,8 +261,9 @@ pub fn record_join_delivery_receipt(
 pub fn join_readiness(configuration: &Path, state_root: &Path, room: &str)
     -> Result<JoinReadiness>
 {
-    let (template, required) = join_delivery_requirements(configuration, state_root, room)?;
+    let (template, required, new_peer) = join_delivery_requirements(configuration, state_root, room)?;
     let root = configuration.parent().context("missing manager share directory")?;
+    let existing = required.iter().filter(|peer| *peer != &new_peer).cloned().collect();
     let mut received = Vec::new();
     let mut missing = Vec::new();
     for peer in required {
@@ -280,7 +282,7 @@ pub fn join_readiness(configuration: &Path, state_root: &Path, room: &str)
         }
     }
     Ok(JoinReadiness { generation: template.generation,
-        ready: missing.is_empty(), received, missing })
+        ready: missing.is_empty(), received, missing, existing })
 }
 
 /// Activate only after every old peer and the new device acknowledged the
@@ -1266,6 +1268,7 @@ mod tests {
             &fs::read(draft.join("join-request.bin")).unwrap()).unwrap();
         let before = join_readiness(&manager.server_configuration, &state, &invite.room).unwrap();
         assert_eq!(before.missing, vec![joining.peer.clone()]);
+        assert!(before.existing.is_empty());
         assert!(!before.ready);
         assert!(activate_ready_join_generation(&manager.server_configuration,
             &state, &invite.room).is_err());

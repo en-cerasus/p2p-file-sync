@@ -40,6 +40,7 @@ internal sealed class SyncWindow : Window
     private readonly Button issueJoinButton = new() { Content = "参加キーを発行", Margin = new Thickness(0, 8, 0, 0) };
     private readonly Button enterJoinButton = new() { Content = "共有キーで参加", Margin = new Thickness(0, 8, 0, 0) };
     private readonly Button resumeJoinButton = new() { Content = "前回の参加を再開", Margin = new Thickness(0, 8, 0, 0) };
+    private readonly Button resumeNoticeButton = new() { Content = "端末への切り替え通知を再開", Margin = new Thickness(0, 8, 0, 0) };
     private readonly Button cancelJoinButton = new() { Content = "参加受付を中断", Margin = new Thickness(0, 8, 0, 0) };
     private readonly TextBlock joinStatus = new() { TextWrapping = TextWrapping.Wrap };
     private readonly Button writerConfigButton = new() { Content = "書き込みピア設定を選択" };
@@ -110,6 +111,8 @@ internal sealed class SyncWindow : Window
     private string? pendingJoinDraft;
     private string? pendingJoinPackage;
     private string? pendingJoinShare;
+    private string? pendingNoticeConfig;
+    private string[] pendingNoticePeers = [];
     private bool closing;
     private string? configuration;
     private string? destination;
@@ -161,6 +164,7 @@ internal sealed class SyncWindow : Window
         panel.Children.Add(issueJoinButton);
         panel.Children.Add(enterJoinButton);
         panel.Children.Add(resumeJoinButton);
+        panel.Children.Add(resumeNoticeButton);
         panel.Children.Add(cancelJoinButton);
         panel.Children.Add(joinStatus);
         AddPicker(panel, writerConfigButton, writerConfigLabel, "書き込みピア設定が未選択です");
@@ -279,6 +283,7 @@ internal sealed class SyncWindow : Window
         issueJoinButton.Click += async (_, _) => await IssueJoinKey();
         enterJoinButton.Click += async (_, _) => await JoinWithKey(false);
         resumeJoinButton.Click += async (_, _) => await JoinWithKey(true);
+        resumeNoticeButton.Click += async (_, _) => await ResumeNotices();
         cancelJoinButton.Click += (_, _) =>
         {
             joinCancellation?.Cancel();
@@ -573,11 +578,33 @@ internal sealed class SyncWindow : Window
                 return;
             }
             var (readyStatus, readiness) = await Task.Run(() => SyncCore.JoinReadiness(current, state, issued.Room));
+            if (readyStatus != 0 || readiness is null)
+            {
+                joinStatus.Text = "受領状態を確認できませんでした。世代は切り替えていません。";
+                return;
+            }
+            foreach (var peer in readiness.Missing)
+            {
+                if (!readiness.Existing.Contains(peer))
+                {
+                    joinStatus.Text = "新しい端末の受領が不足しています。世代は切り替えていません。";
+                    return;
+                }
+                joinStatus.Text = $"既存端末 {peer[..12]} の準備を待っています…";
+                var staged = await Task.Run(() => SyncCore.ServeExistingJoin(current, state,
+                    issued.Room, peer, token,
+                    message => Dispatcher.BeginInvoke(() => joinStatus.Text = $"既存端末: {message}")));
+                if (staged != 0)
+                {
+                    joinStatus.Text = staged == 7 ? "既存端末の準備を中断しました。世代は切り替えていません。" :
+                        "既存端末が次の世代を準備できませんでした。世代は切り替えていません。";
+                    return;
+                }
+            }
+            (readyStatus, readiness) = await Task.Run(() => SyncCore.JoinReadiness(current, state, issued.Room));
             if (readyStatus != 0 || readiness is null || !readiness.Ready)
             {
-                joinStatus.Text = readiness is { Missing.Length: > 0 }
-                    ? $"既存の端末 {readiness.Missing.Length} 台の準備待ちです。世代は切り替えていません。"
-                    : "全端末の受領を確認できませんでした。世代は切り替えていません。";
+                joinStatus.Text = "全端末の受領が揃っていません。世代は切り替えていません。";
                 return;
             }
             var (activationStatus, next) = await Task.Run(() => SyncCore.ActivateJoin(current, state, issued.Room));
@@ -588,8 +615,12 @@ internal sealed class SyncWindow : Window
             }
             writerConfiguration = next;
             writerConfigLabel.Text = next;
+            pendingNoticeConfig = next;
+            pendingNoticePeers = readiness.Existing;
             SavePreferences();
-            joinStatus.Text = "参加端末の受領を確認し、新しい世代を有効化しました。配信を開始できます。";
+            await NotifyExistingPeers(token);
+            if (pendingNoticePeers.Length == 0)
+                joinStatus.Text = "全端末の切り替えを確認しました。新しい世代で配信を開始できます。";
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or
             DllNotFoundException or EntryPointNotFoundException or JsonException)
@@ -600,6 +631,56 @@ internal sealed class SyncWindow : Window
         {
             if (keyDialog?.IsVisible == true) keyDialog.Close();
             joinCancellation?.Dispose();
+            joinCancellation = null;
+            joining = false;
+            UpdateControls();
+        }
+    }
+
+    private async Task NotifyExistingPeers(CancellationToken token)
+    {
+        if (pendingNoticeConfig is null || writerState is null) return;
+        while (pendingNoticePeers.Length > 0)
+        {
+            if (token.IsCancellationRequested)
+            {
+                joinStatus.Text = "切り替え通知を中断しました。後で再開できます。";
+                return;
+            }
+            var peer = pendingNoticePeers[0];
+            joinStatus.Text = $"既存端末 {peer[..12]} の切り替えを待っています…";
+            var status = await Task.Run(() => SyncCore.NotifyExistingJoin(pendingNoticeConfig,
+                writerState, peer, token,
+                message => Dispatcher.BeginInvoke(() => joinStatus.Text = $"切り替え通知: {message}")));
+            if (status != 0)
+            {
+                joinStatus.Text = status == 7 ? "切り替え通知を中断しました。後で再開できます。" :
+                    $"端末 {peer[..12]} へ通知できませんでした。後で再開できます。";
+                return;
+            }
+            pendingNoticePeers = pendingNoticePeers.Skip(1).ToArray();
+            SavePreferences();
+        }
+        pendingNoticeConfig = null;
+        SavePreferences();
+    }
+
+    private async Task ResumeNotices()
+    {
+        if (joining || syncing || writerServing || pendingNoticeConfig is null ||
+            pendingNoticePeers.Length == 0 || writerState is null) return;
+        joining = true;
+        joinCancellation = new CancellationTokenSource();
+        UpdateControls();
+        try
+        {
+            await NotifyExistingPeers(joinCancellation.Token);
+            if (pendingNoticePeers.Length == 0)
+                joinStatus.Text = "全端末の切り替えを確認しました。新しい世代で配信を開始できます。";
+        }
+        finally
+        {
+            joinCancellation.Dispose();
             joinCancellation = null;
             joining = false;
             UpdateControls();
@@ -773,7 +854,8 @@ internal sealed class SyncWindow : Window
 
     private sealed record Preferences(string? Configuration, string? Destination, bool AutomaticSync,
         string? WriterConfiguration, string? WriterState, string? WriterSource,
-        string? PendingJoinDraft = null, string? PendingJoinPackage = null, string? PendingJoinShare = null);
+        string? PendingJoinDraft = null, string? PendingJoinPackage = null, string? PendingJoinShare = null,
+        string? PendingNoticeConfig = null, string[]? PendingNoticePeers = null);
 
     private static string PreferencesPath => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "P2PSync", "preferences.json");
@@ -799,6 +881,8 @@ internal sealed class SyncWindow : Window
             pendingJoinDraft = Directory.Exists(preferences.PendingJoinDraft) ? preferences.PendingJoinDraft : null;
             pendingJoinPackage = preferences.PendingJoinPackage;
             pendingJoinShare = preferences.PendingJoinShare;
+            pendingNoticeConfig = File.Exists(preferences.PendingNoticeConfig) ? preferences.PendingNoticeConfig : null;
+            pendingNoticePeers = preferences.PendingNoticePeers ?? [];
             configLabel.Text = configuration ?? "接続設定をもう一度選択してください";
             destinationLabel.Text = destination ?? "保存先をもう一度選択してください";
             writerConfigLabel.Text = writerConfiguration ?? "書き込みピア設定を選択してください";
@@ -820,7 +904,8 @@ internal sealed class SyncWindow : Window
             Directory.CreateDirectory(Path.GetDirectoryName(PreferencesPath)!);
             var preferences = new Preferences(configuration, destination, autoSync.IsChecked == true,
                 writerConfiguration, writerState, writerSource,
-                pendingJoinDraft, pendingJoinPackage, pendingJoinShare);
+                pendingJoinDraft, pendingJoinPackage, pendingJoinShare,
+                pendingNoticeConfig, pendingNoticePeers);
             using (var file = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
                 JsonSerializer.Serialize(file, preferences);
@@ -862,6 +947,8 @@ internal sealed class SyncWindow : Window
         enterJoinButton.IsEnabled = !busy && !writerServing;
         resumeJoinButton.IsEnabled = !busy && !writerServing && pendingJoinDraft is not null
             && pendingJoinPackage is not null && pendingJoinShare is not null;
+        resumeNoticeButton.IsEnabled = !busy && !writerServing && pendingNoticeConfig is not null
+            && pendingNoticePeers.Length > 0 && writerState is not null;
         cancelJoinButton.IsEnabled = joining && joinCancellation?.IsCancellationRequested == false;
         writerSourceButton.IsEnabled = !busy && !writerServing;
         refreshWriterButton.IsEnabled = !busy && !writerServing && writerConfiguration is not null
@@ -1843,7 +1930,8 @@ internal static class SyncCore
     internal sealed record JoinReady(
         [property: JsonPropertyName("ready")] bool Ready,
         [property: JsonPropertyName("missing")] string[] Missing,
-        [property: JsonPropertyName("received")] string[] Received);
+        [property: JsonPropertyName("received")] string[] Received,
+        [property: JsonPropertyName("existing")] string[] Existing);
 
     private static (int Status, T? Value) JoinResult<T>(Func<OriginalsCallback, int> invoke)
     {
@@ -1920,6 +2008,36 @@ internal static class SyncCore
         return JoinResult<JoinReady>(callback => JoinReadinessNative(configBytes, (nuint)configBytes.Length,
             stateBytes, (nuint)stateBytes.Length, roomBytes, (nuint)roomBytes.Length,
             callback, IntPtr.Zero));
+    }
+
+    internal static int ServeExistingJoin(string config, string state, string room, string peer,
+        CancellationToken cancellation, Action<string> status)
+    {
+        var configBytes = Encoding.UTF8.GetBytes(config);
+        var stateBytes = Encoding.UTF8.GetBytes(state);
+        var roomBytes = Encoding.UTF8.GetBytes(room);
+        var peerBytes = Encoding.UTF8.GetBytes(peer);
+        return JoinServeExistingNative(configBytes, (nuint)configBytes.Length,
+            stateBytes, (nuint)stateBytes.Length, roomBytes, (nuint)roomBytes.Length,
+            peerBytes, (nuint)peerBytes.Length,
+            (_, data, length) =>
+            {
+                if (length <= 1024) status(Marshal.PtrToStringUTF8(data, (int)length) ?? "");
+            }, _ => cancellation.IsCancellationRequested ? (byte)1 : (byte)0, IntPtr.Zero);
+    }
+
+    internal static int NotifyExistingJoin(string config, string state, string peer,
+        CancellationToken cancellation, Action<string> status)
+    {
+        var configBytes = Encoding.UTF8.GetBytes(config);
+        var stateBytes = Encoding.UTF8.GetBytes(state);
+        var peerBytes = Encoding.UTF8.GetBytes(peer);
+        return JoinNotifyExistingNative(configBytes, (nuint)configBytes.Length,
+            stateBytes, (nuint)stateBytes.Length, peerBytes, (nuint)peerBytes.Length,
+            (_, data, length) =>
+            {
+                if (length <= 1024) status(Marshal.PtrToStringUTF8(data, (int)length) ?? "");
+            }, _ => cancellation.IsCancellationRequested ? (byte)1 : (byte)0, IntPtr.Zero);
     }
 
     internal static (int Status, string? Configuration) ActivateJoin(string config, string state, string room)
@@ -2533,6 +2651,17 @@ internal static class SyncCore
     private static extern int JoinActivateNative(byte[] config, nuint configLength,
         byte[] state, nuint stateLength, byte[] room, nuint roomLength,
         OriginalsCallback callback, IntPtr context);
+
+    [DllImport("p2p_sync_core", EntryPoint = "p2p_sync_join_serve_existing_v1", CallingConvention = CallingConvention.Cdecl)]
+    private static extern int JoinServeExistingNative(byte[] config, nuint configLength,
+        byte[] state, nuint stateLength, byte[] room, nuint roomLength,
+        byte[] peer, nuint peerLength, OriginalsCallback status,
+        CancellationCallback cancellation, IntPtr context);
+
+    [DllImport("p2p_sync_core", EntryPoint = "p2p_sync_join_notify_existing_v1", CallingConvention = CallingConvention.Cdecl)]
+    private static extern int JoinNotifyExistingNative(byte[] config, nuint configLength,
+        byte[] state, nuint stateLength, byte[] peer, nuint peerLength,
+        OriginalsCallback status, CancellationCallback cancellation, IntPtr context);
 
     [DllImport("p2p_sync_core", EntryPoint = "p2p_sync_rtc_bridge_run_v1", CallingConvention = CallingConvention.Cdecl)]
     private static extern int RtcBridgeNative(byte[] config, nuint configLength,

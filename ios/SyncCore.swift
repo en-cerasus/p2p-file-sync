@@ -163,6 +163,106 @@ enum SyncCore {
         return try JSONDecoder().decode(JoinedShare.self, from: json)
     }
 
+    struct StagedExistingJoin: Decodable, Sendable {
+        let server_configuration: String
+        let direct_configuration: String
+        let generation: UInt64
+    }
+
+    private final class ExistingJoinContext: @unchecked Sendable {
+        let cancellation: Cancellation
+        let onStatus: @Sendable (String) -> Void
+        private let lock = NSLock()
+        private var captured: Data?
+
+        init(cancellation: Cancellation, onStatus: @escaping @Sendable (String) -> Void) {
+            self.cancellation = cancellation
+            self.onStatus = onStatus
+        }
+
+        func capture(_ data: Data) {
+            lock.lock()
+            captured = data
+            lock.unlock()
+        }
+
+        var json: Data? {
+            lock.lock()
+            defer { lock.unlock() }
+            return captured
+        }
+    }
+
+    static func fetchExistingJoin(configuration: URL, state: URL, output: URL,
+                                  cancellation: Cancellation,
+                                  onStatus: @escaping @Sendable (String) -> Void) throws -> StagedExistingJoin {
+        let config = Array(configuration.path.utf8)
+        let storage = Array(state.path.utf8)
+        let destination = Array(output.path.utf8)
+        var callbacks = ExistingJoinContext(cancellation: cancellation, onStatus: onStatus)
+        let status = withUnsafeMutablePointer(to: &callbacks) { context in
+            config.withUnsafeBufferPointer { configBytes in
+                storage.withUnsafeBufferPointer { stateBytes in
+                    destination.withUnsafeBufferPointer { destinationBytes in
+                        p2p_sync_join_fetch_existing_v1(configBytes.baseAddress, configBytes.count,
+                            stateBytes.baseAddress, stateBytes.count,
+                            destinationBytes.baseAddress, destinationBytes.count,
+                            { context, data, length in
+                                guard let context, let data else { return }
+                                let callbacks = context.assumingMemoryBound(to: ExistingJoinContext.self).pointee
+                                if let message = String(data: Data(bytes: data, count: length), encoding: .utf8) {
+                                    callbacks.onStatus(message)
+                                }
+                            }, { context in
+                                guard let context else { return 0 }
+                                return context.assumingMemoryBound(to: ExistingJoinContext.self)
+                                    .pointee.cancellation.isCancelled() ? 1 : 0
+                            }, { context, data, length in
+                                guard let context, let data else { return }
+                                context.assumingMemoryBound(to: ExistingJoinContext.self)
+                                    .pointee.capture(Data(bytes: data, count: length))
+                            }, UnsafeMutableRawPointer(context))
+                    }
+                }
+            }
+        }
+        guard status == P2P_SYNC_OK else { throw CoreError.joinFailed(status) }
+        guard let json = callbacks.json else { throw CoreError.missingWriterReport }
+        return try JSONDecoder().decode(StagedExistingJoin.self, from: json)
+    }
+
+    static func applyExistingJoin(previous: URL, staged: URL, state: URL,
+                                  cancellation: Cancellation,
+                                  onStatus: @escaping @Sendable (String) -> Void) throws {
+        let previousBytes = Array(previous.path.utf8)
+        let stagedBytes = Array(staged.path.utf8)
+        let storage = Array(state.path.utf8)
+        var callbacks = RTCContext(cancellation: cancellation, onStatus: onStatus)
+        let status = withUnsafeMutablePointer(to: &callbacks) { context in
+            previousBytes.withUnsafeBufferPointer { previous in
+                stagedBytes.withUnsafeBufferPointer { staged in
+                    storage.withUnsafeBufferPointer { stateBytes in
+                        p2p_sync_join_apply_existing_v1(previous.baseAddress, previous.count,
+                            staged.baseAddress, staged.count,
+                            stateBytes.baseAddress, stateBytes.count,
+                            { context, data, length in
+                                guard let context, let data else { return }
+                                let callbacks = context.assumingMemoryBound(to: RTCContext.self).pointee
+                                if let message = String(data: Data(bytes: data, count: length), encoding: .utf8) {
+                                    callbacks.onStatus(message)
+                                }
+                            }, { context in
+                                guard let context else { return 0 }
+                                return context.assumingMemoryBound(to: RTCContext.self)
+                                    .pointee.cancellation.isCancelled() ? 1 : 0
+                            }, UnsafeMutableRawPointer(context))
+                    }
+                }
+            }
+        }
+        guard status == P2P_SYNC_OK else { throw CoreError.joinFailed(status) }
+    }
+
     private struct RTCContext {
         let cancellation: Cancellation
         let onStatus: @Sendable (String) -> Void

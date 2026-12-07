@@ -13,6 +13,9 @@ struct JoinView: View {
     @AppStorage("pendingJoinDraftPath") private var pendingDraftPath = ""
     @AppStorage("pendingJoinPackagePath") private var pendingPackagePath = ""
     @AppStorage("pendingJoinSharePath") private var pendingSharePath = ""
+    @AppStorage("pendingExistingPreviousPath") private var pendingExistingPreviousPath = ""
+    @AppStorage("pendingExistingStagedPath") private var pendingExistingStagedPath = ""
+    @AppStorage("pendingExistingPackagePath") private var pendingExistingPackagePath = ""
     @State private var keyText = ""
     @State private var deviceName = "iPhone"
     @State private var joining = false
@@ -43,6 +46,18 @@ struct JoinView: View {
                 if joining {
                     ProgressView("参加処理中…")
                     Button("中断", role: .cancel) { cancellation?.cancel() }
+                }
+            }
+            if !directConfigPath.isEmpty {
+                Section("参加済み共有の更新") {
+                    Button("新しい端末の参加を受け取る") { Task { await updateExisting(resume: false) } }
+                        .disabled(joining || !pendingExistingPreviousPath.isEmpty)
+                    if !pendingExistingPreviousPath.isEmpty {
+                        Button("前回の更新を再開") { Task { await updateExisting(resume: true) } }
+                            .disabled(joining)
+                    }
+                    Text("管理端末が参加受付中のときに準備し、管理端末の切り替え通知を受けてからこの端末も切り替えます。")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
             }
             if !status.isEmpty {
@@ -131,4 +146,68 @@ struct JoinView: View {
     }
 
     private enum JoinError: Error { case missingDraft, cancelled }
+
+    private func updateExisting(resume: Bool) async {
+        guard !joining, !directConfigPath.isEmpty else { return }
+        joining = true
+        status = "既存の共有を確認しています…"
+        route = ""
+        let stop = SyncCore.Cancellation()
+        cancellation = stop
+        defer { joining = false; cancellation = nil }
+        do {
+            let support = try FileManager.default.url(for: .applicationSupportDirectory,
+                                                      in: .userDomainMask, appropriateFor: nil, create: true)
+            let state = support.appendingPathComponent("P2PSync", isDirectory: true)
+            let packages = state.appendingPathComponent("JoinPackages", isDirectory: true)
+            try FileManager.default.createDirectory(at: packages, withIntermediateDirectories: true)
+            let previous: URL
+            let package: URL
+            if resume {
+                guard !pendingExistingPreviousPath.isEmpty, !pendingExistingPackagePath.isEmpty
+                    else { throw JoinError.missingDraft }
+                previous = URL(fileURLWithPath: pendingExistingPreviousPath)
+                package = URL(fileURLWithPath: pendingExistingPackagePath, isDirectory: true)
+            } else {
+                previous = URL(fileURLWithPath: directConfigPath, isDirectory: true)
+                    .appendingPathComponent("server.json")
+                package = packages.appendingPathComponent(UUID().uuidString, isDirectory: true)
+                pendingExistingPreviousPath = previous.path
+                pendingExistingPackagePath = package.path
+            }
+            let staged: URL
+            if !pendingExistingStagedPath.isEmpty {
+                staged = URL(fileURLWithPath: pendingExistingStagedPath)
+            } else {
+                status = "管理端末から次の世代を受け取っています…"
+                let received = try await Task.detached(priority: .utility) {
+                    try SyncCore.fetchExistingJoin(configuration: previous, state: state,
+                                                   output: package, cancellation: stop) { message in
+                        Task { @MainActor in route = rtcStatusText(message) }
+                    }
+                }.value
+                staged = URL(fileURLWithPath: received.server_configuration)
+                pendingExistingStagedPath = staged.path
+            }
+            if stop.isCancelled() { throw JoinError.cancelled }
+            status = "管理端末の有効化通知を待っています…"
+            try await Task.detached(priority: .utility) {
+                try SyncCore.applyExistingJoin(previous: previous, staged: staged, state: state,
+                                               cancellation: stop) { message in
+                    Task { @MainActor in route = rtcStatusText(message) }
+                }
+            }.value
+            let newFolder = staged.deletingLastPathComponent().path
+            let oldFolder = previous.deletingLastPathComponent().path
+            if writerConfigPath == oldFolder { writerConfigPath = newFolder }
+            directConfigPath = newFolder
+            pendingExistingPreviousPath = ""
+            pendingExistingStagedPath = ""
+            pendingExistingPackagePath = ""
+            status = "新しい世代を検証して切り替えました。受信・配信を再開できます。"
+        } catch {
+            status = stop.isCancelled() ? "更新を中断しました。前回の更新を再開できます。" :
+                "更新を完了できませんでした。管理端末の受付状態と、この端末の同期状態を確認して再開してください。旧世代の設定は保持しています。"
+        }
+    }
 }
