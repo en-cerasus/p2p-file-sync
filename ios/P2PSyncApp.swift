@@ -68,7 +68,7 @@ private enum BackgroundSync {
     }
 }
 
-private final class BridgeReady: @unchecked Sendable {
+final class BridgeReady: @unchecked Sendable {
     private let lock = NSLock()
     private var result: Bool?
 
@@ -85,7 +85,7 @@ private final class BridgeReady: @unchecked Sendable {
     }
 }
 
-private func waitForBridge(_ ready: BridgeReady,
+func waitForBridge(_ ready: BridgeReady,
                            cancellation: SyncCore.Cancellation) async -> Bool {
     for _ in 0..<80 {
         if cancellation.isCancelled() || Task.isCancelled { return false }

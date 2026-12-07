@@ -23,6 +23,16 @@ struct JoinView: View {
     @State private var status = ""
     @State private var route = ""
 
+    private var joinedConfigFolder: URL? {
+        guard !directConfigPath.isEmpty else { return nil }
+        let folder = URL(fileURLWithPath: directConfigPath, isDirectory: true)
+        let base = folder.deletingLastPathComponent().lastPathComponent == "generations"
+            ? folder.deletingLastPathComponent().deletingLastPathComponent()
+            : folder
+        return FileManager.default.fileExists(atPath: base.appendingPathComponent("join-request.bin").path)
+            ? folder : nil
+    }
+
     var body: some View {
         Form {
             Section("共有に参加") {
@@ -48,15 +58,17 @@ struct JoinView: View {
                     Button("中断", role: .cancel) { cancellation?.cancel() }
                 }
             }
-            if !directConfigPath.isEmpty {
+            if joinedConfigFolder != nil {
                 Section("参加済み共有の更新") {
+                    Button("現在の共有履歴を更新") { Task { await catchUpExisting() } }
+                        .disabled(joining)
                     Button("新しい端末の参加を受け取る") { Task { await updateExisting(resume: false) } }
                         .disabled(joining || !pendingExistingPreviousPath.isEmpty)
                     if !pendingExistingPreviousPath.isEmpty {
                         Button("前回の更新を再開") { Task { await updateExisting(resume: true) } }
                             .disabled(joining)
                     }
-                    Text("管理端末が参加受付中のときに準備し、管理端末の切り替え通知を受けてからこの端末も切り替えます。")
+                    Text("まず管理端末が通常配信中に履歴を更新します。参加受付中に次の世代を準備し、切り替え通知を受けてからこの端末も切り替えます。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
@@ -147,8 +159,53 @@ struct JoinView: View {
 
     private enum JoinError: Error { case missingDraft, cancelled }
 
+    private func catchUpExisting() async {
+        guard !joining, let folder = joinedConfigFolder else { return }
+        joining = true
+        status = "共有履歴を更新しています…"
+        route = ""
+        let stop = SyncCore.Cancellation()
+        cancellation = stop
+        defer { joining = false; cancellation = nil }
+        do {
+            let support = try FileManager.default.url(for: .applicationSupportDirectory,
+                                                      in: .userDomainMask, appropriateFor: nil, create: true)
+            let state = support.appendingPathComponent("P2PSync", isDirectory: true)
+            try FileManager.default.createDirectory(at: state, withIntermediateDirectories: true)
+            let rtc = folder.appendingPathComponent("rtc.json")
+            guard FileManager.default.fileExists(atPath: rtc.path) else { throw JoinError.missingDraft }
+            let bridgeStop = SyncCore.Cancellation()
+            defer { bridgeStop.cancel() }
+            let ready = BridgeReady()
+            let bridge = Task.detached(priority: .utility) {
+                try? SyncCore.runRTCBridge(configuration: rtc, cancellation: bridgeStop) { message in
+                    if message == "ready" { ready.finish(connected: true) }
+                    if message == "failed" { ready.finish(connected: false) }
+                    if message.hasPrefix("route:") {
+                        Task { @MainActor in route = rtcStatusText(message) }
+                    }
+                }
+                ready.finish(connected: false)
+            }
+            guard await waitForBridge(ready, cancellation: stop) else {
+                throw SyncCore.CoreError.rtcFailed(5)
+            }
+            let added = try await Task.detached(priority: .utility) {
+                try SyncCore.catchUpWriter(configuration: folder.appendingPathComponent("server.json"),
+                                           state: state, peers: folder.appendingPathComponent("direct.json"),
+                                           cancellation: stop)
+            }.value
+            bridgeStop.cancel()
+            await bridge.value
+            status = "共有履歴を更新しました（新しい変更 \(added) 件）。次の世代の準備を開始できます。"
+        } catch {
+            status = stop.isCancelled() ? "履歴の更新を中断しました。" :
+                "共有履歴を更新できませんでした。管理端末の通常配信と接続を確認してください。"
+        }
+    }
+
     private func updateExisting(resume: Bool) async {
-        guard !joining, !directConfigPath.isEmpty else { return }
+        guard !joining, joinedConfigFolder != nil else { return }
         joining = true
         status = "既存の共有を確認しています…"
         route = ""

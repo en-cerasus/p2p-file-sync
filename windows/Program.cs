@@ -42,6 +42,7 @@ internal sealed class SyncWindow : Window
     private readonly Button enterJoinButton = new() { Content = "共有キーで参加", Margin = new Thickness(0, 8, 0, 0) };
     private readonly Button resumeJoinButton = new() { Content = "前回の参加を再開", Margin = new Thickness(0, 8, 0, 0) };
     private readonly Button resumeNoticeButton = new() { Content = "端末への切り替え通知を再開", Margin = new Thickness(0, 8, 0, 0) };
+    private readonly Button catchUpJoinedButton = new() { Content = "参加済み共有の履歴を更新", Margin = new Thickness(0, 8, 0, 0) };
     private readonly Button cancelJoinButton = new() { Content = "参加受付を中断", Margin = new Thickness(0, 8, 0, 0) };
     private readonly TextBlock joinStatus = new() { TextWrapping = TextWrapping.Wrap };
     private readonly Button writerConfigButton = new() { Content = "書き込みピア設定を選択" };
@@ -171,6 +172,7 @@ internal sealed class SyncWindow : Window
         panel.Children.Add(enterJoinButton);
         panel.Children.Add(resumeJoinButton);
         panel.Children.Add(resumeNoticeButton);
+        panel.Children.Add(catchUpJoinedButton);
         panel.Children.Add(cancelJoinButton);
         panel.Children.Add(joinStatus);
         AddPicker(panel, writerConfigButton, writerConfigLabel, "書き込みピア設定が未選択です");
@@ -291,6 +293,7 @@ internal sealed class SyncWindow : Window
         enterJoinButton.Click += async (_, _) => await JoinWithKey(false);
         resumeJoinButton.Click += async (_, _) => await JoinWithKey(true);
         resumeNoticeButton.Click += async (_, _) => await ResumeNotices();
+        catchUpJoinedButton.Click += async (_, _) => await CatchUpJoinedPeer();
         cancelJoinButton.Click += (_, _) =>
         {
             joinCancellation?.Cancel();
@@ -914,6 +917,81 @@ internal sealed class SyncWindow : Window
         }
     }
 
+    private string? JoinedConfigDirectory()
+    {
+        if (configuration is not string config || Path.GetFileName(config) != "direct.json") return null;
+        var folder = Path.GetDirectoryName(config);
+        if (folder is null) return null;
+        var parent = Path.GetDirectoryName(folder);
+        var baseFolder = Path.GetFileName(parent) == "generations" && parent is not null
+            ? Path.GetDirectoryName(parent) : folder;
+        return baseFolder is not null && File.Exists(Path.Combine(baseFolder, "join-request.bin"))
+            ? folder : null;
+    }
+
+    private async Task CatchUpJoinedPeer()
+    {
+        var folder = JoinedConfigDirectory();
+        if (closing || joining || syncing || writerServing || folder is null) return;
+        var config = Path.Combine(folder, "server.json");
+        var peers = Path.Combine(folder, "direct.json");
+        var rtc = Path.Combine(folder, "rtc.json");
+        if (!File.Exists(config) || !File.Exists(rtc))
+        {
+            joinStatus.Text = "参加済み共有の設定が見つかりません。";
+            return;
+        }
+        var state = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "P2PSync");
+        joining = true;
+        joinCancellation = new CancellationTokenSource();
+        using var bridgeStop = CancellationTokenSource.CreateLinkedTokenSource(joinCancellation.Token);
+        UpdateControls();
+        Task<int>? bridge = null;
+        try
+        {
+            joinStatus.Text = "管理端末の通常配信に接続しています…";
+            var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            bridge = Task.Run(() =>
+            {
+                var status = SyncCore.RunRtcBridge(rtc, bridgeStop.Token, phase =>
+                {
+                    if (phase == "ready") ready.TrySetResult();
+                    if (phase == "failed") ready.TrySetException(new IOException("WebRTC 接続に失敗しました。"));
+                    if (phase.StartsWith("route:"))
+                        Dispatcher.BeginInvoke(() => joinStatus.Text = SyncCore.RtcStatusText(phase));
+                });
+                ready.TrySetException(new IOException($"WebRTC 接続が終了しました: {status}"));
+                return status;
+            });
+            var completed = await Task.WhenAny(ready.Task,
+                Task.Delay(TimeSpan.FromSeconds(20), joinCancellation.Token));
+            if (completed != ready.Task) throw new IOException("WebRTC 接続がタイムアウトしました。");
+            await ready.Task;
+            var fetched = await Task.Run(() => SyncCore.CatchUpWriter(config, state, peers,
+                joinCancellation.Token));
+            joinStatus.Text = fetched.Status == 0
+                ? $"共有履歴を更新しました（新しい変更 {fetched.EventsAdded} 件）。次の世代を準備できます。"
+                : fetched.Status == 7 ? "履歴の更新を中断しました。" :
+                    "共有履歴を更新できませんでした。管理端末の通常配信を確認してください。";
+        }
+        catch (Exception error) when (error is IOException or OperationCanceledException or
+            DllNotFoundException or EntryPointNotFoundException or BadImageFormatException)
+        {
+            joinStatus.Text = joinCancellation.IsCancellationRequested ? "履歴の更新を中断しました。" :
+                "共有履歴を更新できませんでした。管理端末の通常配信と接続を確認してください。";
+        }
+        finally
+        {
+            bridgeStop.Cancel();
+            if (bridge is not null) await Task.WhenAny(bridge, Task.Delay(TimeSpan.FromSeconds(5)));
+            joinCancellation.Dispose();
+            joinCancellation = null;
+            joining = false;
+            UpdateControls();
+        }
+    }
+
     private void ChoosePath(Action choose)
     {
         syncTimer.Stop();
@@ -1046,6 +1124,7 @@ internal sealed class SyncWindow : Window
             && pendingJoinPackage is not null && pendingJoinShare is not null;
         resumeNoticeButton.IsEnabled = !busy && !writerServing && pendingNoticeConfig is not null
             && pendingNoticePeers.Length > 0 && writerState is not null;
+        catchUpJoinedButton.IsEnabled = !busy && !writerServing && JoinedConfigDirectory() is not null;
         cancelJoinButton.IsEnabled = joining && joinCancellation?.IsCancellationRequested == false;
         writerSourceButton.IsEnabled = !busy && !writerServing;
         refreshWriterButton.IsEnabled = !busy && !writerServing && writerConfiguration is not null

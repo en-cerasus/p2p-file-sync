@@ -1521,6 +1521,28 @@ mod tests {
         drop(Sender::open(&first_stage.configuration, &state).unwrap());
         assert!(Sender::open(&share.server_configuration, &state).is_err());
 
+        // A reader's serving cache must also catch up before it can stage a
+        // later join. This is the state used by both GUI receiver and peer
+        // generation switching, even though the reader cannot publish.
+        let later = root.path().join("later.tja");
+        fs::write(&later, b"later song").unwrap();
+        let mut active_manager = Sender::open(&first_stage.configuration, &state).unwrap();
+        active_manager.publish(&later).unwrap();
+        let listener = TcpListener::bind(share.bind).unwrap();
+        let server = std::thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            active_manager.serve(socket).unwrap();
+        });
+        let mut local_direct: serde_json::Value = serde_json::from_slice(
+            &fs::read(&joined.direct_configuration).unwrap()).unwrap();
+        local_direct["address"] = share.bind.to_string().into();
+        let catch_up_config = joined.direct_configuration.parent().unwrap().join("catch-up-direct.json");
+        fs::write(&catch_up_config, serde_json::to_vec(&local_direct).unwrap()).unwrap();
+        let mut reader = Sender::open(&joined.server_configuration, &joined_state).unwrap();
+        assert!(reader.catch_up(&catch_up_config).unwrap() >= 1);
+        drop(reader);
+        server.join().unwrap();
+
         let second = issue_invitation(&first_stage.configuration, Role::Writer, 600,
             DEFAULT_SIGNAL_URL).unwrap();
         let second_draft = root.path().join("second-draft");
