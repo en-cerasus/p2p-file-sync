@@ -24,6 +24,7 @@ use crate::provision::{self, StartedJoin};
 
 const ALPN: &[u8] = b"p2p-file-sync/join/1";
 const MAGIC: &[u8; 16] = b"P2PSYNC-JOIN-1\0\0";
+const VERIFIED_RECEIPT: u8 = 1;
 const MAX_FILES: u32 = 100_000;
 const MAX_TOTAL: u64 = 1 << 40;
 
@@ -305,7 +306,13 @@ pub fn serve_once(
         if registration.device.is_empty() {
             bail!("missing registered device");
         }
-        send_package(&mut stream, &package)
+        send_package(&mut stream, &package)?;
+        let mut receipt = [0];
+        stream.read_exact(&mut receipt)?;
+        if receipt != [VERIFIED_RECEIPT] {
+            bail!("joining device did not confirm the verified package");
+        }
+        Ok(())
     })();
     if outcome.is_err() {
         let _ = stream.write_all(&[1]);
@@ -341,10 +348,15 @@ pub fn fetch_package(draft: &Path, address: SocketAddr, output: &Path) -> Result
     }
     let temporary = tempfile::Builder::new()
         .prefix(".p2psync-received-")
-        .tempdir_in(parent)?;
+        .tempdir_in(&parent)?;
     receive_package(&mut stream, temporary.path())?;
     provision::verify_join_package(draft, temporary.path())?;
     fs::rename(temporary.path(), &output)?;
+    #[cfg(unix)]
+    File::open(&parent)?.sync_all()?;
+    // Confirm only after the verified package is at its final path.
+    stream.write_all(&[VERIFIED_RECEIPT])?;
+    stream.flush()?;
     Ok(output)
 }
 
@@ -454,6 +466,37 @@ mod tests {
             std::thread::spawn(move || serve_once(&config, &state, &room, listener));
         assert!(fetch_package(&draft, address, &root.path().join("received")).is_err());
         assert!(!root.path().join("received").exists());
+        assert!(manager_thread.join().unwrap().is_err());
+    }
+
+    #[test]
+    fn manager_does_not_confirm_an_unacknowledged_join() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = provision::create_share(&root.path().join("manager"), "Windows").unwrap();
+        let invite = provision::issue_invitation(
+            &manager.server_configuration,
+            Role::Reader,
+            600,
+            provision::DEFAULT_SIGNAL_URL,
+        )
+        .unwrap();
+        let draft = root.path().join("draft");
+        let started = provision::begin_join(&invite.key, "iPhone", &draft).unwrap();
+        let state = root.path().join("state");
+        drop(Sender::open(&manager.server_configuration, &state).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let manager_thread = std::thread::spawn(move || {
+            serve_once(&manager.server_configuration, &state, &invite.room, listener)
+        });
+        let tcp = TcpStream::connect(address).unwrap();
+        let mut client = secure_stream_client(tcp, decode_pin(&started.manager_certificate_pin).unwrap()).unwrap();
+        let request = fs::read(draft.join("join-request.bin")).unwrap();
+        client.write_all(MAGIC).unwrap();
+        client.write_all(&(request.len() as u32).to_be_bytes()).unwrap();
+        client.write_all(&request).unwrap();
+        receive_package(&mut client, &root.path().join("incomplete-receipt")).unwrap();
+        drop(client);
         assert!(manager_thread.join().unwrap().is_err());
     }
 
