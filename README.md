@@ -20,7 +20,7 @@ WindowsとiOSでは同じ候補から移動後の実ファイルを選び、元�
 
 RustのMSVCツールチェーン、Visual StudioのC++ビルドツールとWindows SDK、.NET 10 SDKが必要です。
 
-GitHub Actionsの「Test and build Windows client」はWindows/コアのmain更新時と手動起動時にRust試験と自己完結型 `win-x64` 発行を行い、`P2PSync-Windows` 成果物へGUI EXE、Rust DLL、手動設定用CLIを保存します。自己完結型配布への変更はCI検証中です。インストーラーとコード署名は未実装です。
+GitHub Actionsの「Test and build Windows client」はWindows/コアのmain更新時と手動起動時にRust試験と自己完結型 `win-x64` 発行を行い、`P2PSync-Windows` 成果物へGUI EXE、Rust DLL、手動設定用CLIを保存します。3タブ画面を含むCI #30は成功し、成果物のZIP検査とWindows上での起動確認を行いました。インストーラーとコード署名は未実装です。
 
 ```powershell
 cargo test --locked --workspace
