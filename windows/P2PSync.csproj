@@ -11,6 +11,7 @@
     <None Include="../target/release/p2p_sync_core.dll"
           Link="p2p_sync_core.dll"
           CopyToOutputDirectory="Always"
-          CopyToPublishDirectory="Always" />
+          CopyToPublishDirectory="Always"
+          ExcludeFromSingleFile="true" />
   </ItemGroup>
 </Project>

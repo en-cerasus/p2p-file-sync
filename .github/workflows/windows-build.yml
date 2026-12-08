@@ -34,6 +34,7 @@ jobs:
           cargo build --locked --release -p p2p-sync-core --lib
           cargo build --locked --release -p p2p-sync-core --bin p2p-send
           dotnet publish windows/P2PSync.csproj --configuration Release --runtime win-x64 --self-contained true -p:PublishSingleFile=true --output target/windows-publish
+          Copy-Item target/release/p2p_sync_core.dll target/windows-publish/ -Force
           Copy-Item target/release/p2p-send.exe target/windows-publish/
           if (-not (Test-Path 'target/windows-publish/P2PSync.exe')) {
             throw 'Windows GUI executable was not produced.'
