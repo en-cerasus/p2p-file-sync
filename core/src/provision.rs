@@ -1166,6 +1166,122 @@ pub fn stage_join_generation(configuration: &Path, state_root: &Path, room: &str
         generation, device: prepared.device, checkpoint_files: count })
 }
 
+#[derive(Debug, Deserialize, Serialize)]
+struct StagedRevocationManifest {
+    removed_peer: String,
+    generation: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct StagedPeerRevocation {
+    pub configuration: PathBuf,
+    pub generation: u64,
+    pub removed_peer: String,
+    pub checkpoint_files: usize,
+}
+
+/// Prepare a signed generation without one registered peer. This only creates
+/// private staged files; the active generation remains unchanged until the
+/// remaining peers have received and verified the same transition.
+pub fn stage_peer_revocation(configuration: &Path, state_root: &Path, removed_peer: &str)
+    -> Result<StagedPeerRevocation>
+{
+    let removed = parse_hex::<32>(removed_peer)?;
+    let removed_peer = hex(&removed);
+    let root = configuration.parent().context("server configuration has no parent")?;
+    let base = if root.file_name().is_some_and(|name| name.to_string_lossy().parse::<u64>().is_ok())
+        && root.parent().and_then(Path::file_name).is_some_and(|name| name == "generations") {
+        root.parent().and_then(Path::parent).context("missing share root")?
+    } else { root };
+    let generations = base.join("generations");
+    fs::create_dir_all(&generations)?;
+    let lock = OpenOptions::new().read(true).write(true).create(true)
+        .truncate(false).open(base.join(".generation-stage.lock"))?;
+    lock.lock()?;
+    let old_bytes = read_limited(configuration, 256 * 1024)?;
+    let mut next: serde_json::Value = serde_json::from_slice(&old_bytes)?;
+    let metadata: serde_json::Value = serde_json::from_slice(&read_limited(&root.join("share.json"), 4096)?)?;
+    let manager = metadata["peer"].as_str().context("missing local peer")?;
+    if removed_peer == manager { bail!("manager cannot remove itself"); }
+    if next["share"] != metadata["share"] { bail!("share metadata mismatch"); }
+    let generation = next["generation"].as_u64().context("invalid share generation")?
+        .checked_add(1).context("generation overflow")?;
+    let members = next["members"].as_object_mut().context("invalid member roster")?;
+    if members.remove(&removed_peer).is_none() { bail!("peer is not registered"); }
+    let identities = next["client_identities"].as_object_mut()
+        .context("invalid client identities")?;
+    let pin = identities.remove(&removed_peer).context("missing peer certificate pin")?;
+    let pin = pin.as_str().context("invalid peer certificate pin")?;
+    let pins = next["client_pins"].as_array_mut().context("invalid client pins")?;
+    let before = pins.len();
+    pins.retain(|entry| entry.as_str() != Some(pin));
+    if before - pins.len() != 1 { bail!("peer certificate pin is not unique"); }
+    if let Some(names) = next["member_names"].as_object_mut() {
+        names.remove(&removed_peer);
+    }
+    next["generation"] = generation.into();
+    next["migration"] = json!({
+        "previous_server": "previous-server.json",
+        "administrator_public_key": "authority-public.bin",
+        "bundle": "migration",
+    });
+    let next_bytes = serde_json::to_vec_pretty(&next)?;
+    let authority_seed: [u8; 32] = fs::read(root.join("authority-key.bin"))?.try_into()
+        .map_err(|_| anyhow::anyhow!("invalid authority key"))?;
+    let authority = SigningKey::from_bytes(&authority_seed).verifying_key().to_bytes();
+    if metadata["authority"].as_str() != Some(hex(&authority).as_str()) {
+        bail!("authority key mismatch");
+    }
+    let output = generations.join(generation.to_string());
+    if output.try_exists()? {
+        let manifest: StagedRevocationManifest = serde_json::from_slice(
+            &read_limited(&output.join("stage-revoke.json"), 4096)?)?;
+        if manifest.removed_peer != removed_peer || manifest.generation != generation
+            || read_limited(&output.join("previous-server.json"), 256 * 1024)? != old_bytes
+            || read_limited(&output.join("server.json"), 256 * 1024)? != next_bytes {
+            bail!("next generation belongs to a different change");
+        }
+        let count = host::verify_generation_bundle(&output.join("previous-server.json"),
+            &output.join("server.json"), &output.join("authority-public.bin"),
+            &output.join("migration"))
+            .map_err(|error| anyhow::anyhow!("invalid staged revocation: {error:?}"))?;
+        let mut sender = Sender::open(configuration, state_root)
+            .map_err(|error| anyhow::anyhow!("open current generation: {error:?}"))?;
+        if !sender.staged_generation_is_current(&output.join("migration/checkpoint.bin"))
+            .map_err(|error| anyhow::anyhow!("check current generation: {error:?}"))? {
+            bail!("current generation changed after revocation staging");
+        }
+        return Ok(StagedPeerRevocation { configuration: output.join("server.json"),
+            generation, removed_peer, checkpoint_files: count });
+    }
+    let stage = tempfile::Builder::new().prefix(".p2psync-revocation-")
+        .tempdir_in(&generations)?;
+    let staged = stage.path();
+    for name in ["ca.der", "ca-key.der", "certificate.der", "private-key.der",
+        "event-key.bin", "authority-key.bin", "share.json", "rtc.json"] {
+        write_new(&staged.join(name), &fs::read(root.join(name))?)?;
+    }
+    write_new(&staged.join("previous-server.json"), &old_bytes)?;
+    write_new(&staged.join("authority-public.bin"), &authority)?;
+    write_new(&staged.join("stage-revoke.json"), &serde_json::to_vec(
+        &StagedRevocationManifest { removed_peer: removed_peer.clone(), generation })?)?;
+    let next_configuration = staged.join("server.json");
+    write_new(&next_configuration, &next_bytes)?;
+    let mut sender = Sender::open(configuration, state_root)
+        .map_err(|error| anyhow::anyhow!("open current generation: {error:?}"))?;
+    let count = sender.prepare_generation(&next_configuration,
+        &root.join("authority-key.bin"), &staged.join("migration"))
+        .map_err(|error| anyhow::anyhow!("prepare revoked generation: {error:?}"))?;
+    drop(sender);
+    host::verify_generation_bundle(&staged.join("previous-server.json"),
+        &next_configuration, &staged.join("authority-public.bin"),
+        &staged.join("migration"))
+        .map_err(|error| anyhow::anyhow!("verify revoked generation: {error:?}"))?;
+    fs::rename(staged, &output)?;
+    Ok(StagedPeerRevocation { configuration: output.join("server.json"),
+        generation, removed_peer, checkpoint_files: count })
+}
+
 pub fn prepare_registration(configuration: &Path, request_wire: &[u8])
     -> Result<PreparedRegistration>
 {
@@ -1430,6 +1546,47 @@ pub fn create_share(output: &Path, display_name: &str) -> Result<CreatedShare> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peer_revocation_stages_signed_generation_without_switching_or_deleting_data() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = create_share(&root.path().join("share"), "Windows").unwrap();
+        let state = root.path().join("state");
+        let source = root.path().join("song.tja");
+        fs::write(&source, b"existing song").unwrap();
+        let mut sender = Sender::open(&manager.server_configuration, &state).unwrap();
+        sender.publish(&source).unwrap();
+        drop(sender);
+        let issued = issue_invitation(&manager.server_configuration, Role::Writer,
+            600, DEFAULT_SIGNAL_URL).unwrap();
+        let draft = root.path().join("draft");
+        let joining = begin_join(&issued.key, "iPhone", &draft).unwrap();
+        prepare_registration(&manager.server_configuration,
+            &fs::read(draft.join("join-request.bin")).unwrap()).unwrap();
+        record_join_delivery_receipt(&manager.server_configuration,
+            &state, &issued.room, &joining.peer).unwrap();
+        let active = activate_ready_join_generation(&manager.server_configuration,
+            &state, &issued.room).unwrap();
+        let old_bytes = fs::read(&active).unwrap();
+        assert!(stage_peer_revocation(&active, &state, &manager.peer).is_err());
+        assert!(stage_peer_revocation(&active, &state, &"ff".repeat(32)).is_err());
+        let staged = stage_peer_revocation(&active, &state, &joining.peer).unwrap();
+        assert_eq!(staged.generation, 3);
+        assert_eq!(staged.removed_peer, joining.peer);
+        assert_eq!(staged.checkpoint_files, 1);
+        let next: serde_json::Value = serde_json::from_slice(
+            &fs::read(&staged.configuration).unwrap()).unwrap();
+        assert!(next["members"].get(&joining.peer).is_none());
+        assert!(next["member_names"].get(&joining.peer).is_none());
+        assert!(next["client_identities"].get(&joining.peer).is_none());
+        assert_eq!(next["client_pins"].as_array().unwrap().len(), 0);
+        assert_eq!(fs::read(&active).unwrap(), old_bytes);
+        assert_eq!(fs::read(&source).unwrap(), b"existing song");
+        drop(Sender::open(&active, &state).unwrap());
+        let retried = stage_peer_revocation(&active, &state, &joining.peer).unwrap();
+        assert_eq!(retried.configuration, staged.configuration);
+        assert_eq!(retried.checkpoint_files, staged.checkpoint_files);
+    }
 
     #[test]
     fn join_activation_waits_for_matching_durable_receipts() {
