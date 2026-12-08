@@ -481,26 +481,28 @@ struct DirectSyncView: View {
                 }
                 Button("同期を開始") { Task { await sync() } }
                     .disabled(configFolder == nil)
-                Button("履歴だけを復旧") { Task { await recoverHistory() } }
-                    .disabled(configFolder == nil)
-                Button("復帰前の差分を確認") { Task { await previewRejoin() } }
-                    .disabled(configFolder == nil)
-                Button("復帰前のデータを退避") { Task { await archiveRejoin() } }
-                    .disabled(configFolder == nil)
-                Button("復帰用データを取得・検証") { Task { await stageRejoin() } }
-                    .disabled(configFolder == nil || rejoinArchivePath.isEmpty ||
-                              rejoinArchiveConfig != configFolder?.path)
-                Button("検証済みの復帰先を準備") { Task { await prepareRejoin() } }
-                    .disabled(configFolder == nil || rejoinArchivePath.isEmpty ||
-                              rejoinArchiveConfig != configFolder?.path ||
-                              !FileManager.default.fileExists(atPath: rejoinArchivePath + ".staged.db") ||
-                              !FileManager.default.fileExists(atPath: rejoinArchivePath + ".staged-files"))
-                Button("復帰先に切り替える") { Task { await switchRejoin(resume: false) } }
-                    .disabled(configFolder == nil || rejoinPreparedDestination.isEmpty ||
-                              rejoinPreparedState.isEmpty ||
-                              rejoinArchiveConfig != configFolder?.path)
-                Button("中断した復帰を再開") { Task { await switchRejoin(resume: true) } }
-                    .disabled(configFolder == nil)
+                DisclosureGroup("履歴の復旧・受信先の再参加") {
+                    Button("履歴だけを復旧") { Task { await recoverHistory() } }
+                        .disabled(configFolder == nil)
+                    Button("復帰前の差分を確認") { Task { await previewRejoin() } }
+                        .disabled(configFolder == nil)
+                    Button("復帰前のデータを退避") { Task { await archiveRejoin() } }
+                        .disabled(configFolder == nil)
+                    Button("復帰用データを取得・検証") { Task { await stageRejoin() } }
+                        .disabled(configFolder == nil || rejoinArchivePath.isEmpty ||
+                                  rejoinArchiveConfig != configFolder?.path)
+                    Button("検証済みの復帰先を準備") { Task { await prepareRejoin() } }
+                        .disabled(configFolder == nil || rejoinArchivePath.isEmpty ||
+                                  rejoinArchiveConfig != configFolder?.path ||
+                                  !FileManager.default.fileExists(atPath: rejoinArchivePath + ".staged.db") ||
+                                  !FileManager.default.fileExists(atPath: rejoinArchivePath + ".staged-files"))
+                    Button("復帰先に切り替える") { Task { await switchRejoin(resume: false) } }
+                        .disabled(configFolder == nil || rejoinPreparedDestination.isEmpty ||
+                                  rejoinPreparedState.isEmpty ||
+                                  rejoinArchiveConfig != configFolder?.path)
+                    Button("中断した復帰を再開") { Task { await switchRejoin(resume: true) } }
+                        .disabled(configFolder == nil)
+                }
             }
             .disabled(syncing)
 

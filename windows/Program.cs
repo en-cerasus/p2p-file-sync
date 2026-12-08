@@ -183,19 +183,26 @@ internal sealed class SyncWindow : Window
         syncButton.HorizontalAlignment = HorizontalAlignment.Left;
         panel.Children.Add(syncButton);
         recoverReceiverButton.HorizontalAlignment = HorizontalAlignment.Left;
-        panel.Children.Add(recoverReceiverButton);
+        var recoveryPanel = new StackPanel();
+        recoveryPanel.Children.Add(recoverReceiverButton);
         previewReceiverRejoinButton.HorizontalAlignment = HorizontalAlignment.Left;
         archiveReceiverRejoinButton.HorizontalAlignment = HorizontalAlignment.Left;
         stageReceiverRejoinButton.HorizontalAlignment = HorizontalAlignment.Left;
         prepareReceiverRejoinButton.HorizontalAlignment = HorizontalAlignment.Left;
         activateReceiverRejoinButton.HorizontalAlignment = HorizontalAlignment.Left;
         resumeReceiverRejoinButton.HorizontalAlignment = HorizontalAlignment.Left;
-        panel.Children.Add(previewReceiverRejoinButton);
-        panel.Children.Add(archiveReceiverRejoinButton);
-        panel.Children.Add(stageReceiverRejoinButton);
-        panel.Children.Add(prepareReceiverRejoinButton);
-        panel.Children.Add(activateReceiverRejoinButton);
-        panel.Children.Add(resumeReceiverRejoinButton);
+        recoveryPanel.Children.Add(previewReceiverRejoinButton);
+        recoveryPanel.Children.Add(archiveReceiverRejoinButton);
+        recoveryPanel.Children.Add(stageReceiverRejoinButton);
+        recoveryPanel.Children.Add(prepareReceiverRejoinButton);
+        recoveryPanel.Children.Add(activateReceiverRejoinButton);
+        recoveryPanel.Children.Add(resumeReceiverRejoinButton);
+        panel.Children.Add(new Expander
+        {
+            Header = "履歴の復旧・受信先の再参加",
+            Content = recoveryPanel,
+            Margin = new Thickness(0, 8, 0, 0),
+        });
         panel.Children.Add(cancelButton);
         panel.Children.Add(autoSync);
         panel.Children.Add(result);
