@@ -366,6 +366,22 @@ int32_t p2p_sync_join_serve_existing_v1(const uint8_t *config, size_t config_len
                                          const uint8_t *peer, size_t peer_len,
                                          p2p_sync_originals_callback status,
                                          p2p_sync_cancel_callback cancellation, void *context);
+/* Revocation is staged without switching the active generation. Every
+   retained remote peer must acknowledge it before activation. */
+int32_t p2p_sync_revoke_readiness_v1(const uint8_t *config, size_t config_len,
+                                    const uint8_t *state, size_t state_len,
+                                    const uint8_t *removed, size_t removed_len,
+                                    p2p_sync_originals_callback result, void *context);
+int32_t p2p_sync_revoke_serve_existing_v1(const uint8_t *config, size_t config_len,
+                                          const uint8_t *state, size_t state_len,
+                                          const uint8_t *removed, size_t removed_len,
+                                          const uint8_t *peer, size_t peer_len,
+                                          p2p_sync_originals_callback status,
+                                          p2p_sync_cancel_callback cancellation, void *context);
+int32_t p2p_sync_revoke_activate_v1(const uint8_t *config, size_t config_len,
+                                   const uint8_t *state, size_t state_len,
+                                   const uint8_t *removed, size_t removed_len,
+                                   p2p_sync_originals_callback next_config, void *context);
 int32_t p2p_sync_join_fetch_existing_v1(const uint8_t *config, size_t config_len,
                                          const uint8_t *state, size_t state_len,
                                          const uint8_t *output, size_t output_len,

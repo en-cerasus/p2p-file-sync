@@ -220,6 +220,74 @@ pub unsafe extern "C" fn p2p_sync_join_serve_existing_v1(
     match outcome { Ok(Ok(())) => OK, Ok(Err(_)) => 4, Err(_) => 6 }
 }
 
+/// Report the remaining registered devices that must receive a signed removal.
+/// # Safety
+/// Inputs are borrowed UTF-8; callback must not unwind or retain JSON.
+#[no_mangle]
+pub unsafe extern "C" fn p2p_sync_revoke_readiness_v1(
+    configuration: *const u8, configuration_len: usize,
+    state: *const u8, state_len: usize, removed: *const u8, removed_len: usize,
+    callback: Option<OriginalsCallback>, context: *mut c_void,
+) -> i32 {
+    let (Some(configuration), Some(state), Some(removed), Some(callback)) = (
+        path(configuration, configuration_len), path(state, state_len),
+        input(removed, removed_len, 64), callback,
+    ) else { return INVALID_ARGUMENT };
+    match catch_unwind(AssertUnwindSafe(||
+        provision::revocation_readiness(configuration, state, removed))) {
+        Ok(Ok(readiness)) => report(readiness, callback, context),
+        Ok(Err(_)) => 4,
+        Err(_) => 6,
+    }
+}
+
+/// Deliver the removal to one retained peer and durably record its receipt.
+/// # Safety
+/// Inputs/callback context remain valid and thread safe for the blocking call.
+#[no_mangle]
+pub unsafe extern "C" fn p2p_sync_revoke_serve_existing_v1(
+    configuration: *const u8, configuration_len: usize,
+    state: *const u8, state_len: usize, removed: *const u8, removed_len: usize,
+    peer: *const u8, peer_len: usize,
+    status: Option<OriginalsCallback>, cancellation: Option<CancellationCallback>,
+    context: *mut c_void,
+) -> i32 {
+    let (Some(configuration), Some(state), Some(removed), Some(peer), Some(status), Some(cancellation)) = (
+        path(configuration, configuration_len), path(state, state_len),
+        input(removed, removed_len, 64), input(peer, peer_len, 64), status, cancellation,
+    ) else { return INVALID_ARGUMENT };
+    let Ok(peer) = provision::parse_hex::<32>(peer) else { return INVALID_ARGUMENT };
+    let context_address = context as usize;
+    let cancelled = || cancellation(context_address as *mut c_void) != 0;
+    let outcome = catch_unwind(AssertUnwindSafe(||
+        join_transport::serve_revocation_to_existing_peer_via_rtc_once(configuration, state,
+            removed, peer, &cancelled, &|message| status(context_address as *mut c_void,
+                message.as_ptr(), message.len()))));
+    if cancelled() { return 7; }
+    match outcome { Ok(Ok(())) => OK, Ok(Err(_)) => 4, Err(_) => 6 }
+}
+
+/// Activate only after every retained remote peer acknowledged the removal.
+/// # Safety
+/// Inputs are borrowed UTF-8; callback must not unwind or retain JSON.
+#[no_mangle]
+pub unsafe extern "C" fn p2p_sync_revoke_activate_v1(
+    configuration: *const u8, configuration_len: usize,
+    state: *const u8, state_len: usize, removed: *const u8, removed_len: usize,
+    callback: Option<OriginalsCallback>, context: *mut c_void,
+) -> i32 {
+    let (Some(configuration), Some(state), Some(removed), Some(callback)) = (
+        path(configuration, configuration_len), path(state, state_len),
+        input(removed, removed_len, 64), callback,
+    ) else { return INVALID_ARGUMENT };
+    match catch_unwind(AssertUnwindSafe(||
+        provision::activate_ready_peer_revocation(configuration, state, removed))) {
+        Ok(Ok(next)) => report(next, callback, context),
+        Ok(Err(_)) => 4,
+        Err(_) => 6,
+    }
+}
+
 /// Stage a received generation for this existing device. No local switch yet.
 /// # Safety
 /// Inputs/callback context remain valid and thread safe for the blocking call.

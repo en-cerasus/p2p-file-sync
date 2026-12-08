@@ -26,6 +26,10 @@ struct JoinView: View {
     @AppStorage("pendingNewNoticeConfigPath") private var pendingNewNoticeConfigPath = ""
     @AppStorage("pendingNewNoticeRoom") private var pendingNewNoticeRoom = ""
     @AppStorage("pendingExistingNoticePeers") private var pendingExistingNoticePeers = ""
+    @AppStorage("pendingRevocationConfigPath") private var pendingRevocationConfigPath = ""
+    @AppStorage("pendingRevocationStatePath") private var pendingRevocationStatePath = ""
+    @AppStorage("pendingRevocationPeer") private var pendingRevocationPeer = ""
+    @AppStorage("pendingRevocationPeers") private var pendingRevocationPeers = ""
     @State private var keyText = ""
     @State private var deviceName = "iPhone"
     @State private var issuedKey = ""
@@ -37,6 +41,8 @@ struct JoinView: View {
     @State private var registeredPeers: [SyncCore.PeerEntry] = []
     @State private var peerGeneration: UInt64 = 0
     @State private var peerStatus = ""
+    @State private var selectedRemovalPeer = ""
+    @State private var confirmRemoval = false
 
     private var peerConfigFolder: URL? {
         let path = !writerConfigPath.isEmpty ? writerConfigPath : directConfigPath
@@ -75,7 +81,7 @@ struct JoinView: View {
                     Toggle("読み書き可能なキー", isOn: $issueWriterKey)
                     Button("参加キーを発行して受付") { Task { await issueManagerKey() } }
                         .disabled(joining || !pendingManagerRoom.isEmpty || !pendingNewNoticeRoom.isEmpty
-                            || !pendingExistingNoticePeers.isEmpty)
+                            || !pendingExistingNoticePeers.isEmpty || !pendingRevocationPeer.isEmpty)
                     if !issuedKey.isEmpty {
                         Text(issuedKey).textSelection(.enabled)
                         Button("キーをコピー") { UIPasteboard.general.string = issuedKey }
@@ -88,6 +94,10 @@ struct JoinView: View {
                     }
                     if !pendingNewNoticeRoom.isEmpty || !pendingExistingNoticePeers.isEmpty {
                         Button("端末への切り替え通知を再開") { Task { await resumeManagerNotices() } }
+                            .disabled(joining)
+                    }
+                    if !pendingRevocationPeer.isEmpty {
+                        Button("登録解除を再開") { Task { await resumeRevocation() } }
                             .disabled(joining)
                     }
                 }
@@ -122,7 +132,7 @@ struct JoinView: View {
                 Section("参加済み共有の更新") {
                     Button("現在の共有履歴を更新") { Task { await catchUpExisting() } }
                         .disabled(joining)
-                    Button("新しい端末の参加を受け取る") { Task { await updateExisting(resume: false) } }
+                    Button("共有の世代更新を受け取る") { Task { await updateExisting(resume: false) } }
                         .disabled(joining || !pendingExistingPreviousPath.isEmpty)
                     if !pendingExistingPreviousPath.isEmpty {
                         Button("前回の更新を再開") { Task { await updateExisting(resume: true) } }
@@ -142,6 +152,15 @@ struct JoinView: View {
                             Text(String(peer.peer.prefix(12)) + "・" +
                                 (peer.role == "Writer" ? "読み書き可能" : "読み取り専用"))
                                 .font(.caption).foregroundStyle(.secondary)
+                            if managerFolder != nil && !peer.local {
+                                Button("この端末を登録解除", role: .destructive) {
+                                    selectedRemovalPeer = peer.peer
+                                    confirmRemoval = true
+                                }
+                                .disabled(joining || !pendingManagerRoom.isEmpty ||
+                                    !pendingExistingNoticePeers.isEmpty || !pendingNewNoticeRoom.isEmpty ||
+                                    !pendingRevocationPeer.isEmpty)
+                            }
                         }
                     }
                     if !peerStatus.isEmpty { Text(peerStatus).font(.caption).foregroundStyle(.secondary) }
@@ -157,6 +176,13 @@ struct JoinView: View {
         .navigationTitle("参加")
         .onChange(of: phase) { _, newPhase in
             if newPhase != .active { cancellation?.cancel() }
+        }
+        .confirmationDialog("端末の登録解除", isPresented: $confirmRemoval, titleVisibility: .visible) {
+            Button("登録解除を開始", role: .destructive) {
+                Task { await startRevocation(peer: selectedRemovalPeer) }
+            }
+        } message: {
+            Text("残る端末が次世代を受け取るまで切り替えません。オフライン端末がある場合は後で再開できます。")
         }
     }
 
@@ -419,6 +445,96 @@ struct JoinView: View {
         pendingNewNoticeConfigPath = ""
         issuedKey = ""
         status = "全端末の切り替えを確認しました。新しい世代で配信できます。"
+    }
+
+    private func startRevocation(peer: String) async {
+        guard !joining, let folder = managerFolder,
+              pendingManagerRoom.isEmpty, pendingExistingNoticePeers.isEmpty,
+              pendingNewNoticeRoom.isEmpty, pendingRevocationPeer.isEmpty,
+              registeredPeers.contains(where: { $0.peer == peer && !$0.local }) else { return }
+        joining = true
+        let stop = SyncCore.Cancellation()
+        cancellation = stop
+        defer { joining = false; cancellation = nil }
+        do {
+            let config = folder.appendingPathComponent("server.json")
+            let state = try managerStateFolder()
+            pendingRevocationConfigPath = config.path
+            pendingRevocationStatePath = state.path
+            pendingRevocationPeer = peer
+            pendingRevocationPeers = ""
+            try await continueRevocation(config: config, state: state, peer: peer, stop: stop)
+        } catch {
+            status = stop.isCancelled() ? "登録解除を中断しました。後で再開できます。" :
+                "登録解除を完了できませんでした。旧設定を保持して後で再開できます。"
+        }
+    }
+
+    private func resumeRevocation() async {
+        guard !joining, !pendingRevocationConfigPath.isEmpty,
+              !pendingRevocationStatePath.isEmpty, !pendingRevocationPeer.isEmpty else { return }
+        joining = true
+        let stop = SyncCore.Cancellation()
+        cancellation = stop
+        defer { joining = false; cancellation = nil }
+        do {
+            try await continueRevocation(
+                config: URL(fileURLWithPath: pendingRevocationConfigPath),
+                state: URL(fileURLWithPath: pendingRevocationStatePath, isDirectory: true),
+                peer: pendingRevocationPeer, stop: stop)
+        } catch {
+            status = stop.isCancelled() ? "登録解除を中断しました。後で再開できます。" :
+                "登録解除を再開できませんでした。端末の状態を確認してください。"
+        }
+    }
+
+    private func continueRevocation(config: URL, state: URL, peer: String,
+                                    stop: SyncCore.Cancellation) async throws {
+        status = "残る端末の受領状態を確認しています…"
+        guard var readiness = try? await Task.detached(priority: .utility, operation: {
+            try SyncCore.revocationReadiness(configuration: config, state: state, removedPeer: peer)
+        }).value else {
+            let active = try await Task.detached(priority: .utility) {
+                try SyncCore.activateRevocation(configuration: config, state: state, removedPeer: peer)
+            }.value
+            try await finishRevocation(active: active, state: state, stop: stop)
+            return
+        }
+        pendingRevocationPeers = readiness.existing.joined(separator: ",")
+        for remaining in readiness.missing {
+            if stop.isCancelled() { throw JoinError.cancelled }
+            status = "残る端末 \(remaining.prefix(12)) の準備を待っています…"
+            try await Task.detached(priority: .utility) {
+                try SyncCore.serveRevocation(configuration: config, state: state,
+                    removedPeer: peer, peer: remaining, cancellation: stop) { message in
+                    Task { @MainActor in route = rtcStatusText(message) }
+                }
+            }.value
+        }
+        readiness = try await Task.detached(priority: .utility) {
+            try SyncCore.revocationReadiness(configuration: config, state: state, removedPeer: peer)
+        }.value
+        guard readiness.ready else { throw JoinError.missingDraft }
+        pendingRevocationPeers = readiness.existing.joined(separator: ",")
+        status = "残る全端末の準備を確認しました。新しい世代を有効化しています…"
+        let active = try await Task.detached(priority: .utility) {
+            try SyncCore.activateRevocation(configuration: config, state: state, removedPeer: peer)
+        }.value
+        try await finishRevocation(active: active, state: state, stop: stop)
+    }
+
+    private func finishRevocation(active: URL, state: URL,
+                                  stop: SyncCore.Cancellation) async throws {
+        writerConfigPath = active.deletingLastPathComponent().path
+        pendingNewNoticeConfigPath = active.path
+        pendingExistingNoticePeers = pendingRevocationPeers
+        pendingRevocationConfigPath = ""
+        pendingRevocationStatePath = ""
+        pendingRevocationPeer = ""
+        pendingRevocationPeers = ""
+        try await notifyManagerPeers(state: state, stop: stop)
+        await loadPeers()
+        status = "登録解除を有効化し、残る全端末の切り替えを確認しました。"
     }
 
     private func loadPeers() async {

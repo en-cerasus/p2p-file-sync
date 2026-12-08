@@ -139,6 +139,97 @@ enum SyncCore {
         return try JSONDecoder().decode(JoinReadiness.self, from: json)
     }
 
+    static func revocationReadiness(configuration: URL, state: URL,
+                                    removedPeer: String) throws -> JoinReadiness {
+        let a = Array(configuration.path.utf8)
+        let b = Array(state.path.utf8)
+        let c = Array(removedPeer.utf8)
+        var report = WriterReportContext(json: nil)
+        let result = withUnsafeMutablePointer(to: &report) { context in
+            a.withUnsafeBufferPointer { config in
+                b.withUnsafeBufferPointer { stateBytes in
+                    c.withUnsafeBufferPointer { removed in
+                        p2p_sync_revoke_readiness_v1(config.baseAddress, config.count,
+                            stateBytes.baseAddress, stateBytes.count,
+                            removed.baseAddress, removed.count,
+                            { context, data, length in
+                                guard let context, let data else { return }
+                                context.assumingMemoryBound(to: WriterReportContext.self).pointee.json =
+                                    Data(bytes: data, count: length)
+                            }, UnsafeMutableRawPointer(context))
+                    }
+                }
+            }
+        }
+        guard result == P2P_SYNC_OK else { throw CoreError.joinFailed(result) }
+        guard let json = report.json else { throw CoreError.missingWriterReport }
+        return try JSONDecoder().decode(JoinReadiness.self, from: json)
+    }
+
+    static func activateRevocation(configuration: URL, state: URL,
+                                   removedPeer: String) throws -> URL {
+        let a = Array(configuration.path.utf8)
+        let b = Array(state.path.utf8)
+        let c = Array(removedPeer.utf8)
+        var report = WriterReportContext(json: nil)
+        let result = withUnsafeMutablePointer(to: &report) { context in
+            a.withUnsafeBufferPointer { config in
+                b.withUnsafeBufferPointer { stateBytes in
+                    c.withUnsafeBufferPointer { removed in
+                        p2p_sync_revoke_activate_v1(config.baseAddress, config.count,
+                            stateBytes.baseAddress, stateBytes.count,
+                            removed.baseAddress, removed.count,
+                            { context, data, length in
+                                guard let context, let data else { return }
+                                context.assumingMemoryBound(to: WriterReportContext.self).pointee.json =
+                                    Data(bytes: data, count: length)
+                            }, UnsafeMutableRawPointer(context))
+                    }
+                }
+            }
+        }
+        guard result == P2P_SYNC_OK else { throw CoreError.joinFailed(result) }
+        guard let json = report.json, let path = try? JSONDecoder().decode(String.self, from: json)
+            else { throw CoreError.missingWriterReport }
+        return URL(fileURLWithPath: path)
+    }
+
+    static func serveRevocation(configuration: URL, state: URL, removedPeer: String,
+                                peer: String, cancellation: Cancellation,
+                                onStatus: @escaping @Sendable (String) -> Void) throws {
+        let a = Array(configuration.path.utf8)
+        let b = Array(state.path.utf8)
+        let c = Array(removedPeer.utf8)
+        let d = Array(peer.utf8)
+        var callbacks = RTCContext(cancellation: cancellation, onStatus: onStatus)
+        let result = withUnsafeMutablePointer(to: &callbacks) { context in
+            a.withUnsafeBufferPointer { config in
+                b.withUnsafeBufferPointer { stateBytes in
+                    c.withUnsafeBufferPointer { removed in
+                        d.withUnsafeBufferPointer { peerBytes in
+                            p2p_sync_revoke_serve_existing_v1(config.baseAddress, config.count,
+                                stateBytes.baseAddress, stateBytes.count,
+                                removed.baseAddress, removed.count,
+                                peerBytes.baseAddress, peerBytes.count,
+                                { context, data, length in
+                                    guard let context, let data else { return }
+                                    let callbacks = context.assumingMemoryBound(to: RTCContext.self).pointee
+                                    if let message = String(data: Data(bytes: data, count: length), encoding: .utf8) {
+                                        callbacks.onStatus(message)
+                                    }
+                                }, { context in
+                                    guard let context else { return 0 }
+                                    return context.assumingMemoryBound(to: RTCContext.self)
+                                        .pointee.cancellation.isCancelled() ? 1 : 0
+                                }, UnsafeMutableRawPointer(context))
+                        }
+                    }
+                }
+            }
+        }
+        guard result == P2P_SYNC_OK else { throw CoreError.joinFailed(result) }
+    }
+
     static func activateJoin(configuration: URL, state: URL, room: String) throws -> URL {
         let a = Array(configuration.path.utf8)
         let b = Array(state.path.utf8)

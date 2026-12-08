@@ -151,6 +151,7 @@ fn file_limit(name: &str) -> Option<u64> {
         | "next-server.json"
         | "authority-public.bin"
         | "registration.json"
+        | "revocation.json"
         | "package.json" => Some(256 * 1024),
         "migration/checkpoint.bin" => Some(128 * 1024 * 1024),
         "migration/transition.bin" => Some(48 * 1024),
@@ -176,13 +177,19 @@ fn read_limited(path: &Path, limit: u64) -> Result<Vec<u8>> {
 }
 
 fn package_files(root: &Path) -> Result<Vec<(String, PathBuf, u64)>> {
+    let operation = if root.join("revocation.json").is_file() {
+        if root.join("registration.json").try_exists()? {
+            bail!("ambiguous peer package operation");
+        }
+        "revocation.json"
+    } else { "registration.json" };
     let mut names: Vec<String> = [
         "ca.der",
         "manager-certificate.der",
         "previous-server.json",
         "next-server.json",
         "authority-public.bin",
-        "registration.json",
+        operation,
         "package.json",
         "migration/checkpoint.bin",
         "migration/transition.bin",
@@ -448,6 +455,37 @@ pub fn serve_existing_peer_once_with_cancel(
     expected_peer: [u8; 32], listener: TcpListener,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<()> {
+    serve_existing_peer_package_once_with_cancel(configuration, expected_peer, listener,
+        cancelled, || provision::export_join_package(configuration, state_root, join_room))
+}
+
+pub fn serve_revocation_to_existing_peer_once(
+    configuration: &Path, state_root: &Path, removed_peer: &str,
+    expected_peer: [u8; 32], listener: TcpListener,
+) -> Result<()> {
+    serve_revocation_to_existing_peer_once_with_cancel(configuration, state_root, removed_peer,
+        expected_peer, listener, &|| false)
+}
+
+fn serve_revocation_to_existing_peer_once_with_cancel(
+    configuration: &Path, state_root: &Path, removed_peer: &str,
+    expected_peer: [u8; 32], listener: TcpListener,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<()> {
+    let package = provision::export_revocation_package(configuration, state_root, removed_peer)?;
+    let next: serde_json::Value = serde_json::from_slice(&read_limited(
+        &package.join("next-server.json"), 256 * 1024)?)?;
+    if next["members"][provision::hex(&expected_peer)].is_null() {
+        bail!("removed peer cannot receive the new generation");
+    }
+    serve_existing_peer_package_once_with_cancel(configuration, expected_peer, listener,
+        cancelled, || Ok(package))
+}
+
+fn serve_existing_peer_package_once_with_cancel(
+    configuration: &Path, expected_peer: [u8; 32], listener: TcpListener,
+    cancelled: &dyn Fn() -> bool, package: impl FnOnce() -> Result<PathBuf>,
+) -> Result<()> {
     if !listener.local_addr()?.ip().is_loopback() { bail!("delivery listener must bind loopback"); }
     let roster = host::read_sender_roster(configuration)
         .map_err(|error| anyhow::anyhow!("invalid manager roster: {error:?}"))?;
@@ -474,8 +512,7 @@ pub fn serve_existing_peer_once_with_cancel(
     let verifier = VerifyingKey::from_bytes(&peer)?;
     verifier.verify(&existing_peer_challenge(nonce, roster.membership().share,
         roster.membership().generation), &Signature::from_bytes(&signature))?;
-    let package = provision::export_join_package(configuration, state_root, join_room)?;
-    send_package(&mut stream, &package)?;
+    send_package(&mut stream, &package()?)?;
     let mut receipt = [0];
     stream.read_exact(&mut receipt)?;
     if receipt != [VERIFIED_RECEIPT] { bail!("existing peer did not stage the generation"); }
@@ -549,7 +586,7 @@ pub fn fetch_existing_peer_generation(
         return Ok(active);
     }
     if output.try_exists()? {
-        provision::verify_existing_peer_transition(configuration, state_root, &output)?;
+        provision::verify_peer_package_generation(configuration, state_root, &output)?;
         provision::stage_existing_peer_transition(configuration, state_root, &output)?;
     }
     let root = configuration.parent().context("missing peer share directory")?;
@@ -584,10 +621,13 @@ pub fn fetch_existing_peer_generation(
     }
     let temporary = tempfile::Builder::new().prefix(".p2psync-peer-delivery-").tempdir_in(&parent)?;
     receive_package_after_status(&mut stream, status[0], temporary.path())?;
-    provision::verify_existing_peer_transition(configuration, state_root, temporary.path())?;
+    provision::verify_peer_package_generation(configuration, state_root, temporary.path())?;
     if output.try_exists()? {
-        provision::verify_existing_peer_transition(configuration, state_root, &output)?;
-        for (name, limit) in [("package.json", 4096), ("registration.json", 16 * 1024),
+        provision::verify_peer_package_generation(configuration, state_root, &output)?;
+        let operation = if temporary.path().join("revocation.json").is_file() {
+            "revocation.json"
+        } else { "registration.json" };
+        for (name, limit) in [("package.json", 4096), (operation, 16 * 1024),
             ("migration/transition.bin", 48 * 1024)] {
             if read_limited(&output.join(name), limit)? != read_limited(&temporary.path().join(name), limit)? {
                 bail!("saved delivery differs from manager retry");
@@ -713,6 +753,21 @@ pub fn serve_existing_peer_via_rtc_once(
         |listener, stop| serve_existing_peer_once_with_cancel(
             configuration, state_root, join_room, peer, listener, stop))?;
     provision::record_join_delivery_receipt(configuration, state_root, join_room,
+        &provision::hex(&peer))
+}
+
+pub fn serve_revocation_to_existing_peer_via_rtc_once(
+    configuration: &Path, state_root: &Path, removed_peer: &str, peer: [u8; 32],
+    cancelled: &(dyn Fn() -> bool + Sync), status: &(dyn Fn(&str) + Sync),
+) -> Result<()> {
+    let roster = host::read_sender_roster(configuration)
+        .map_err(|error| anyhow::anyhow!("invalid manager roster: {error:?}"))?;
+    let room = existing_peer_delivery_room(roster.membership().share,
+        roster.membership().generation, peer);
+    with_manager_bridge(share_signal_url(configuration)?, room, cancelled, status,
+        |listener, stop| serve_revocation_to_existing_peer_once_with_cancel(
+            configuration, state_root, removed_peer, peer, listener, stop))?;
+    provision::record_revocation_delivery_receipt(configuration, state_root, removed_peer,
         &provision::hex(&peer))
 }
 
@@ -1224,6 +1279,7 @@ mod tests {
             &manager_state, &second.room, &second_joined.peer).unwrap();
         let active = provision::activate_ready_join_generation(&first_stage.configuration,
             &manager_state, &second.room).unwrap();
+        let active_for_revocation = active.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let manager_stop = stop.clone();
         let delivery_state = manager_state.clone();
@@ -1237,6 +1293,37 @@ mod tests {
         activated.unwrap();
         manager_thread.join().unwrap().unwrap();
         drop(Sender::open(&staged.server_configuration, &peer_state).unwrap());
+        let stop = Arc::new(AtomicBool::new(false));
+        let manager_stop = stop.clone();
+        let delivery_state = manager_state.clone();
+        let removed = second_joined.peer.clone();
+        let manager_config = active_for_revocation.clone();
+        let manager_thread = std::thread::spawn(move ||
+            serve_revocation_to_existing_peer_via_rtc_once(&manager_config, &delivery_state,
+                &removed, peer, &|| manager_stop.load(Ordering::Relaxed), &|_| {}));
+        let revoked_stage = fetch_existing_peer_via_rtc(&staged.server_configuration, &peer_state,
+            &root.path().join("received-revocation"), &|| stop.load(Ordering::Relaxed), &|_| {});
+        stop.store(true, Ordering::Relaxed);
+        let revoked_stage = revoked_stage.unwrap();
+        manager_thread.join().unwrap().unwrap();
+        assert_eq!(revoked_stage.generation, 4);
+        assert!(provision::revocation_readiness(&active_for_revocation, &manager_state,
+            &second_joined.peer).unwrap().ready);
+        let active_revoked = provision::activate_ready_peer_revocation(&active_for_revocation,
+            &manager_state, &second_joined.peer).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let manager_stop = stop.clone();
+        let delivery_state = manager_state.clone();
+        let manager_thread = std::thread::spawn(move ||
+            serve_existing_peer_activation_via_rtc_once(&active_revoked, &delivery_state,
+                peer, &|| manager_stop.load(Ordering::Relaxed), &|_| {}));
+        let activated = apply_existing_peer_activation_via_rtc(&staged.server_configuration,
+            &revoked_stage.server_configuration, &peer_state,
+            &|| stop.load(Ordering::Relaxed), &|_| {});
+        stop.store(true, Ordering::Relaxed);
+        activated.unwrap();
+        manager_thread.join().unwrap().unwrap();
+        drop(Sender::open(&revoked_stage.server_configuration, &peer_state).unwrap());
     }
 
     #[test]
@@ -1350,6 +1437,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let manager_state = root.path().join("manager-state");
+        let revocation_active = retry_active.clone();
         let manager_thread = std::thread::spawn(move ||
             serve_existing_peer_activation_once(&retry_active, &manager_state,
                 existing_id, listener, &|| false));
@@ -1364,6 +1452,43 @@ mod tests {
         assert!(offline_via_rtc.activated);
         drop(Sender::open(&staged.server_configuration, &peer_state).unwrap());
         assert!(Sender::open(&joined.server_configuration, &peer_state).is_err());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let manager_state = root.path().join("manager-state");
+        let removed = second_joined.peer.clone();
+        let active_before_revocation = revocation_active.clone();
+        let server = std::thread::spawn(move ||
+            serve_revocation_to_existing_peer_once(&revocation_active, &manager_state,
+                &removed, existing_id, listener));
+        let retained = fetch_existing_peer_generation(&staged.server_configuration,
+            &peer_state, address, &root.path().join("received-revocation")).unwrap();
+        server.join().unwrap().unwrap();
+        assert_eq!(retained.generation, 4);
+        assert!(!retained.activated);
+        let peers = provision::list_peers(&retained.server_configuration).unwrap();
+        assert!(peers.peers.iter().all(|peer| peer.peer != second_joined.peer));
+        let manager_state = root.path().join("manager-state");
+        assert!(!provision::revocation_readiness(&active_before_revocation, &manager_state,
+            &second_joined.peer).unwrap().ready);
+        assert!(provision::activate_ready_peer_revocation(&active_before_revocation,
+            &manager_state, &second_joined.peer).is_err());
+        provision::record_revocation_delivery_receipt(&active_before_revocation,
+            &manager_state, &second_joined.peer, &joined.peer).unwrap();
+        assert!(provision::revocation_readiness(&active_before_revocation, &manager_state,
+            &second_joined.peer).unwrap().ready);
+        let active_revoked = provision::activate_ready_peer_revocation(&active_before_revocation,
+            &manager_state, &second_joined.peer).unwrap();
+        assert_eq!(provision::activate_ready_peer_revocation(&active_before_revocation,
+            &manager_state, &second_joined.peer).unwrap(), active_revoked);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move ||
+            serve_existing_peer_activation_once(&active_revoked, &manager_state,
+                existing_id, listener, &|| false));
+        apply_existing_peer_activation_once(&staged.server_configuration,
+            &retained.server_configuration, &peer_state, address).unwrap();
+        server.join().unwrap().unwrap();
+        drop(Sender::open(&retained.server_configuration, &peer_state).unwrap());
     }
 
     #[test]

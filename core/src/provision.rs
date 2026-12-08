@@ -422,6 +422,124 @@ pub struct VerifiedExistingPeerTransition {
     pub checkpoint_files: usize,
 }
 
+#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+struct RevocationPackageManifest {
+    share: String,
+    generation: u64,
+    removed_peer: String,
+    manager_peer: String,
+    manager_certificate_pin: String,
+    signal_url: String,
+    sync_room: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct VerifiedPeerRevocation {
+    pub generation: u64,
+    pub removed_peer: String,
+    pub checkpoint_files: usize,
+}
+
+pub(crate) fn verify_peer_package_generation(configuration: &Path, state_root: &Path,
+    package: &Path) -> Result<u64> {
+    if package.join("revocation.json").try_exists()? {
+        if package.join("registration.json").try_exists()? {
+            bail!("ambiguous peer package operation");
+        }
+        Ok(verify_existing_peer_revocation(configuration, state_root, package)?.generation)
+    } else {
+        Ok(verify_existing_peer_transition(configuration, state_root, package)?.generation)
+    }
+}
+
+/// Accept a removal only if the signed next roster excludes exactly one
+/// different device and preserves every remaining role and TLS identity.
+pub fn verify_existing_peer_revocation(configuration: &Path, state_root: &Path,
+    package: &Path) -> Result<VerifiedPeerRevocation> {
+    if package.join("registration.json").try_exists()? {
+        bail!("ambiguous peer package operation");
+    }
+    let root = configuration.parent().context("missing peer share directory")?;
+    let current: serde_json::Value = serde_json::from_slice(&read_limited(configuration, 256 * 1024)?)?;
+    let direct: serde_json::Value = serde_json::from_slice(&read_limited(&root.join("direct.json"), 256 * 1024)?)?;
+    let rtc: serde_json::Value = serde_json::from_slice(&read_limited(&root.join("rtc.json"), 4096)?)?;
+    let metadata: serde_json::Value = serde_json::from_slice(&read_limited(&root.join("share.json"), 4096)?)?;
+    let manifest: RevocationPackageManifest = serde_json::from_slice(
+        &read_limited(&package.join("package.json"), 4096)?)?;
+    let revocation: StagedRevocationManifest = serde_json::from_slice(
+        &read_limited(&package.join("revocation.json"), 4096)?)?;
+    let next: serde_json::Value = serde_json::from_slice(
+        &read_limited(&package.join("next-server.json"), 256 * 1024)?)?;
+    let own = metadata["peer"].as_str().context("missing local peer")?;
+    let manager = direct["event_peer"].as_str().context("missing trusted manager")?;
+    let manager_pin = direct["server_pin"].as_str().context("missing manager pin")?;
+    let share = current["share"].as_str().context("missing share")?;
+    let generation = current["generation"].as_u64().context("missing generation")?;
+    let next_generation = generation.checked_add(1).context("generation overflow")?;
+    let authority = parse_hex::<32>(metadata["authority"].as_str().context("missing authority")?)?;
+    let own_seed: [u8; 32] = read_limited(&root.join("event-key.bin"), 32)?
+        .try_into().map_err(|_| anyhow::anyhow!("invalid local event key"))?;
+    let removed = parse_hex::<32>(&manifest.removed_peer)?;
+    if own == manager || own == manifest.removed_peer || manager == manifest.removed_peer
+        || manifest.removed_peer != hex(&removed)
+        || manifest.share != share || manifest.generation != next_generation
+        || manifest.manager_peer != manager || manifest.manager_certificate_pin != manager_pin
+        || revocation.removed_peer != manifest.removed_peer || revocation.generation != next_generation
+        || next["share"] != share || next["generation"] != next_generation
+        || direct["share"] != share || direct["generation"] != generation
+        || direct["members"] != current["members"]
+        || rtc["signal_url"] != manifest.signal_url || rtc["room"] != manifest.sync_room
+        || metadata["share"] != share
+        || SigningKey::from_bytes(&own_seed).verifying_key().to_bytes() != parse_hex::<32>(own)?
+        || crate::sha256(&read_limited(&root.join("certificate.der"), 64 * 1024)?)
+            != parse_hex::<32>(metadata["certificate_pin"].as_str()
+                .context("missing local certificate pin")?)?
+        || read_limited(&package.join("authority-public.bin"), 32)?.as_slice() != authority
+        || crate::sha256(&read_limited(&package.join("manager-certificate.der"), 64 * 1024)?)
+            != parse_hex::<32>(manager_pin)?
+        || read_limited(&package.join("ca.der"), 64 * 1024)?
+            != read_limited(&root.join("ca.der"), 64 * 1024)?
+    { bail!("revocation differs from trusted peer settings"); }
+    let old_members = current["members"].as_object().context("invalid old roster")?;
+    let new_members = next["members"].as_object().context("invalid next roster")?;
+    let old_identities = current["client_identities"].as_object().context("missing peer identities")?;
+    let new_identities = next["client_identities"].as_object().context("missing next identities")?;
+    let pins = next["client_pins"].as_array().context("missing next certificate pins")?;
+    let pin_set: std::collections::BTreeSet<_> = pins.iter().filter_map(|pin| pin.as_str()).collect();
+    if old_members.len() != new_members.len() + 1 || !old_members.contains_key(&manifest.removed_peer)
+        || new_members.contains_key(&manifest.removed_peer)
+        || !new_members.contains_key(own) || !new_members.contains_key(manager)
+        || new_identities.len() + 1 != new_members.len()
+        || new_identities.contains_key(manager) || new_identities.contains_key(&manifest.removed_peer)
+        || pin_set.len() != pins.len() || pin_set.len() != new_identities.len()
+        || new_identities.values().any(|pin| !pin.as_str().is_some_and(|pin| pin_set.contains(pin))) {
+        bail!("revocation changes unrelated membership");
+    }
+    for (peer, role) in new_members {
+        if old_members.get(peer) != Some(role) { bail!("revocation changed a retained role"); }
+        if peer == manager { continue; }
+        let old_pin = if peer == own { metadata["certificate_pin"].as_str() }
+            else { old_identities.get(peer).and_then(|pin| pin.as_str()) };
+        if old_pin.is_none() || new_identities.get(peer).and_then(|pin| pin.as_str()) != old_pin {
+            bail!("revocation changed a retained certificate pin");
+        }
+    }
+    if old_identities.get(manager).and_then(|pin| pin.as_str()) != Some(manager_pin) {
+        bail!("local manager binding is inconsistent");
+    }
+    let count = host::verify_generation_bundle(configuration, &package.join("next-server.json"),
+        &package.join("authority-public.bin"), &package.join("migration"))
+        .map_err(|error| anyhow::anyhow!("invalid signed revocation: {error:?}"))?;
+    let mut sender = Sender::open(configuration, state_root)
+        .map_err(|error| anyhow::anyhow!("open current peer: {error:?}"))?;
+    if !sender.staged_generation_is_current(&package.join("migration/checkpoint.bin"))
+        .map_err(|error| anyhow::anyhow!("compare current peer: {error:?}"))? {
+        bail!("peer changed after revocation checkpoint");
+    }
+    Ok(VerifiedPeerRevocation { generation: next_generation,
+        removed_peer: manifest.removed_peer, checkpoint_files: count })
+}
+
 pub fn verify_existing_peer_transition(
     configuration: &Path, state_root: &Path, package: &Path,
 ) -> Result<VerifiedExistingPeerTransition> {
@@ -527,7 +645,7 @@ pub fn stage_existing_peer_transition(
     configuration: &Path, state_root: &Path, package: &Path,
 ) -> Result<StagedExistingPeerTransition> {
     let manager_bytes = read_limited(&package.join("next-server.json"), 256 * 1024)?;
-    let verified = verify_existing_peer_transition(configuration, state_root, package)?;
+    let verified_generation = verify_peer_package_generation(configuration, state_root, package)?;
     if read_limited(&package.join("next-server.json"), 256 * 1024)? != manager_bytes {
         bail!("join package changed during verification");
     }
@@ -541,7 +659,7 @@ pub fn stage_existing_peer_transition(
     let lock = OpenOptions::new().read(true).write(true).create(true)
         .truncate(false).open(base.join(".generation-stage.lock"))?;
     lock.lock()?;
-    let output = generations.join(verified.generation.to_string());
+    let output = generations.join(verified_generation.to_string());
     let old_bytes = read_limited(configuration, 256 * 1024)?;
     let mut server: serde_json::Value = serde_json::from_slice(&old_bytes)?;
     let mut direct: serde_json::Value = serde_json::from_slice(&read_limited(&current_root.join("direct.json"), 256 * 1024)?)?;
@@ -560,13 +678,13 @@ pub fn stage_existing_peer_transition(
         "administrator_public_key": "authority-public.bin",
         "bundle": "migration",
     });
-    server["generation"] = verified.generation.into();
+    server["generation"] = verified_generation.into();
     server["members"] = manager["members"].clone();
     server["member_names"] = manager["member_names"].clone();
     server["client_identities"] = identities.into();
     server["client_pins"] = pins.into();
     server["migration"] = migration.clone();
-    direct["generation"] = verified.generation.into();
+    direct["generation"] = verified_generation.into();
     direct["members"] = manager["members"].clone();
     direct["member_names"] = manager["member_names"].clone();
     direct["migration"] = migration;
@@ -593,7 +711,7 @@ pub fn stage_existing_peer_transition(
             &output.join("migration"))
             .map_err(|error| anyhow::anyhow!("invalid existing peer stage: {error:?}"))?;
         return Ok(StagedExistingPeerTransition { server_configuration: output.join("server.json"),
-            direct_configuration: output.join("direct.json"), generation: verified.generation });
+            direct_configuration: output.join("direct.json"), generation: verified_generation });
     }
     let temporary = tempfile::Builder::new().prefix(".p2psync-peer-generation-")
         .tempdir_in(&generations)?;
@@ -624,7 +742,7 @@ pub fn stage_existing_peer_transition(
         .map_err(|error| anyhow::anyhow!("invalid prepared peer generation: {error:?}"))?;
     fs::rename(target, &output)?;
     Ok(StagedExistingPeerTransition { server_configuration: output.join("server.json"),
-        direct_configuration: output.join("direct.json"), generation: verified.generation })
+        direct_configuration: output.join("direct.json"), generation: verified_generation })
 }
 
 #[derive(Debug, Serialize)]
@@ -1282,6 +1400,241 @@ pub fn stage_peer_revocation(configuration: &Path, state_root: &Path, removed_pe
         generation, removed_peer, checkpoint_files: count })
 }
 
+/// Export the staged removal for delivery only to retained peers. No private
+/// signing key or removed peer's new credentials are included.
+pub fn export_revocation_package(configuration: &Path, state_root: &Path,
+    removed_peer: &str) -> Result<PathBuf> {
+    let staged = stage_peer_revocation(configuration, state_root, removed_peer)?;
+    let current_root = configuration.parent().context("missing manager share directory")?;
+    let next_root = staged.configuration.parent().context("missing staged directory")?;
+    let metadata: serde_json::Value = serde_json::from_slice(
+        &read_limited(&current_root.join("share.json"), 4096)?)?;
+    let rtc: serde_json::Value = serde_json::from_slice(
+        &read_limited(&current_root.join("rtc.json"), 4096)?)?;
+    let manifest = RevocationPackageManifest {
+        share: metadata["share"].as_str().context("missing share ID")?.to_owned(),
+        generation: staged.generation,
+        removed_peer: staged.removed_peer.clone(),
+        manager_peer: metadata["peer"].as_str().context("missing manager peer")?.to_owned(),
+        manager_certificate_pin: metadata["certificate_pin"].as_str()
+            .context("missing manager certificate pin")?.to_owned(),
+        signal_url: rtc["signal_url"].as_str().context("missing signal URL")?.to_owned(),
+        sync_room: rtc["room"].as_str().context("missing sync room")?.to_owned(),
+    };
+    let revocation = read_limited(&next_root.join("stage-revoke.json"), 4096)?;
+    let package_root = current_root.join("revocation-packages");
+    fs::create_dir_all(&package_root)?;
+    let output = package_root.join(&staged.removed_peer);
+    if output.try_exists()? {
+        let existing: RevocationPackageManifest = serde_json::from_slice(
+            &read_limited(&output.join("package.json"), 4096)?)?;
+        if existing != manifest
+            || read_limited(&output.join("revocation.json"), 4096)? != revocation
+            || read_limited(&output.join("next-server.json"), 256 * 1024)?
+                != read_limited(&staged.configuration, 256 * 1024)?
+            || read_limited(&output.join("migration/transition.bin"), 48 * 1024)?
+                != read_limited(&next_root.join("migration/transition.bin"), 48 * 1024)? {
+            bail!("saved revocation package differs from the staged change");
+        }
+        host::verify_generation_bundle(&output.join("previous-server.json"),
+            &output.join("next-server.json"), &output.join("authority-public.bin"),
+            &output.join("migration"))
+            .map_err(|error| anyhow::anyhow!("invalid saved revocation package: {error:?}"))?;
+        return Ok(output);
+    }
+    let temporary = tempfile::Builder::new().prefix(".p2psync-revocation-package-")
+        .tempdir_in(&package_root)?;
+    let target = temporary.path();
+    let migration = target.join("migration");
+    fs::create_dir(&migration)?;
+    for (from, to) in [
+        (current_root.join("ca.der"), "ca.der"),
+        (current_root.join("certificate.der"), "manager-certificate.der"),
+        (next_root.join("previous-server.json"), "previous-server.json"),
+        (next_root.join("server.json"), "next-server.json"),
+        (next_root.join("authority-public.bin"), "authority-public.bin"),
+        (next_root.join("migration/checkpoint.bin"), "migration/checkpoint.bin"),
+        (next_root.join("migration/transition.bin"), "migration/transition.bin"),
+    ] {
+        write_new(&target.join(to), &fs::read(from)?)?;
+    }
+    write_new(&target.join("package.json"), &serde_json::to_vec_pretty(&manifest)?)?;
+    write_new(&target.join("revocation.json"), &revocation)?;
+    let (checkpoint, _, _) = host::load_verified_generation_bundle(
+        &next_root.join("previous-server.json"), &staged.configuration,
+        &next_root.join("authority-public.bin"), &next_root.join("migration"))
+        .map_err(|error| anyhow::anyhow!("invalid source revocation: {error:?}"))?;
+    let source = BlobStore::open_existing(next_root.join("migration/files"))?;
+    let destination = BlobStore::open(migration.join("files"))?;
+    checkpoint.stage_contents(&source, &destination)
+        .map_err(|error| anyhow::anyhow!("copy revocation contents: {error:?}"))?;
+    host::verify_generation_bundle(&target.join("previous-server.json"),
+        &target.join("next-server.json"), &target.join("authority-public.bin"),
+        &migration).map_err(|error| anyhow::anyhow!("invalid exported revocation: {error:?}"))?;
+    fs::rename(target, &output)?;
+    Ok(output)
+}
+
+fn revocation_delivery_requirements(configuration: &Path, state_root: &Path,
+    removed_peer: &str) -> Result<(GenerationReceipt, Vec<String>)> {
+    let package = export_revocation_package(configuration, state_root, removed_peer)?;
+    let manifest: RevocationPackageManifest = serde_json::from_slice(
+        &read_limited(&package.join("package.json"), 4096)?)?;
+    let roster = host::read_sender_roster(configuration)
+        .map_err(|error| anyhow::anyhow!("invalid active roster: {error:?}"))?;
+    let root = configuration.parent().context("missing manager share directory")?;
+    let metadata: serde_json::Value = serde_json::from_slice(
+        &read_limited(&root.join("share.json"), 4096)?)?;
+    let manager = parse_hex::<32>(metadata["peer"].as_str().context("missing manager peer")?)?;
+    let removed = parse_hex::<32>(&manifest.removed_peer)?;
+    if !roster.membership().members.contains(&manager)
+        || !roster.membership().members.contains(&removed)
+        || manager == removed
+        || roster.membership().generation.checked_add(1) != Some(manifest.generation) {
+        bail!("invalid revocation delivery roster");
+    }
+    let mut required: Vec<_> = roster.membership().members.iter()
+        .filter(|peer| **peer != manager && **peer != removed)
+        .map(|peer| hex(peer)).collect();
+    required.sort();
+    let mut material = b"p2p-file-sync/revocation-delivery-config/v1\0".to_vec();
+    for (name, limit) in [("next-server.json", 256 * 1024),
+        ("revocation.json", 4096), ("package.json", 4096)] {
+        let bytes = read_limited(&package.join(name), limit)?;
+        material.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+        material.extend_from_slice(&bytes);
+    }
+    let receipt = GenerationReceipt {
+        room: manifest.removed_peer,
+        generation: manifest.generation,
+        transition_digest: hex(&crate::sha256(&read_limited(
+            &package.join("migration/transition.bin"), 48 * 1024)?)),
+        configuration_digest: hex(&crate::sha256(&material)),
+        peer: String::new(),
+    };
+    Ok((receipt, required))
+}
+
+pub fn record_revocation_delivery_receipt(configuration: &Path, state_root: &Path,
+    removed_peer: &str, peer: &str) -> Result<()> {
+    let (mut receipt, required) = revocation_delivery_requirements(
+        configuration, state_root, removed_peer)?;
+    if !required.iter().any(|member| member == peer) {
+        bail!("peer is not retained by this revocation");
+    }
+    receipt.peer = peer.to_owned();
+    let root = configuration.parent().context("missing manager directory")?;
+    let directory = root.join("revocation-receipts").join(&receipt.room);
+    fs::create_dir_all(&directory)?;
+    let path = directory.join(format!("{peer}.json"));
+    let mut staged = tempfile::NamedTempFile::new_in(&directory)?;
+    staged.write_all(&serde_json::to_vec(&receipt)?)?;
+    staged.as_file().sync_all()?;
+    match staged.persist_noclobber(&path) {
+        Ok(_) => {
+            #[cfg(unix)]
+            fs::File::open(&directory)?.sync_all()?;
+        }
+        Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
+            let existing: GenerationReceipt = serde_json::from_slice(
+                &read_limited(&path, 4096)?)?;
+            if existing != receipt { bail!("revocation receipt belongs to another change"); }
+        }
+        Err(error) => return Err(error.error.into()),
+    }
+    Ok(())
+}
+
+pub fn revocation_readiness(configuration: &Path, state_root: &Path,
+    removed_peer: &str) -> Result<JoinReadiness> {
+    let (template, required) = revocation_delivery_requirements(
+        configuration, state_root, removed_peer)?;
+    let root = configuration.parent().context("missing manager directory")?;
+    let mut received = Vec::new();
+    let mut missing = Vec::new();
+    for peer in &required {
+        let path = root.join("revocation-receipts").join(&template.room)
+            .join(format!("{peer}.json"));
+        match read_limited(&path, 4096) {
+            Ok(bytes) => {
+                let record: GenerationReceipt = serde_json::from_slice(&bytes)?;
+                if record != (GenerationReceipt { peer: peer.clone(), ..template.clone() }) {
+                    bail!("revocation receipt does not match the staged change");
+                }
+                received.push(peer.clone());
+            }
+            Err(error) if error.downcast_ref::<io::Error>()
+                .is_some_and(|error| error.kind() == io::ErrorKind::NotFound) =>
+                    missing.push(peer.clone()),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(JoinReadiness { generation: template.generation,
+        ready: missing.is_empty(), received, missing, existing: required })
+}
+
+/// Switch only after every retained remote device has staged the exact signed
+/// removal. The caller stops local sender sessions before this operation.
+pub fn activate_ready_peer_revocation(configuration: &Path, state_root: &Path,
+    removed_peer: &str) -> Result<PathBuf> {
+    if let Some(active) = recover_activated_peer_revocation(
+        configuration, state_root, removed_peer)? {
+        return Ok(active);
+    }
+    let readiness = revocation_readiness(configuration, state_root, removed_peer)?;
+    if !readiness.ready { bail!("revocation is still waiting for retained peers"); }
+    let staged = stage_peer_revocation(configuration, state_root, removed_peer)?;
+    host::activate_verified_generation(configuration, &staged.configuration, state_root)
+        .map_err(|error| anyhow::anyhow!("activate peer revocation: {error:?}"))?;
+    Ok(staged.configuration)
+}
+
+fn recover_activated_peer_revocation(configuration: &Path, state_root: &Path,
+    removed_peer: &str) -> Result<Option<PathBuf>> {
+    let removed_peer = hex(&parse_hex::<32>(removed_peer)?);
+    let current: serde_json::Value = serde_json::from_slice(
+        &read_limited(configuration, 256 * 1024)?)?;
+    let share = current["share"].as_str().context("missing share ID")?;
+    let generation = current["generation"].as_u64().context("missing old generation")?
+        .checked_add(1).context("generation overflow")?;
+    let root = configuration.parent().context("missing manager directory")?;
+    let base = if root.file_name().is_some_and(|name| name.to_string_lossy().parse::<u64>().is_ok())
+        && root.parent().and_then(Path::file_name).is_some_and(|name| name == "generations") {
+        root.parent().and_then(Path::parent).context("missing share root")?
+    } else { root };
+    let staged = base.join("generations").join(generation.to_string());
+    let manifest_path = staged.join("stage-revoke.json");
+    if !manifest_path.is_file() { return Ok(None); }
+    let manifest: StagedRevocationManifest = serde_json::from_slice(
+        &read_limited(&manifest_path, 4096)?)?;
+    if manifest.removed_peer != removed_peer || manifest.generation != generation {
+        bail!("staged revocation differs from requested peer");
+    }
+    let transition = read_limited(&staged.join("migration/transition.bin"), 48 * 1024)?;
+    let mut expected = [0; 40];
+    expected[..8].copy_from_slice(&generation.to_be_bytes());
+    expected[8..].copy_from_slice(&crate::sha256(&transition));
+    let marker = state_root.join(share.to_ascii_lowercase()).join("active-generation");
+    let active = match read_limited(&marker, 40) {
+        Ok(active) => active,
+        Err(error) if error.downcast_ref::<io::Error>()
+            .is_some_and(|error| error.kind() == io::ErrorKind::NotFound) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if active != expected { return Ok(None); }
+    let next = staged.join("server.json");
+    let next_config: serde_json::Value = serde_json::from_slice(&read_limited(&next, 256 * 1024)?)?;
+    if !next_config["members"][&removed_peer].is_null() {
+        bail!("activated revocation retains removed peer");
+    }
+    host::verify_generation_bundle(configuration, &next,
+        &staged.join("authority-public.bin"), &staged.join("migration"))
+        .map_err(|error| anyhow::anyhow!("invalid activated revocation: {error:?}"))?;
+    drop(Sender::open(&next, state_root)
+        .map_err(|error| anyhow::anyhow!("could not reopen active revocation: {error:?}"))?);
+    Ok(Some(next))
+}
+
 pub fn prepare_registration(configuration: &Path, request_wire: &[u8])
     -> Result<PreparedRegistration>
 {
@@ -1887,6 +2240,24 @@ mod tests {
             &state, &second.room).unwrap();
         assert_eq!(activated, second_stage.configuration);
         drop(Sender::open(&activated, &state).unwrap());
+        let revocation = export_revocation_package(&activated, &state, &verified.device).unwrap();
+        let checked = verify_existing_peer_revocation(&staged_peer.server_configuration,
+            &joined_state, &revocation).unwrap();
+        assert_eq!(checked.generation, 4);
+        assert_eq!(checked.removed_peer, verified.device);
+        let saved_next = fs::read(revocation.join("next-server.json")).unwrap();
+        let mut changed: serde_json::Value = serde_json::from_slice(&saved_next).unwrap();
+        changed["members"][&verified.device] = "writer".into();
+        fs::write(revocation.join("next-server.json"), serde_json::to_vec(&changed).unwrap()).unwrap();
+        assert!(verify_existing_peer_revocation(&staged_peer.server_configuration,
+            &joined_state, &revocation).is_err());
+        fs::write(revocation.join("next-server.json"), saved_next).unwrap();
+        let retained = stage_existing_peer_transition(&staged_peer.server_configuration,
+            &joined_state, &revocation).unwrap();
+        assert_eq!(retained.generation, 4);
+        assert!(list_peers(&retained.server_configuration).unwrap().peers
+            .iter().all(|peer| peer.peer != verified.device));
+        drop(Sender::open(&staged_peer.server_configuration, &joined_state).unwrap());
         assert_eq!(fs::read(&source).unwrap(), b"song");
     }
 

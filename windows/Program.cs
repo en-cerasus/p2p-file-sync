@@ -43,13 +43,16 @@ internal sealed class SyncWindow : Window
     private readonly Button resumeJoinButton = new() { Content = "前回の参加を再開", Margin = new Thickness(0, 8, 0, 0) };
     private readonly Button resumeNoticeButton = new() { Content = "端末への切り替え通知を再開", Margin = new Thickness(0, 8, 0, 0) };
     private readonly Button catchUpJoinedButton = new() { Content = "参加済み共有の履歴を更新", Margin = new Thickness(0, 8, 0, 0) };
-    private readonly Button updateExistingButton = new() { Content = "新しい端末の参加を受け取る", Margin = new Thickness(0, 8, 0, 0) };
+    private readonly Button updateExistingButton = new() { Content = "共有の世代更新を受け取る", Margin = new Thickness(0, 8, 0, 0) };
     private readonly Button resumeExistingButton = new() { Content = "前回の世代更新を再開", Margin = new Thickness(0, 8, 0, 0) };
     private readonly Button cancelJoinButton = new() { Content = "参加受付を中断", Margin = new Thickness(0, 8, 0, 0) };
     private readonly TextBlock joinStatus = new() { TextWrapping = TextWrapping.Wrap };
     private readonly Button loadPeersButton = new() { Content = "登録端末を確認", Margin = new Thickness(0, 12, 0, 0) };
     private readonly ListBox peerList = new() { MaxHeight = 180 };
     private readonly TextBlock peerStatus = new() { TextWrapping = TextWrapping.Wrap };
+    private readonly Button removePeerButton = new() { Content = "選択した端末を登録解除", Margin = new Thickness(0, 8, 0, 0) };
+    private readonly Button resumeRevocationButton = new() { Content = "登録解除を再開", Margin = new Thickness(0, 8, 0, 0) };
+    private SyncCore.PeerEntry[] loadedPeers = [];
     private readonly Button writerConfigButton = new() { Content = "書き込みピア設定を選択" };
     private readonly TextBlock writerConfigLabel = new() { TextWrapping = TextWrapping.Wrap };
     private readonly Button writerStateButton = new() { Content = "書き込みピアの状態フォルダーを選択" };
@@ -127,6 +130,10 @@ internal sealed class SyncWindow : Window
     private string? pendingManagerState;
     private string? pendingManagerRoom;
     private string[] pendingManagerPeers = [];
+    private string? pendingRevocationConfig;
+    private string? pendingRevocationState;
+    private string? pendingRevocationPeer;
+    private string[] pendingRevocationPeers = [];
     private string? pendingExistingPrevious;
     private string? pendingExistingPackage;
     private string? pendingExistingStaged;
@@ -190,6 +197,8 @@ internal sealed class SyncWindow : Window
         panel.Children.Add(joinStatus);
         panel.Children.Add(loadPeersButton);
         panel.Children.Add(peerList);
+        panel.Children.Add(removePeerButton);
+        panel.Children.Add(resumeRevocationButton);
         panel.Children.Add(peerStatus);
         AddPicker(panel, writerConfigButton, writerConfigLabel, "書き込みピア設定が未選択です");
         AddPicker(panel, writerStateButton, writerStateLabel, "状態フォルダーが未選択です");
@@ -313,6 +322,9 @@ internal sealed class SyncWindow : Window
         updateExistingButton.Click += async (_, _) => await UpdateExistingPeer(false);
         resumeExistingButton.Click += async (_, _) => await UpdateExistingPeer(true);
         loadPeersButton.Click += async (_, _) => await LoadPeers();
+        peerList.SelectionChanged += (_, _) => UpdateControls();
+        removePeerButton.Click += async (_, _) => await RemovePeer(false);
+        resumeRevocationButton.Click += async (_, _) => await RemovePeer(true);
         cancelJoinButton.Click += (_, _) =>
         {
             joinCancellation?.Cancel();
@@ -836,7 +848,8 @@ internal sealed class SyncWindow : Window
                 peerStatus.Text = "登録端末を読み込めませんでした。共有設定を確認してください。";
                 return;
             }
-            peerList.ItemsSource = list.Peers.Select(peer =>
+            loadedPeers = list.Peers;
+            peerList.ItemsSource = loadedPeers.Select(peer =>
                 $"{peer.Label} [{peer.Peer[..12]}]  /  {(peer.Role == "Writer" ? "読み書き" : "読み取り専用")}" +
                 (peer.Local ? "  (この端末)" : "")).ToArray();
             peerStatus.Text = $"世代 {list.Generation}・{list.Peers.Length} 台。接続状態と最終同期は未確認です。";
@@ -847,6 +860,128 @@ internal sealed class SyncWindow : Window
             peerStatus.Text = "登録端末を読み込めませんでした。";
         }
         finally { UpdateControls(); }
+    }
+
+    private async Task RemovePeer(bool resume)
+    {
+        if (joining || syncing || writerServing || writerState is null) return;
+        string current, state, removed;
+        if (resume)
+        {
+            if (pendingRevocationConfig is null || pendingRevocationState is null ||
+                pendingRevocationPeer is null) return;
+            current = pendingRevocationConfig;
+            state = pendingRevocationState;
+            removed = pendingRevocationPeer;
+        }
+        else
+        {
+            if (writerConfiguration is null || pendingManagerRoom is not null ||
+                pendingNoticeConfig is not null || pendingRevocationPeer is not null ||
+                peerList.SelectedIndex < 0 || peerList.SelectedIndex >= loadedPeers.Length) return;
+            var selected = loadedPeers[peerList.SelectedIndex];
+            if (selected.Local) return;
+            if (MessageBox.Show(this,
+                $"{selected.Label} [{selected.Peer[..12]}] を登録解除します。残る端末が次世代を受け取るまで切り替えません。オフライン端末があれば後で再開できます。",
+                "端末の登録解除", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes)
+                return;
+            current = writerConfiguration;
+            state = writerState;
+            removed = selected.Peer;
+            pendingRevocationConfig = current;
+            pendingRevocationState = state;
+            pendingRevocationPeer = removed;
+            pendingRevocationPeers = [];
+            SavePreferences();
+        }
+        joining = true;
+        joinCancellation = new CancellationTokenSource();
+        UpdateControls();
+        try { await ContinueRevocation(current, state, removed, joinCancellation.Token); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or
+            DllNotFoundException or EntryPointNotFoundException or JsonException)
+        {
+            joinStatus.Text = "登録解除を完了できませんでした。旧設定を保持して後で再開できます。";
+        }
+        finally
+        {
+            joinCancellation.Dispose();
+            joinCancellation = null;
+            joining = false;
+            UpdateControls();
+        }
+    }
+
+    private async Task ContinueRevocation(string current, string state, string removed,
+        CancellationToken token)
+    {
+        joinStatus.Text = "残る端末の受領状態を確認しています…";
+        var (readyStatus, readiness) = await Task.Run(() => SyncCore.RevocationReadiness(
+            current, state, removed));
+        if (readyStatus != 0 || readiness is null)
+        {
+            var (recoveredStatus, recovered) = await Task.Run(() => SyncCore.ActivateRevocation(
+                current, state, removed));
+            if (recoveredStatus == 0 && recovered is not null)
+            {
+                await CompleteRevocation(recovered, state, token);
+                return;
+            }
+            joinStatus.Text = "登録解除の準備を確認できませんでした。旧設定を保持して後で再開できます。";
+            return;
+        }
+        pendingRevocationPeers = readiness.Existing;
+        SavePreferences();
+        foreach (var peer in readiness.Missing)
+        {
+            if (token.IsCancellationRequested) return;
+            joinStatus.Text = $"残る端末 {peer[..12]} の準備を待っています…";
+            var delivered = await Task.Run(() => SyncCore.ServeRevocation(current, state,
+                removed, peer, token,
+                message => Dispatcher.BeginInvoke(() => joinStatus.Text = $"登録解除: {message}")));
+            if (delivered != 0)
+            {
+                joinStatus.Text = delivered == 7 ? "登録解除を中断しました。後で再開できます。" :
+                    "残る端末の受領を確認できませんでした。旧設定は保持しています。";
+                return;
+            }
+        }
+        (readyStatus, readiness) = await Task.Run(() => SyncCore.RevocationReadiness(
+            current, state, removed));
+        if (readyStatus != 0 || readiness is null || !readiness.Ready)
+        {
+            joinStatus.Text = "残る全端末の受領が揃っていません。旧設定は保持しています。";
+            return;
+        }
+        pendingRevocationPeers = readiness.Existing;
+        SavePreferences();
+        var (activationStatus, next) = await Task.Run(() => SyncCore.ActivateRevocation(
+            current, state, removed));
+        if (activationStatus != 0 || next is null)
+        {
+            joinStatus.Text = "登録解除を有効化できませんでした。旧設定は保持しています。";
+            return;
+        }
+        await CompleteRevocation(next, state, token);
+    }
+
+    private async Task CompleteRevocation(string next, string state, CancellationToken token)
+    {
+        writerConfiguration = next;
+        writerConfigLabel.Text = next;
+        writerState = state;
+        writerStateLabel.Text = state;
+        pendingNoticeConfig = next;
+        pendingNoticePeers = pendingRevocationPeers;
+        pendingRevocationConfig = pendingRevocationState = pendingRevocationPeer = null;
+        pendingRevocationPeers = [];
+        SavePreferences();
+        await NotifyExistingPeers(token);
+        if (pendingNoticePeers.Length == 0)
+        {
+            await LoadPeers();
+            joinStatus.Text = "登録解除を有効化し、残る全端末の切り替えを確認しました。";
+        }
     }
 
     private (string Key, string Name)? AskJoinDetails()
@@ -1190,7 +1325,9 @@ internal sealed class SyncWindow : Window
         string? PendingNewNoticePrevious = null, string? PendingNewNoticeRoom = null,
         bool PendingJoinConfirmed = false,
         string? PendingExistingPrevious = null, string? PendingExistingPackage = null,
-        string? PendingExistingStaged = null);
+        string? PendingExistingStaged = null,
+        string? PendingRevocationConfig = null, string? PendingRevocationState = null,
+        string? PendingRevocationPeer = null, string[]? PendingRevocationPeers = null);
 
     private static string PreferencesPath => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "P2PSync", "preferences.json");
@@ -1228,6 +1365,13 @@ internal sealed class SyncWindow : Window
             pendingManagerRoom = pendingManagerConfig is not null && pendingManagerState is not null
                 ? preferences.PendingManagerRoom : null;
             pendingManagerPeers = preferences.PendingManagerPeers ?? [];
+            pendingRevocationConfig = File.Exists(preferences.PendingRevocationConfig)
+                ? preferences.PendingRevocationConfig : null;
+            pendingRevocationState = Directory.Exists(preferences.PendingRevocationState)
+                ? preferences.PendingRevocationState : null;
+            pendingRevocationPeer = pendingRevocationConfig is not null && pendingRevocationState is not null
+                ? preferences.PendingRevocationPeer : null;
+            pendingRevocationPeers = preferences.PendingRevocationPeers ?? [];
             pendingExistingPrevious = File.Exists(preferences.PendingExistingPrevious)
                 ? preferences.PendingExistingPrevious : null;
             pendingExistingPackage = pendingExistingPrevious is not null
@@ -1259,7 +1403,9 @@ internal sealed class SyncWindow : Window
                 pendingNoticeConfig, pendingNoticePeers,
                 pendingManagerConfig, pendingManagerState, pendingManagerRoom, pendingManagerPeers,
                 pendingNewNoticePrevious, pendingNewNoticeRoom, pendingJoinConfirmed,
-                pendingExistingPrevious, pendingExistingPackage, pendingExistingStaged);
+                pendingExistingPrevious, pendingExistingPackage, pendingExistingStaged,
+                pendingRevocationConfig, pendingRevocationState, pendingRevocationPeer,
+                pendingRevocationPeers);
             using (var file = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
                 JsonSerializer.Serialize(file, preferences);
@@ -1298,7 +1444,7 @@ internal sealed class SyncWindow : Window
         createShareButton.IsEnabled = !busy && !writerServing;
         issueJoinButton.IsEnabled = !busy && !writerServing && writerConfiguration is not null
             && writerState is not null && pendingManagerRoom is null && pendingNoticePeers.Length == 0
-            && pendingNewNoticeRoom is null;
+            && pendingNewNoticeRoom is null && pendingRevocationPeer is null;
         resumeManagerJoinButton.IsEnabled = !busy && !writerServing && pendingManagerConfig is not null
             && pendingManagerState is not null && pendingManagerRoom is not null;
         enterJoinButton.IsEnabled = !busy && !writerServing;
@@ -1311,6 +1457,13 @@ internal sealed class SyncWindow : Window
         resumeNoticeButton.IsEnabled = !busy && !writerServing && pendingNoticeConfig is not null
             && (pendingNoticePeers.Length > 0 || pendingNewNoticeRoom is not null) && writerState is not null;
         loadPeersButton.IsEnabled = !busy && (writerConfiguration is not null || configuration is not null);
+        removePeerButton.IsEnabled = !busy && !writerServing && writerConfiguration is not null
+            && writerState is not null && File.Exists(Path.Combine(Path.GetDirectoryName(writerConfiguration)!,
+                "authority-key.bin")) && pendingManagerRoom is null && pendingRevocationPeer is null
+            && pendingNoticeConfig is null && peerList.SelectedIndex >= 0
+            && peerList.SelectedIndex < loadedPeers.Length && !loadedPeers[peerList.SelectedIndex].Local;
+        resumeRevocationButton.IsEnabled = !busy && !writerServing && pendingRevocationConfig is not null
+            && pendingRevocationState is not null && pendingRevocationPeer is not null;
         catchUpJoinedButton.IsEnabled = !busy && !writerServing && JoinedConfigDirectory() is not null;
         updateExistingButton.IsEnabled = !busy && !writerServing && JoinedConfigDirectory() is not null
             && pendingExistingPrevious is null;
@@ -2436,6 +2589,39 @@ internal static class SyncCore
             callback, IntPtr.Zero));
     }
 
+    internal static (int Status, JoinReady? Readiness) RevocationReadiness(
+        string config, string state, string removedPeer)
+    {
+        var a = Encoding.UTF8.GetBytes(config);
+        var b = Encoding.UTF8.GetBytes(state);
+        var c = Encoding.UTF8.GetBytes(removedPeer);
+        return JoinResult<JoinReady>(callback => RevokeReadinessNative(a, (nuint)a.Length,
+            b, (nuint)b.Length, c, (nuint)c.Length, callback, IntPtr.Zero));
+    }
+
+    internal static (int Status, string? Configuration) ActivateRevocation(
+        string config, string state, string removedPeer)
+    {
+        var a = Encoding.UTF8.GetBytes(config);
+        var b = Encoding.UTF8.GetBytes(state);
+        var c = Encoding.UTF8.GetBytes(removedPeer);
+        return JoinResult<string>(callback => RevokeActivateNative(a, (nuint)a.Length,
+            b, (nuint)b.Length, c, (nuint)c.Length, callback, IntPtr.Zero));
+    }
+
+    internal static int ServeRevocation(string config, string state, string removedPeer,
+        string peer, CancellationToken cancellation, Action<string> status)
+    {
+        var a = Encoding.UTF8.GetBytes(config);
+        var b = Encoding.UTF8.GetBytes(state);
+        var c = Encoding.UTF8.GetBytes(removedPeer);
+        var d = Encoding.UTF8.GetBytes(peer);
+        return RevokeServeExistingNative(a, (nuint)a.Length, b, (nuint)b.Length,
+            c, (nuint)c.Length, d, (nuint)d.Length,
+            (_, data, length) => { if (length <= 1024) status(Marshal.PtrToStringUTF8(data, (int)length) ?? ""); },
+            _ => cancellation.IsCancellationRequested ? (byte)1 : (byte)0, IntPtr.Zero);
+    }
+
     internal static int ServeExistingJoin(string config, string state, string room, string peer,
         CancellationToken cancellation, Action<string> status)
     {
@@ -3112,6 +3298,22 @@ internal static class SyncCore
         byte[] state, nuint stateLength, byte[] room, nuint roomLength,
         byte[] peer, nuint peerLength, OriginalsCallback status,
         CancellationCallback cancellation, IntPtr context);
+
+    [DllImport("p2p_sync_core", EntryPoint = "p2p_sync_revoke_readiness_v1", CallingConvention = CallingConvention.Cdecl)]
+    private static extern int RevokeReadinessNative(byte[] config, nuint configLength,
+        byte[] state, nuint stateLength, byte[] removed, nuint removedLength,
+        OriginalsCallback callback, IntPtr context);
+
+    [DllImport("p2p_sync_core", EntryPoint = "p2p_sync_revoke_serve_existing_v1", CallingConvention = CallingConvention.Cdecl)]
+    private static extern int RevokeServeExistingNative(byte[] config, nuint configLength,
+        byte[] state, nuint stateLength, byte[] removed, nuint removedLength,
+        byte[] peer, nuint peerLength, OriginalsCallback status,
+        CancellationCallback cancellation, IntPtr context);
+
+    [DllImport("p2p_sync_core", EntryPoint = "p2p_sync_revoke_activate_v1", CallingConvention = CallingConvention.Cdecl)]
+    private static extern int RevokeActivateNative(byte[] config, nuint configLength,
+        byte[] state, nuint stateLength, byte[] removed, nuint removedLength,
+        OriginalsCallback callback, IntPtr context);
 
     [DllImport("p2p_sync_core", EntryPoint = "p2p_sync_join_fetch_existing_v1", CallingConvention = CallingConvention.Cdecl)]
     private static extern int JoinFetchExistingNative(byte[] config, nuint configLength,
