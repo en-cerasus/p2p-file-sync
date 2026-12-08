@@ -49,6 +49,7 @@ struct WriterView: View {
     @State private var pendingChoice: (SyncCore.WriterConflict, SyncCore.WriterConflictVersion)?
     @State private var confirmRestore = false
     @State private var confirmDelete = false
+    @State private var confirmDeleteAll = false
     @State private var confirmMissing = false
     @State private var confirmMove = false
     @State private var confirmResolve = false
@@ -211,6 +212,12 @@ struct WriterView: View {
             Section("履歴") {
                 Button("復元できる履歴を確認") { Task { await loadHistory() } }
                     .disabled(configFolder == nil || serving || refreshing || catchingUp || inspecting)
+                if !historyEntries.isEmpty {
+                    Button("表示中の履歴をすべて削除", role: .destructive) {
+                        confirmDeleteAll = true
+                    }
+                    .disabled(serving || refreshing || catchingUp || inspecting)
+                }
                 if historyLoaded && historyEntries.isEmpty { Text("復元できる履歴はありません。") }
                 ForEach(historyEntries) { entry in
                     VStack(alignment: .leading, spacing: 4) {
@@ -327,6 +334,14 @@ struct WriterView: View {
             }
         } message: {
             Text("この履歴は復元に使えなくなります。未同期ピアのために保護中の共通原本は保持されます。")
+        }
+        .confirmationDialog("表示中の履歴をすべて削除", isPresented: $confirmDeleteAll,
+                            titleVisibility: .visible) {
+            Button("\(historyEntries.count) 件を削除", role: .destructive) {
+                Task { await deleteHistory(historyEntries) }
+            }
+        } message: {
+            Text("表示中の履歴は復元に使えなくなります。未同期ピアのために保護中の共通原本は保持されます。")
         }
         .confirmationDialog("削除を同期", isPresented: $confirmMissing, titleVisibility: .visible) {
             Button("この削除を他のピアへ同期", role: .destructive) {
@@ -899,17 +914,29 @@ struct WriterView: View {
     }
 
     private func deleteHistory(_ entry: SyncCore.WriterHistoryEntry) async {
+        await deleteHistory([entry])
+    }
+
+    private func deleteHistory(_ entries: [SyncCore.WriterHistoryEntry]) async {
         guard !serving, !refreshing, !catchingUp, !inspecting else { return }
+        guard !entries.isEmpty else { return }
         inspecting = true
         defer { inspecting = false }
+        var deleted = 0
         do {
-            try await runWriter { config, state in
-                try SyncCore.deleteWriterHistory(configuration: config, state: state, entry: entry)
+            for start in stride(from: 0, to: entries.count, by: 64) {
+                let batch = Array(entries[start..<min(start + 64, entries.count)])
+                try await runWriter { config, state in
+                    try SyncCore.deleteWriterHistory(configuration: config, state: state, entries: batch)
+                }
+                deleted += batch.count
             }
             invalidateLists()
-            result = "履歴を削除しました。保護中の共通原本は保持されます。"
+            result = "履歴 \(deleted) 件を削除しました。保護中の共通原本は保持されます。"
         } catch {
-            result = writerError(error)
+            invalidateLists()
+            result = deleted == 0 ? writerError(error) :
+                "履歴 \(deleted) 件を削除しました。残りは削除できませんでした。履歴を読み直してください。"
         }
     }
 

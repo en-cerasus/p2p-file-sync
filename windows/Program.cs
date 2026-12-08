@@ -2300,23 +2300,36 @@ internal sealed class SyncWindow : Window
         }
         syncing = true;
         UpdateControls();
+        var deleted = 0;
         try
         {
-            var status = await Task.Run(() => SyncCore.DeleteWriterHistory(config, state, selected));
+            var status = 0;
+            foreach (var batch in selected.Chunk(64))
+            {
+                status = await Task.Run(() => SyncCore.DeleteWriterHistory(config, state, batch));
+                if (status != 0) break;
+                deleted += batch.Length;
+            }
             if (status == 0)
             {
                 ClearWriterProtection();
                 writerHistoryList.ItemsSource = null;
-                historyStatus.Text = $"履歴 {selected.Length} 件を削除しました。保護中の原本は保持されます。履歴を再読み込みしてください。";
+                historyStatus.Text = $"履歴 {deleted} 件を削除しました。保護中の原本は保持されます。履歴を再読み込みしてください。";
             }
             else
             {
-                historyStatus.Text = status == 5 ? "履歴が変更されました。再読み込みして選び直してください。" : SyncCore.ErrorMessage(status);
+                writerHistoryList.ItemsSource = null;
+                historyStatus.Text = deleted > 0
+                    ? $"履歴 {deleted} 件を削除しました。残りは削除できませんでした。履歴を再読み込みしてください。"
+                    : status == 5 ? "履歴が変更されました。再読み込みして選び直してください。" : SyncCore.ErrorMessage(status);
             }
         }
         catch (Exception error) when (error is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException)
         {
-            historyStatus.Text = "履歴の削除処理を読み込めませんでした。";
+            writerHistoryList.ItemsSource = null;
+            historyStatus.Text = deleted > 0
+                ? $"履歴 {deleted} 件を削除しました。残りは削除できませんでした。履歴を再読み込みしてください。"
+                : "履歴の削除処理を読み込めませんでした。";
         }
         finally
         {

@@ -1175,10 +1175,11 @@ enum SyncCore {
     }
 
     static func deleteWriterHistory(configuration: URL, state: URL,
-                                    entry: WriterHistoryEntry) throws {
+                                    entries: [WriterHistoryEntry]) throws {
+        guard !entries.isEmpty else { return }
         let config = Array(configuration.path.utf8)
         let storage = Array(state.path.utf8)
-        let selected = try JSONEncoder().encode([WriterArchiveSelection(entry)])
+        let selected = try JSONEncoder().encode(entries.map(WriterArchiveSelection.init))
         let status = config.withUnsafeBufferPointer { configBytes in
             storage.withUnsafeBufferPointer { stateBytes in
                 selected.withUnsafeBytes { selectedBytes in
