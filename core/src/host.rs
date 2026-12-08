@@ -313,6 +313,7 @@ impl Sender {
         session_lock.try_lock_shared().map_err(|_| HostError::RejoinIncomplete)?;
         if share_root.join("rejoin-switch.json").try_exists().map_err(HostError::Io)?
             || share_root.join("compaction-switch.json").try_exists().map_err(HostError::Io)?
+            || share_root.join("receiver-rejoin-switch.json").try_exists().map_err(HostError::Io)?
         {
             return Err(HostError::RejoinIncomplete);
         }
@@ -976,6 +977,8 @@ impl Sender {
             .join("rejoin-switch.json").try_exists().map_err(HostError::Io)?
             || self.generation_marker.parent().ok_or(HostError::Configuration)?
                 .join("compaction-switch.json").try_exists().map_err(HostError::Io)?
+            || self.generation_marker.parent().ok_or(HostError::Configuration)?
+                .join("receiver-rejoin-switch.json").try_exists().map_err(HostError::Io)?
         {
             return Err(HostError::RejoinIncomplete);
         }
@@ -2511,6 +2514,44 @@ struct LocalReceiverLayout {
     witness: PathBuf,
 }
 
+/// Serialize receiver work with its own future rejoin switch. Sender sessions
+/// have a separate lock so normal two-way synchronization can continue.
+fn lock_receiver_session(share_root: &Path) -> Result<File, HostError> {
+    fs::create_dir_all(share_root).map_err(HostError::Io)?;
+    let session = OpenOptions::new().read(true).write(true).create(true)
+        .truncate(false).open(share_root.join("receiver-run.lock"))
+        .map_err(HostError::Io)?;
+    session.try_lock().map_err(|_| HostError::RejoinIncomplete)?;
+    for marker in ["rejoin-switch.json", "compaction-switch.json",
+                   "receiver-rejoin-switch.json"] {
+        if share_root.join(marker).try_exists().map_err(HostError::Io)? {
+            return Err(HostError::RejoinIncomplete);
+        }
+    }
+    Ok(session)
+}
+
+#[cfg(test)]
+mod receiver_switch_lock_tests {
+    use super::*;
+
+    #[test]
+    fn receiver_switch_marker_and_active_session_block_new_receiver_work() {
+        let root = tempfile::tempdir().unwrap();
+        let share = root.path().join("share");
+        let active = lock_receiver_session(&share).unwrap();
+        let sender = OpenOptions::new().read(true).write(true).create(true)
+            .truncate(false).open(share.join("rejoin-run.lock")).unwrap();
+        sender.try_lock_shared().unwrap();
+        assert!(matches!(lock_receiver_session(&share), Err(HostError::RejoinIncomplete)));
+        drop(active);
+        assert!(lock_receiver_session(&share).is_ok());
+        drop(sender);
+        fs::write(share.join("receiver-rejoin-switch.json"), b"pending").unwrap();
+        assert!(matches!(lock_receiver_session(&share), Err(HostError::RejoinIncomplete)));
+    }
+}
+
 fn local_receiver_layout(
     configuration: &Path,
     state_root: &Path,
@@ -2534,6 +2575,12 @@ fn local_receiver_layout(
     let destination_id: String = crate::sha256(destination.as_os_str().as_encoded_bytes())
         .iter().map(|byte| format!("{byte:02x}")).collect();
     let share_root = state_root.join(config.share.to_ascii_lowercase());
+    for marker in ["rejoin-switch.json", "compaction-switch.json",
+                   "receiver-rejoin-switch.json"] {
+        if share_root.join(marker).try_exists().map_err(HostError::Io)? {
+            return Err(HostError::RejoinIncomplete);
+        }
+    }
     let state = share_root.join(config.generation.to_string()).join(&destination_id);
     let witness = share_root.join("witness").join(config.generation.to_string()).join(&destination_id);
     Ok(LocalReceiverLayout {
@@ -2574,6 +2621,7 @@ pub fn acknowledge_receiver_history(
     destination: &Path,
 ) -> Result<(), HostError> {
     let layout = local_receiver_layout(configuration, state_root, destination)?;
+    let _receiver_session = lock_receiver_session(&layout.share_root)?;
     if !layout.state.join("sync.db").is_file() {
         return Err(HostError::Configuration);
     }
@@ -2642,6 +2690,7 @@ fn pending_local_file(store: &Store, intent: &crate::materialize::FileIntent,
 pub fn pending_local_files(configuration: &Path, state: &Path, destination: &Path)
     -> Result<Vec<PendingLocalFile>, HostError> {
     let layout = local_receiver_layout(configuration, state, destination)?;
+    let _receiver_session = lock_receiver_session(&layout.share_root)?;
     if !layout.state.exists() && !layout.witness.exists() {
         return Ok(Vec::new());
     }
@@ -2660,6 +2709,7 @@ pub fn apply_local_file(configuration: &Path, state: &Path, destination: &Path,
     -> Result<crate::materialize::Recovery, HostError> {
     use crate::local_target::{AppleExistingTarget, AppleMoveTarget};
     let layout = local_receiver_layout(configuration, state, destination)?;
+    let _receiver_session = lock_receiver_session(&layout.share_root)?;
     let (mut store, blobs, root) = open_local_receiver(configuration, layout)?;
     let object = hex::<16>(&reviewed.object)?;
     let (intent, path) = store.pending_files_with_paths().map_err(HostError::Materialize)?
@@ -2694,6 +2744,7 @@ pub fn apply_local_file(configuration: &Path, state: &Path, destination: &Path,
 pub fn local_receiver_details(configuration: &Path, state: &Path, destination: &Path)
     -> Result<(PullSummaryV3, crate::archive::SyncDetails), HostError> {
     let layout = local_receiver_layout(configuration, state, destination)?;
+    let _receiver_session = lock_receiver_session(&layout.share_root)?;
     let (mut store, completed, _) = open_local_receiver(configuration, layout)?;
     let (protected, details) = receiver_details(&mut store, &completed)?;
     Ok((PullSummaryV3 {
@@ -4081,6 +4132,10 @@ pub fn refresh_receiver_recovery_anchor(
     state_root: &Path,
     destination: &Path,
 ) -> Result<usize, HostError> {
+    let config: Config = serde_json::from_slice(&read_bounded(configuration, MAX_CONFIG_BYTES)?)
+        .map_err(|_| HostError::Configuration)?;
+    let _receiver_session = lock_receiver_session(
+        &state_root.join(config.share.to_ascii_lowercase()))?;
     refresh_receiver_recovery_anchor_cancellable(configuration, state_root, destination, &|| false)
 }
 
@@ -4174,6 +4229,8 @@ pub fn recover_receiver_from_anchor_cancellable(
     }
     let config: Config = serde_json::from_slice(&read_bounded(configuration, MAX_CONFIG_BYTES)?)
         .map_err(|_| HostError::Configuration)?;
+    let _receiver_session = lock_receiver_session(
+        &state_root.join(config.share.to_ascii_lowercase()))?;
     let anchor = config.recovery_anchor.as_ref().ok_or(HostError::Configuration)?;
     let peers = config.endpoints()?;
     let roster = build_roster(&config.share, config.generation, config.members)?;
@@ -4263,6 +4320,18 @@ pub fn preflight_receiver_anchor_cancellable(
     }
     let config: Config = serde_json::from_slice(&read_bounded(configuration, MAX_CONFIG_BYTES)?)
         .map_err(|_| HostError::Configuration)?;
+    let _receiver_session = lock_receiver_session(
+        &state_root.join(config.share.to_ascii_lowercase()))?;
+    preflight_receiver_anchor_inner(configuration, state_root, destination, cancelled, &config)
+}
+
+fn preflight_receiver_anchor_inner(
+    configuration: &Path,
+    state_root: &Path,
+    destination: &Path,
+    cancelled: &dyn Fn() -> bool,
+    config: &Config,
+) -> Result<(), HostError> {
     let peers = config.endpoints()?;
     if let Some(anchor) = config.recovery_anchor.as_ref() {
         let trusted = hex::<32>(&anchor.peer)?;
@@ -4292,6 +4361,8 @@ pub(crate) fn pull_with_originals(
     }
     let config: Config = serde_json::from_slice(&read_bounded(configuration, MAX_CONFIG_BYTES)?)
         .map_err(|_| HostError::Configuration)?;
+    let _receiver_session = lock_receiver_session(
+        &state_root.join(config.share.to_ascii_lowercase()))?;
     let auto_anchor = if config.recovery_anchor.is_none() {
         config.auto_recovery_anchor.clone()
     } else {
@@ -4301,7 +4372,7 @@ pub(crate) fn pull_with_originals(
         return Err(HostError::Configuration);
     }
     let peers = config.endpoints()?;
-    preflight_receiver_anchor_cancellable(configuration, state_root, destination, cancelled)?;
+    preflight_receiver_anchor_inner(configuration, state_root, destination, cancelled, &config)?;
     let roster = build_roster(&config.share, config.generation, config.members)?;
     let reader = config
         .event_key
