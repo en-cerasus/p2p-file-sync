@@ -32,6 +32,9 @@ internal sealed class SyncWindow : Window
     private readonly Button previewReceiverRejoinButton = new() { Content = "復帰前の差分を確認", IsEnabled = false, Margin = new Thickness(0, 8, 0, 0) };
     private readonly Button archiveReceiverRejoinButton = new() { Content = "復帰前のデータを退避", IsEnabled = false, Margin = new Thickness(0, 8, 0, 0) };
     private readonly Button stageReceiverRejoinButton = new() { Content = "復帰用データを取得・検証", IsEnabled = false, Margin = new Thickness(0, 8, 0, 0) };
+    private readonly Button prepareReceiverRejoinButton = new() { Content = "検証済みの復帰先を準備", IsEnabled = false, Margin = new Thickness(0, 8, 0, 0) };
+    private readonly Button activateReceiverRejoinButton = new() { Content = "復帰先に切り替える", IsEnabled = false, Margin = new Thickness(0, 8, 0, 0) };
+    private readonly Button resumeReceiverRejoinButton = new() { Content = "中断した復帰を再開", IsEnabled = false, Margin = new Thickness(0, 8, 0, 0) };
     private readonly Button cancelButton = new() { Content = "同期を中断", IsEnabled = false, Margin = new Thickness(0, 8, 0, 0), HorizontalAlignment = HorizontalAlignment.Left };
     private CancellationTokenSource? cancellation;
     private readonly ListBox originalList = new() { MaxHeight = 240 };
@@ -146,6 +149,8 @@ internal sealed class SyncWindow : Window
     private string? configuration;
     private string? destination;
     private string? receiverRejoinArchive;
+    private string? receiverRejoinPreparedDestination;
+    private string? receiverRejoinPreparedState;
     private string? writerConfiguration;
     private string? writerState;
     private string? writerSource;
@@ -182,9 +187,15 @@ internal sealed class SyncWindow : Window
         previewReceiverRejoinButton.HorizontalAlignment = HorizontalAlignment.Left;
         archiveReceiverRejoinButton.HorizontalAlignment = HorizontalAlignment.Left;
         stageReceiverRejoinButton.HorizontalAlignment = HorizontalAlignment.Left;
+        prepareReceiverRejoinButton.HorizontalAlignment = HorizontalAlignment.Left;
+        activateReceiverRejoinButton.HorizontalAlignment = HorizontalAlignment.Left;
+        resumeReceiverRejoinButton.HorizontalAlignment = HorizontalAlignment.Left;
         panel.Children.Add(previewReceiverRejoinButton);
         panel.Children.Add(archiveReceiverRejoinButton);
         panel.Children.Add(stageReceiverRejoinButton);
+        panel.Children.Add(prepareReceiverRejoinButton);
+        panel.Children.Add(activateReceiverRejoinButton);
+        panel.Children.Add(resumeReceiverRejoinButton);
         panel.Children.Add(cancelButton);
         panel.Children.Add(autoSync);
         panel.Children.Add(result);
@@ -293,6 +304,7 @@ internal sealed class SyncWindow : Window
             {
                 configuration = picker.FileName;
                 receiverRejoinArchive = null;
+                receiverRejoinPreparedDestination = receiverRejoinPreparedState = null;
                 configLabel.Text = configuration;
             }
         });
@@ -303,6 +315,7 @@ internal sealed class SyncWindow : Window
             {
                 destination = picker.FolderName;
                 receiverRejoinArchive = null;
+                receiverRejoinPreparedDestination = receiverRejoinPreparedState = null;
                 destinationLabel.Text = destination;
             }
         });
@@ -423,6 +436,9 @@ internal sealed class SyncWindow : Window
         previewReceiverRejoinButton.Click += async (_, _) => await ReviewReceiverRejoin(ReceiverRejoinAction.Preview);
         archiveReceiverRejoinButton.Click += async (_, _) => await ReviewReceiverRejoin(ReceiverRejoinAction.Archive);
         stageReceiverRejoinButton.Click += async (_, _) => await ReviewReceiverRejoin(ReceiverRejoinAction.Stage);
+        prepareReceiverRejoinButton.Click += async (_, _) => await PrepareReceiverRejoin();
+        activateReceiverRejoinButton.Click += async (_, _) => await SwitchReceiverRejoin(false);
+        resumeReceiverRejoinButton.Click += async (_, _) => await SwitchReceiverRejoin(true);
         cancelButton.Click += (_, _) =>
         {
             autoSync.IsChecked = false;
@@ -1345,7 +1361,9 @@ internal sealed class SyncWindow : Window
         string? PendingExistingStaged = null,
         string? PendingRevocationConfig = null, string? PendingRevocationState = null,
         string? PendingRevocationPeer = null, string[]? PendingRevocationPeers = null,
-        string? ReceiverRejoinArchive = null);
+        string? ReceiverRejoinArchive = null,
+        string? ReceiverRejoinPreparedDestination = null,
+        string? ReceiverRejoinPreparedState = null);
 
     private static string PreferencesPath => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "P2PSync", "preferences.json");
@@ -1368,6 +1386,12 @@ internal sealed class SyncWindow : Window
             receiverRejoinArchive = configuration is not null && destination is not null
                 && Directory.Exists(preferences.ReceiverRejoinArchive)
                 ? preferences.ReceiverRejoinArchive : null;
+            receiverRejoinPreparedDestination = receiverRejoinArchive is not null
+                && Directory.Exists(preferences.ReceiverRejoinPreparedDestination)
+                ? preferences.ReceiverRejoinPreparedDestination : null;
+            receiverRejoinPreparedState = receiverRejoinArchive is not null
+                && Directory.Exists(preferences.ReceiverRejoinPreparedState)
+                ? preferences.ReceiverRejoinPreparedState : null;
             writerConfiguration = File.Exists(preferences.WriterConfiguration) ? preferences.WriterConfiguration : null;
             writerState = Directory.Exists(preferences.WriterState) ? preferences.WriterState : null;
             writerSource = Directory.Exists(preferences.WriterSource) ? preferences.WriterSource : null;
@@ -1426,7 +1450,8 @@ internal sealed class SyncWindow : Window
                 pendingNewNoticePrevious, pendingNewNoticeRoom, pendingJoinConfirmed,
                 pendingExistingPrevious, pendingExistingPackage, pendingExistingStaged,
                 pendingRevocationConfig, pendingRevocationState, pendingRevocationPeer,
-                pendingRevocationPeers, receiverRejoinArchive);
+                pendingRevocationPeers, receiverRejoinArchive,
+                receiverRejoinPreparedDestination, receiverRejoinPreparedState);
             using (var file = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
                 JsonSerializer.Serialize(file, preferences);
@@ -1463,6 +1488,14 @@ internal sealed class SyncWindow : Window
         previewReceiverRejoinButton.IsEnabled = archiveReceiverRejoinButton.IsEnabled = ready && !busy;
         stageReceiverRejoinButton.IsEnabled = ready && !busy && receiverRejoinArchive is not null
             && Directory.Exists(receiverRejoinArchive);
+        prepareReceiverRejoinButton.IsEnabled = stageReceiverRejoinButton.IsEnabled && !writerServing
+            && File.Exists(receiverRejoinArchive + ".staged.db")
+            && Directory.Exists(receiverRejoinArchive + ".staged-files");
+        activateReceiverRejoinButton.IsEnabled = ready && !busy && !writerServing
+            && receiverRejoinPreparedDestination is not null && receiverRejoinPreparedState is not null
+            && Directory.Exists(receiverRejoinPreparedDestination)
+            && Directory.Exists(receiverRejoinPreparedState);
+        resumeReceiverRejoinButton.IsEnabled = ready && !busy && !writerServing;
         configButton.IsEnabled = destinationButton.IsEnabled = !busy;
         writerConfigButton.IsEnabled = writerStateButton.IsEnabled = !busy && !writerServing;
         createShareButton.IsEnabled = !busy && !writerServing;
@@ -2253,6 +2286,7 @@ internal sealed class SyncWindow : Window
                 if (status == 0)
                 {
                     receiverRejoinArchive = backup;
+                    receiverRejoinPreparedDestination = receiverRejoinPreparedState = null;
                     SavePreferences();
                 }
                 result.Text = status == 0
@@ -2270,6 +2304,11 @@ internal sealed class SyncWindow : Window
                 var stagedFiles = backup + ".staged-files";
                 var (status, staged) = await Task.Run(() => SyncCore.StageReceiverRejoin(
                     config, state, root, backup, stagedDb, stagedFiles));
+                if (status == 0)
+                {
+                    receiverRejoinPreparedDestination = receiverRejoinPreparedState = null;
+                    SavePreferences();
+                }
                 result.Text = status == 0 && staged is not null
                     ? $"復帰用データ {staged.Files} 件（{staged.Bytes:N0} バイト）を検証しました。取得先: {stagedFiles}\n現在の同期先は切り替えていません。"
                     : $"復帰用データを検証できませんでした。{SyncCore.ErrorMessage(status)} 旧データと取得済みの一部は残ります。";
@@ -2295,6 +2334,85 @@ internal sealed class SyncWindow : Window
         finally
         {
             bridgeStop.Cancel();
+            syncing = reviewingReceiver = false;
+            UpdateControls();
+        }
+    }
+
+    private async Task PrepareReceiverRejoin()
+    {
+        if (closing || syncing || joining || writerServing || configuration is not string config
+            || destination is not string root || receiverRejoinArchive is not string archive)
+            return;
+        autoSync.IsChecked = false;
+        syncing = reviewingReceiver = true;
+        UpdateControls();
+        result.Text = "復帰先のファイルとDBを別フォルダーへ準備中…";
+        var state = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "P2PSync");
+        try
+        {
+            var (status, prepared) = await Task.Run(() => SyncCore.PrepareReceiverRejoin(
+                config, state, root, archive, archive + ".staged.db", archive + ".staged-files"));
+            if (status != 0 || prepared is null)
+            {
+                result.Text = $"復帰先を準備できませんでした。{SyncCore.ErrorMessage(status)} 現在の同期先は変更していません。";
+                return;
+            }
+            receiverRejoinPreparedDestination = prepared.PreparedDestination;
+            receiverRejoinPreparedState = prepared.PreparedState;
+            SavePreferences();
+            result.Text = "検証済みの復帰先を準備しました。旧データと現在の同期先は残っています。内容を確認してから「復帰先に切り替える」を押してください。";
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException
+            or DllNotFoundException or EntryPointNotFoundException or BadImageFormatException or JsonException)
+        {
+            result.Text = "復帰先の準備に失敗しました。設定、旧データと空き容量を確認してください。現在の同期先は変更していません。";
+        }
+        finally
+        {
+            syncing = reviewingReceiver = false;
+            UpdateControls();
+        }
+    }
+
+    private async Task SwitchReceiverRejoin(bool resume)
+    {
+        if (closing || syncing || joining || writerServing || configuration is not string config
+            || destination is not string root)
+            return;
+        if (!resume && (receiverRejoinArchive is null || receiverRejoinPreparedDestination is null
+                        || receiverRejoinPreparedState is null))
+            return;
+        autoSync.IsChecked = false;
+        syncing = reviewingReceiver = true;
+        UpdateControls();
+        result.Text = resume ? "中断した復帰を検証して再開中…" : "旧データを残して復帰先へ切り替え中…";
+        var state = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "P2PSync");
+        try
+        {
+            var archive = receiverRejoinArchive;
+            var preparedDestination = receiverRejoinPreparedDestination;
+            var preparedState = receiverRejoinPreparedState;
+            var (status, switched) = await Task.Run(() => resume
+                ? SyncCore.ResumeReceiverRejoin(config, state)
+                : SyncCore.ActivateReceiverRejoin(config, state, root, archive!, archive! + ".staged.db",
+                    archive + ".staged-files", preparedDestination!, preparedState!));
+            if (status != 0 || switched is null)
+            {
+                result.Text = $"復帰先へ切り替えられませんでした。{SyncCore.ErrorMessage(status)} 中断途中なら「中断した復帰を再開」を使ってください。旧データは削除していません。";
+                return;
+            }
+            receiverRejoinArchive = receiverRejoinPreparedDestination = receiverRejoinPreparedState = null;
+            SavePreferences();
+            result.Text = $"復帰先への切り替えが完了しました。旧同期先: {switched.OldDestination}\n旧DB: {switched.OldState}\n旧データを確認してから通常の同期を再開できます。";
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException
+            or DllNotFoundException or EntryPointNotFoundException or BadImageFormatException or JsonException)
+        {
+            result.Text = "復帰先への切り替えを完了できませんでした。中断途中なら「中断した復帰を再開」を使ってください。旧データは削除していません。";
+        }
+        finally
+        {
             syncing = reviewingReceiver = false;
             UpdateControls();
         }
@@ -2898,6 +3016,72 @@ internal static class SyncCore
             }, IntPtr.Zero);
         return status != 0 || json is null ? (status == 0 ? 6 : status, null) :
             (0, JsonSerializer.Deserialize<StagedReceiverRejoin>(json));
+    }
+
+    internal sealed record PreparedReceiverRejoin(
+        [property: JsonPropertyName("prepared_destination")] string PreparedDestination,
+        [property: JsonPropertyName("prepared_state")] string PreparedState);
+
+    internal sealed record ReceiverSwitchResult(
+        [property: JsonPropertyName("old_destination")] string OldDestination,
+        [property: JsonPropertyName("old_state")] string OldState);
+
+    private static (int Status, T? Value) ReceiverRejoinResult<T>(Func<OriginalsCallback, int> invoke)
+    {
+        byte[]? json = null;
+        var status = invoke((_, data, length) =>
+        {
+            if (length > 128 * 1024) return;
+            json = new byte[(int)length];
+            Marshal.Copy(data, json, 0, json.Length);
+        });
+        return status != 0 || json is null ? (status == 0 ? 6 : status, default) :
+            (0, JsonSerializer.Deserialize<T>(json));
+    }
+
+    internal static (int Status, PreparedReceiverRejoin? Prepared) PrepareReceiverRejoin(
+        string config, string state, string destination, string archive,
+        string stagedDb, string stagedFiles)
+    {
+        var a = Encoding.UTF8.GetBytes(config);
+        var b = Encoding.UTF8.GetBytes(state);
+        var c = Encoding.UTF8.GetBytes(destination);
+        var d = Encoding.UTF8.GetBytes(archive);
+        var e = Encoding.UTF8.GetBytes(stagedDb);
+        var f = Encoding.UTF8.GetBytes(stagedFiles);
+        return ReceiverRejoinResult<PreparedReceiverRejoin>(callback =>
+            PrepareReceiverRejoinNative(a, (nuint)a.Length, b, (nuint)b.Length,
+                c, (nuint)c.Length, d, (nuint)d.Length, e, (nuint)e.Length,
+                f, (nuint)f.Length, callback, IntPtr.Zero));
+    }
+
+    internal static (int Status, ReceiverSwitchResult? Switched) ActivateReceiverRejoin(
+        string config, string state, string destination, string archive, string stagedDb,
+        string stagedFiles, string preparedDestination, string preparedState)
+    {
+        var a = Encoding.UTF8.GetBytes(config);
+        var b = Encoding.UTF8.GetBytes(state);
+        var c = Encoding.UTF8.GetBytes(destination);
+        var d = Encoding.UTF8.GetBytes(archive);
+        var e = Encoding.UTF8.GetBytes(stagedDb);
+        var f = Encoding.UTF8.GetBytes(stagedFiles);
+        var g = Encoding.UTF8.GetBytes(preparedDestination);
+        var h = Encoding.UTF8.GetBytes(preparedState);
+        return ReceiverRejoinResult<ReceiverSwitchResult>(callback =>
+            ActivateReceiverRejoinNative(a, (nuint)a.Length, b, (nuint)b.Length,
+                c, (nuint)c.Length, d, (nuint)d.Length, e, (nuint)e.Length,
+                f, (nuint)f.Length, g, (nuint)g.Length, h, (nuint)h.Length,
+                callback, IntPtr.Zero));
+    }
+
+    internal static (int Status, ReceiverSwitchResult? Switched) ResumeReceiverRejoin(
+        string config, string state)
+    {
+        var a = Encoding.UTF8.GetBytes(config);
+        var b = Encoding.UTF8.GetBytes(state);
+        return ReceiverRejoinResult<ReceiverSwitchResult>(callback =>
+            ResumeReceiverRejoinNative(a, (nuint)a.Length, b, (nuint)b.Length,
+                callback, IntPtr.Zero));
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -3570,6 +3754,27 @@ internal static class SyncCore
         byte[] config, nuint configLength, byte[] state, nuint stateLength,
         byte[] destination, nuint destinationLength, byte[] archive, nuint archiveLength,
         byte[] stagedDb, nuint stagedDbLength, byte[] stagedFiles, nuint stagedFilesLength,
+        OriginalsCallback callback, IntPtr context);
+
+    [DllImport("p2p_sync_core", EntryPoint = "p2p_sync_prepare_receiver_rejoin_v1", CallingConvention = CallingConvention.Cdecl)]
+    private static extern int PrepareReceiverRejoinNative(
+        byte[] config, nuint configLength, byte[] state, nuint stateLength,
+        byte[] destination, nuint destinationLength, byte[] archive, nuint archiveLength,
+        byte[] stagedDb, nuint stagedDbLength, byte[] stagedFiles, nuint stagedFilesLength,
+        OriginalsCallback callback, IntPtr context);
+
+    [DllImport("p2p_sync_core", EntryPoint = "p2p_sync_activate_receiver_rejoin_v1", CallingConvention = CallingConvention.Cdecl)]
+    private static extern int ActivateReceiverRejoinNative(
+        byte[] config, nuint configLength, byte[] state, nuint stateLength,
+        byte[] destination, nuint destinationLength, byte[] archive, nuint archiveLength,
+        byte[] stagedDb, nuint stagedDbLength, byte[] stagedFiles, nuint stagedFilesLength,
+        byte[] preparedDestination, nuint preparedDestinationLength,
+        byte[] preparedState, nuint preparedStateLength,
+        OriginalsCallback callback, IntPtr context);
+
+    [DllImport("p2p_sync_core", EntryPoint = "p2p_sync_resume_receiver_rejoin_v1", CallingConvention = CallingConvention.Cdecl)]
+    private static extern int ResumeReceiverRejoinNative(
+        byte[] config, nuint configLength, byte[] state, nuint stateLength,
         OriginalsCallback callback, IntPtr context);
 
     [DllImport("p2p_sync_core", EntryPoint = "p2p_sync_writer_history", CallingConvention = CallingConvention.Cdecl)]

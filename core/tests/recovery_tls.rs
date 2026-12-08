@@ -415,6 +415,28 @@ fn lagging_writer_archives_old_state_from_pruned_peer_over_tls() {
         &prepared_receiver, &prepared_receiver_state,
     ).is_err());
     std::fs::write(&prepared_cached, b"signed chart").unwrap();
+    extern "C" fn copy_json(context: *mut std::ffi::c_void, data: *const u8, len: usize) {
+        let output = unsafe { &mut *(context as *mut Vec<u8>) };
+        output.extend_from_slice(unsafe { std::slice::from_raw_parts(data, len) });
+    }
+    let inputs: Vec<Vec<u8>> = [&receiver_direct, &receiver_state, &receiver_destination,
+        &receiver_archive, &staged_receiver_db, &receiver_files]
+        .iter().map(|path| path.to_str().unwrap().as_bytes().to_vec()).collect();
+    let mut prepared_json = Vec::new();
+    assert_eq!(unsafe { p2p_sync_core::p2p_sync_prepare_receiver_rejoin_v1(
+        inputs[0].as_ptr(), inputs[0].len(), inputs[1].as_ptr(), inputs[1].len(),
+        inputs[2].as_ptr(), inputs[2].len(), inputs[3].as_ptr(), inputs[3].len(),
+        inputs[4].as_ptr(), inputs[4].len(), inputs[5].as_ptr(), inputs[5].len(),
+        Some(copy_json), &mut prepared_json as *mut _ as *mut std::ffi::c_void,
+    ) }, 0);
+    let prepared_json: serde_json::Value = serde_json::from_slice(&prepared_json).unwrap();
+    let gui_destination = std::path::PathBuf::from(prepared_json["prepared_destination"].as_str().unwrap());
+    let gui_state = std::path::PathBuf::from(prepared_json["prepared_state"].as_str().unwrap());
+    assert_ne!(gui_destination, prepared_receiver);
+    assert_ne!(gui_state, prepared_receiver_state);
+    assert_eq!(std::fs::read(gui_destination.join("source/song.tja")).unwrap(), b"signed chart");
+    assert!(gui_state.join("sync.db").is_file());
+    assert_eq!(std::fs::read(&receiver_file).unwrap(), b"local receiver edit");
     std::fs::write(&receiver_file, before_receiver_file).unwrap();
     let mut second_settings: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&second_config).unwrap()).unwrap();

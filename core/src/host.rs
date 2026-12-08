@@ -4216,6 +4216,42 @@ pub fn verify_receiver_rejoin_switch_ready(
     Ok(hashes.len())
 }
 
+/// Build both inert replacement directories under unique sibling names and
+/// verify them before a receiver switch. A failed preparation never changes
+/// the active destination or state; partial new directories are retained for
+/// inspection and a later attempt uses fresh names.
+pub fn prepare_receiver_rejoin_switch(
+    configuration: &Path,
+    state_root: &Path,
+    destination: &Path,
+    archive: &Path,
+    staged_db: &Path,
+    staged_files: &Path,
+) -> Result<(PathBuf, PathBuf), HostError> {
+    verify_receiver_rejoin_ready(configuration, state_root, destination,
+        archive, staged_db, staged_files)?;
+    let layout = local_receiver_layout(configuration, state_root, destination)?;
+    let mut nonce = [0_u8; 16];
+    getrandom::fill(&mut nonce)
+        .map_err(|error| HostError::Io(std::io::Error::other(error.to_string())))?;
+    let id: String = nonce.iter().map(|byte| format!("{byte:02x}")).collect();
+    let destination_name = layout.destination.file_name().and_then(|name| name.to_str())
+        .ok_or(HostError::Configuration)?;
+    let state_name = layout.state.file_name().and_then(|name| name.to_str())
+        .ok_or(HostError::Configuration)?;
+    let prepared_destination = layout.destination.with_file_name(
+        format!("{destination_name}.rejoin-prepared-{id}"));
+    let prepared_state = layout.state.with_file_name(
+        format!("{state_name}.rejoin-prepared-{id}"));
+    prepare_receiver_rejoin_destination(configuration, state_root, destination,
+        archive, staged_db, staged_files, &prepared_destination)?;
+    prepare_receiver_rejoin_state(configuration, state_root, destination,
+        archive, staged_db, staged_files, &prepared_state)?;
+    verify_receiver_rejoin_switch_ready(configuration, state_root, destination,
+        archive, staged_db, staged_files, &prepared_destination, &prepared_state)?;
+    Ok((prepared_destination, prepared_state))
+}
+
 /// Replace a receiver's destination and state only after their signed staged
 /// versions and a full old-state archive have been verified. Both old trees
 /// remain under unique sibling names. A durable marker blocks normal work

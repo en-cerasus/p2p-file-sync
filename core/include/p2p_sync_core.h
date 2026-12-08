@@ -143,6 +143,18 @@ int32_t p2p_sync_stage_receiver_rejoin_v1(
     const uint8_t *staged_files, size_t staged_files_len,
     p2p_sync_originals_callback callback, void *context);
 
+/* Build and verify inert replacement directories beside the active receiver
+   destination and state. Active data is unchanged. Callback JSON contains
+   prepared_destination and prepared_state. */
+int32_t p2p_sync_prepare_receiver_rejoin_v1(
+    const uint8_t *config, size_t config_len,
+    const uint8_t *state, size_t state_len,
+    const uint8_t *destination, size_t destination_len,
+    const uint8_t *archive, size_t archive_len,
+    const uint8_t *staged_db, size_t staged_db_len,
+    const uint8_t *staged_files, size_t staged_files_len,
+    p2p_sync_originals_callback callback, void *context);
+
 /* Replace the receiver's active destination and state only after verifying
    staged data and a full old-state archive. Retains both old directories.
    A failed switch blocks normal sync until resume. Callback JSON contains

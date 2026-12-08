@@ -355,6 +355,74 @@ private actor SyncRunner {
             cancellation.cancel()
         }
     }
+
+    func runRejoinPrepare(folder: URL, archive: URL,
+                          cancellation: SyncCore.Cancellation) async throws -> SyncCore.PreparedReceiverRejoin {
+        guard !running else { throw Failure.busy }
+        try Task.checkCancellation()
+        running = true
+        defer { running = false }
+        return try await withTaskCancellationHandler {
+            try await Task.detached(priority: .utility) {
+                let accessed = try startSyncConfigAccess(folder)
+                defer { if accessed { folder.stopAccessingSecurityScopedResource() } }
+                let manager = FileManager.default
+                let state = try manager.url(for: .applicationSupportDirectory, in: .userDomainMask,
+                                            appropriateFor: nil, create: true)
+                    .appendingPathComponent("P2PSync", isDirectory: true)
+                let destination = try manager.url(for: .documentDirectory, in: .userDomainMask,
+                                                  appropriateFor: nil, create: true)
+                    .appendingPathComponent("P2PSync", isDirectory: true)
+                if cancellation.isCancelled() { throw CancellationError() }
+                return try SyncCore.prepareReceiverRejoin(
+                    configuration: folder.appendingPathComponent("direct.json"),
+                    state: state, destination: destination, archive: archive,
+                    stagedDatabase: URL(fileURLWithPath: archive.path + ".staged.db"),
+                    stagedFiles: URL(fileURLWithPath: archive.path + ".staged-files", isDirectory: true))
+            }.value
+        } onCancel: {
+            cancellation.cancel()
+        }
+    }
+
+    func runRejoinSwitch(folder: URL, archive: URL?, preparedDestination: URL?,
+                         preparedState: URL?, resume: Bool,
+                         cancellation: SyncCore.Cancellation) async throws -> SyncCore.ReceiverSwitchResult {
+        guard !running else { throw Failure.busy }
+        try Task.checkCancellation()
+        running = true
+        defer { running = false }
+        return try await withTaskCancellationHandler {
+            try await Task.detached(priority: .utility) {
+                let accessed = try startSyncConfigAccess(folder)
+                defer { if accessed { folder.stopAccessingSecurityScopedResource() } }
+                let manager = FileManager.default
+                let state = try manager.url(for: .applicationSupportDirectory, in: .userDomainMask,
+                                            appropriateFor: nil, create: true)
+                    .appendingPathComponent("P2PSync", isDirectory: true)
+                let documents = try manager.url(for: .documentDirectory, in: .userDomainMask,
+                                                appropriateFor: nil, create: true)
+                let destination = documents.appendingPathComponent("P2PSync", isDirectory: true)
+                if cancellation.isCancelled() { throw CancellationError() }
+                let configuration = folder.appendingPathComponent("direct.json")
+                if resume {
+                    return try SyncCore.resumeReceiverRejoin(
+                        configuration: configuration, state: state, destinationParent: documents)
+                }
+                guard let archive, let preparedDestination, let preparedState else {
+                    throw SyncCore.CoreError.rejoinSwitchFailed(2)
+                }
+                return try SyncCore.activateReceiverRejoin(
+                    configuration: configuration, state: state, destination: destination,
+                    archive: archive,
+                    stagedDatabase: URL(fileURLWithPath: archive.path + ".staged.db"),
+                    stagedFiles: URL(fileURLWithPath: archive.path + ".staged-files", isDirectory: true),
+                    preparedDestination: preparedDestination, preparedState: preparedState)
+            }.value
+        } onCancel: {
+            cancellation.cancel()
+        }
+    }
 }
 
 @MainActor
@@ -384,12 +452,15 @@ struct DirectSyncView: View {
     @AppStorage(BackgroundSync.enabledKey) private var automaticSync = false
     @AppStorage("P2PSync.receiverRejoinArchive") private var rejoinArchivePath = ""
     @AppStorage("P2PSync.receiverRejoinArchiveConfig") private var rejoinArchiveConfig = ""
+    @AppStorage("P2PSync.receiverRejoinPreparedDestination") private var rejoinPreparedDestination = ""
+    @AppStorage("P2PSync.receiverRejoinPreparedState") private var rejoinPreparedState = ""
     @State private var configFolder: URL?
     @State private var pickingFolder = false
     @State private var syncing = false
     @State private var syncCancellation: SyncCore.Cancellation?
     @State private var stopping = false
     @State private var archiving = false
+    @State private var rejoinProgress = ""
     @State private var result = ""
     @State private var rtcRouteStatus = ""
     @State private var originals: [SyncCore.ProtectedOriginal] = []
@@ -419,6 +490,17 @@ struct DirectSyncView: View {
                 Button("復帰用データを取得・検証") { Task { await stageRejoin() } }
                     .disabled(configFolder == nil || rejoinArchivePath.isEmpty ||
                               rejoinArchiveConfig != configFolder?.path)
+                Button("検証済みの復帰先を準備") { Task { await prepareRejoin() } }
+                    .disabled(configFolder == nil || rejoinArchivePath.isEmpty ||
+                              rejoinArchiveConfig != configFolder?.path ||
+                              !FileManager.default.fileExists(atPath: rejoinArchivePath + ".staged.db") ||
+                              !FileManager.default.fileExists(atPath: rejoinArchivePath + ".staged-files"))
+                Button("復帰先に切り替える") { Task { await switchRejoin(resume: false) } }
+                    .disabled(configFolder == nil || rejoinPreparedDestination.isEmpty ||
+                              rejoinPreparedState.isEmpty ||
+                              rejoinArchiveConfig != configFolder?.path)
+                Button("中断した復帰を再開") { Task { await switchRejoin(resume: true) } }
+                    .disabled(configFolder == nil)
             }
             .disabled(syncing)
 
@@ -426,7 +508,7 @@ struct DirectSyncView: View {
                 .disabled(configFolder == nil || stopping)
 
             if syncing {
-                ProgressView(archiving ? "旧データを退避中…" :
+                ProgressView(archiving ? (rejoinProgress.isEmpty ? "復帰処理中…" : rejoinProgress) :
                              (stopping ? "同期を中断しています…" : "同期中…"))
                 Button("同期を中断", role: .cancel) {
                     automaticSync = false
@@ -540,6 +622,8 @@ struct DirectSyncView: View {
             configFolder = url
             rejoinArchivePath = ""
             rejoinArchiveConfig = ""
+            rejoinPreparedDestination = ""
+            rejoinPreparedState = ""
             originals = []
             conflicts = []
             history = []
@@ -728,6 +812,7 @@ struct DirectSyncView: View {
         automaticSync = false
         syncing = true
         archiving = true
+        rejoinProgress = "旧データを退避中…"
         stopping = false
         result = "復帰前のDBとファイルを退避中…"
         rtcRouteStatus = ""
@@ -738,6 +823,7 @@ struct DirectSyncView: View {
             executionTime.end()
             syncing = false
             archiving = false
+            rejoinProgress = ""
             syncCancellation = nil
             stopping = false
         }
@@ -748,6 +834,8 @@ struct DirectSyncView: View {
                 }
             rejoinArchivePath = output.path
             rejoinArchiveConfig = configFolder.path
+            rejoinPreparedDestination = ""
+            rejoinPreparedState = ""
             result = "旧DBと同期先を退避しました。「このiPhone内」→「P2P Sync」→「P2PSync Backups」→「\(output.lastPathComponent)」で確認できます。現在の同期先は切り替えていません。"
         } catch SyncRunner.Failure.busy {
             result = "別の同期が進行中です。"
@@ -775,6 +863,7 @@ struct DirectSyncView: View {
         automaticSync = false
         syncing = true
         archiving = true
+        rejoinProgress = "復帰用データを取得・検証中…"
         stopping = false
         result = "署名済み復帰データを取得・検証中…"
         rtcRouteStatus = ""
@@ -785,6 +874,7 @@ struct DirectSyncView: View {
             executionTime.end()
             syncing = false
             archiving = false
+            rejoinProgress = ""
             syncCancellation = nil
             stopping = false
         }
@@ -793,6 +883,8 @@ struct DirectSyncView: View {
                 folder: configFolder, archive: archive, cancellation: cancellation) { route in
                     Task { @MainActor in rtcRouteStatus = rtcStatusText(route) }
                 }
+            rejoinPreparedDestination = ""
+            rejoinPreparedState = ""
             result = "復帰用データ \(staged.files) 件（\(staged.bytes.formatted()) バイト）を署名とSHA-256で検証しました。現在の同期先は切り替えていません。"
         } catch SyncRunner.Failure.busy {
             result = "別の同期が進行中です。"
@@ -804,6 +896,95 @@ struct DirectSyncView: View {
                 " 旧データと取得済みの一部は残ります。"
         } catch {
             result = "復帰用データを検証できませんでした。接続先と空き容量を確認してください。"
+        }
+    }
+
+    private func prepareRejoin() async {
+        guard let configFolder, !syncing, phase == .active, !pickingFolder,
+              rejoinArchiveConfig == configFolder.path, !rejoinArchivePath.isEmpty else { return }
+        let archive = URL(fileURLWithPath: rejoinArchivePath, isDirectory: true)
+        automaticSync = false
+        syncing = true
+        archiving = true
+        rejoinProgress = "復帰先を準備中…"
+        stopping = false
+        result = "復帰先のファイルとDBを別フォルダーへ準備中…"
+        let cancellation = SyncCore.Cancellation()
+        syncCancellation = cancellation
+        let executionTime = SyncExecutionTime(cancellation: cancellation)
+        defer {
+            executionTime.end()
+            syncing = false
+            archiving = false
+            rejoinProgress = ""
+            syncCancellation = nil
+            stopping = false
+        }
+        do {
+            let prepared = try await SyncRunner.shared.runRejoinPrepare(
+                folder: configFolder, archive: archive, cancellation: cancellation)
+            rejoinPreparedDestination = prepared.prepared_destination
+            rejoinPreparedState = prepared.prepared_state
+            result = "検証済みの復帰先を準備しました。旧データと現在の同期先は残っています。確認してから「復帰先に切り替える」を押してください。"
+        } catch SyncRunner.Failure.busy {
+            result = "別の同期が進行中です。"
+        } catch SyncRunner.Failure.permissionUnavailable {
+            self.configFolder = nil
+            result = "接続設定フォルダーを開けませんでした。もう一度選択してください。"
+        } catch SyncCore.CoreError.rejoinPrepareFailed(let status) {
+            result = "復帰先を準備できませんでした。" + pullFailureMessage(status) +
+                " 現在の同期先は変更していません。"
+        } catch {
+            result = "復帰先を準備できませんでした。設定、旧データと空き容量を確認してください。"
+        }
+    }
+
+    private func switchRejoin(resume: Bool) async {
+        guard let configFolder, !syncing, phase == .active, !pickingFolder else { return }
+        if !resume && (rejoinArchiveConfig != configFolder.path || rejoinArchivePath.isEmpty ||
+                       rejoinPreparedDestination.isEmpty || rejoinPreparedState.isEmpty) { return }
+        automaticSync = false
+        syncing = true
+        archiving = true
+        rejoinProgress = resume ? "中断した復帰を再開中…" : "復帰先へ切り替え中…"
+        stopping = false
+        result = resume ? "中断した復帰を検証して再開中…" : "旧データを残して復帰先へ切り替え中…"
+        let cancellation = SyncCore.Cancellation()
+        syncCancellation = cancellation
+        let executionTime = SyncExecutionTime(cancellation: cancellation)
+        defer {
+            executionTime.end()
+            syncing = false
+            archiving = false
+            rejoinProgress = ""
+            syncCancellation = nil
+            stopping = false
+        }
+        do {
+            let switched = try await SyncRunner.shared.runRejoinSwitch(
+                folder: configFolder,
+                archive: resume ? nil : URL(fileURLWithPath: rejoinArchivePath, isDirectory: true),
+                preparedDestination: resume ? nil : URL(fileURLWithPath: rejoinPreparedDestination, isDirectory: true),
+                preparedState: resume ? nil : URL(fileURLWithPath: rejoinPreparedState, isDirectory: true),
+                resume: resume, cancellation: cancellation)
+            rejoinArchivePath = ""
+            rejoinArchiveConfig = ""
+            rejoinPreparedDestination = ""
+            rejoinPreparedState = ""
+            result = "復帰先への切り替えが完了しました。旧同期先: \(switched.old_destination)\n旧DB: \(switched.old_state)\n旧データを確認してから通常の同期を再開できます。"
+        } catch SyncRunner.Failure.busy {
+            result = "別の同期が進行中です。"
+        } catch SyncRunner.Failure.permissionUnavailable {
+            self.configFolder = nil
+            result = "接続設定フォルダーを開けませんでした。もう一度選択してください。"
+        } catch SyncCore.CoreError.rejoinSwitchFailed(let status) {
+            result = "復帰先へ切り替えられませんでした。" + pullFailureMessage(status) +
+                " 中断途中なら「中断した復帰を再開」を使ってください。旧データは削除していません。"
+        } catch SyncCore.CoreError.rejoinResumeFailed(let status) {
+            result = "復帰を再開できませんでした。" + pullFailureMessage(status) +
+                " 旧データは削除していません。"
+        } catch {
+            result = "復帰先への切り替えを完了できませんでした。旧データは削除していません。"
         }
     }
 

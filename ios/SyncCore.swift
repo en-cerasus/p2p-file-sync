@@ -26,6 +26,9 @@ enum SyncCore {
         case rejoinPreviewFailed(Int32)
         case rejoinArchiveFailed(Int32)
         case rejoinStageFailed(Int32)
+        case rejoinPrepareFailed(Int32)
+        case rejoinSwitchFailed(Int32)
+        case rejoinResumeFailed(Int32)
         case pullFailedAfterRecovery(Int32, UInt64, UInt64)
         case missingOriginalsReport
         case writerFailed(Int32)
@@ -736,6 +739,16 @@ enum SyncCore {
     struct StagedReceiverRejoin: Decodable, Sendable {
         let files: Int
         let bytes: UInt64
+    }
+
+    struct PreparedReceiverRejoin: Decodable, Sendable {
+        let prepared_destination: String
+        let prepared_state: String
+    }
+
+    struct ReceiverSwitchResult: Decodable, Sendable {
+        let old_destination: String
+        let old_state: String
     }
 
     private struct PendingFile: Codable {
@@ -1816,5 +1829,133 @@ enum SyncCore {
         if let coordinationError { throw coordinationError }
         guard let json = report.json else { throw CoreError.missingOriginalsReport }
         return try JSONDecoder().decode(StagedReceiverRejoin.self, from: json)
+    }
+
+    private static func withPathBuffers<R>(_ urls: [URL],
+                                            _ operation: ([UnsafeBufferPointer<UInt8>]) -> R) -> R {
+        let storage = urls.map { Array($0.path.utf8) }
+        var buffers: [UnsafeBufferPointer<UInt8>] = []
+        func visit(_ index: Int) -> R {
+            if index == storage.count { return operation(buffers) }
+            return storage[index].withUnsafeBufferPointer { buffer in
+                buffers.append(buffer)
+                defer { buffers.removeLast() }
+                return visit(index + 1)
+            }
+        }
+        return visit(0)
+    }
+
+    static func prepareReceiverRejoin(configuration: URL, state: URL, destination: URL,
+                                      archive: URL, stagedDatabase: URL,
+                                      stagedFiles: URL) throws -> PreparedReceiverRejoin {
+        var report = PullContext(cancellation: Cancellation(), json: nil)
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        var coordinationError: NSError?
+        var operationError: Error?
+        coordinator.coordinate(readingItemAt: destination, options: [],
+                               error: &coordinationError) { coordinated in
+            guard coordinated.standardizedFileURL == destination.standardizedFileURL else {
+                operationError = CoreError.coordinatedPathChanged
+                return
+            }
+            let status = withUnsafeMutablePointer(to: &report) { context in
+                withPathBuffers([configuration, state, destination, archive,
+                                 stagedDatabase, stagedFiles]) { paths in
+                    p2p_sync_prepare_receiver_rejoin_v1(
+                        paths[0].baseAddress, paths[0].count,
+                        paths[1].baseAddress, paths[1].count,
+                        paths[2].baseAddress, paths[2].count,
+                        paths[3].baseAddress, paths[3].count,
+                        paths[4].baseAddress, paths[4].count,
+                        paths[5].baseAddress, paths[5].count,
+                        { context, data, length in
+                            guard let context, let data else { return }
+                            context.assumingMemoryBound(to: PullContext.self).pointee.json =
+                                Data(bytes: data, count: length)
+                        }, UnsafeMutableRawPointer(context))
+                }
+            }
+            if status != P2P_SYNC_OK { operationError = CoreError.rejoinPrepareFailed(status) }
+        }
+        if let operationError { throw operationError }
+        if let coordinationError { throw coordinationError }
+        guard let json = report.json else { throw CoreError.missingOriginalsReport }
+        return try JSONDecoder().decode(PreparedReceiverRejoin.self, from: json)
+    }
+
+    static func activateReceiverRejoin(configuration: URL, state: URL, destination: URL,
+                                       archive: URL, stagedDatabase: URL, stagedFiles: URL,
+                                       preparedDestination: URL,
+                                       preparedState: URL) throws -> ReceiverSwitchResult {
+        var report = PullContext(cancellation: Cancellation(), json: nil)
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        var coordinationError: NSError?
+        var operationError: Error?
+        let parent = destination.deletingLastPathComponent()
+        coordinator.coordinate(writingItemAt: parent, options: [],
+                               error: &coordinationError) { coordinated in
+            guard coordinated.standardizedFileURL == parent.standardizedFileURL else {
+                operationError = CoreError.coordinatedPathChanged
+                return
+            }
+            let status = withUnsafeMutablePointer(to: &report) { context in
+                withPathBuffers([configuration, state, destination, archive,
+                                 stagedDatabase, stagedFiles, preparedDestination,
+                                 preparedState]) { paths in
+                    p2p_sync_activate_receiver_rejoin_v1(
+                        paths[0].baseAddress, paths[0].count,
+                        paths[1].baseAddress, paths[1].count,
+                        paths[2].baseAddress, paths[2].count,
+                        paths[3].baseAddress, paths[3].count,
+                        paths[4].baseAddress, paths[4].count,
+                        paths[5].baseAddress, paths[5].count,
+                        paths[6].baseAddress, paths[6].count,
+                        paths[7].baseAddress, paths[7].count,
+                        { context, data, length in
+                            guard let context, let data else { return }
+                            context.assumingMemoryBound(to: PullContext.self).pointee.json =
+                                Data(bytes: data, count: length)
+                        }, UnsafeMutableRawPointer(context))
+                }
+            }
+            if status != P2P_SYNC_OK { operationError = CoreError.rejoinSwitchFailed(status) }
+        }
+        if let operationError { throw operationError }
+        if let coordinationError { throw coordinationError }
+        guard let json = report.json else { throw CoreError.missingOriginalsReport }
+        return try JSONDecoder().decode(ReceiverSwitchResult.self, from: json)
+    }
+
+    static func resumeReceiverRejoin(configuration: URL, state: URL,
+                                     destinationParent: URL) throws -> ReceiverSwitchResult {
+        var report = PullContext(cancellation: Cancellation(), json: nil)
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        var coordinationError: NSError?
+        var operationError: Error?
+        coordinator.coordinate(writingItemAt: destinationParent, options: [],
+                               error: &coordinationError) { coordinated in
+            guard coordinated.standardizedFileURL == destinationParent.standardizedFileURL else {
+                operationError = CoreError.coordinatedPathChanged
+                return
+            }
+            let status = withUnsafeMutablePointer(to: &report) { context in
+                withPathBuffers([configuration, state]) { paths in
+                    p2p_sync_resume_receiver_rejoin_v1(
+                        paths[0].baseAddress, paths[0].count,
+                        paths[1].baseAddress, paths[1].count,
+                        { context, data, length in
+                            guard let context, let data else { return }
+                            context.assumingMemoryBound(to: PullContext.self).pointee.json =
+                                Data(bytes: data, count: length)
+                        }, UnsafeMutableRawPointer(context))
+                }
+            }
+            if status != P2P_SYNC_OK { operationError = CoreError.rejoinResumeFailed(status) }
+        }
+        if let operationError { throw operationError }
+        if let coordinationError { throw coordinationError }
+        guard let json = report.json else { throw CoreError.missingOriginalsReport }
+        return try JSONDecoder().decode(ReceiverSwitchResult.self, from: json)
     }
 }
