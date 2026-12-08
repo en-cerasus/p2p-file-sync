@@ -520,6 +520,50 @@ pub unsafe extern "C" fn p2p_sync_archive_receiver_rejoin_v1(
     }
 }
 
+/// Download and verify a receiver's compact baseline in separate staging
+/// paths. Existing active state and destination files are not replaced.
+/// The callback receives JSON with files and bytes counts.
+///
+/// # Safety
+/// Path buffers must remain readable. The callback must not unwind, and
+/// `context` must remain valid until it returns.
+#[no_mangle]
+pub unsafe extern "C" fn p2p_sync_stage_receiver_rejoin_v1(
+    config: *const u8, config_len: usize,
+    state: *const u8, state_len: usize,
+    destination: *const u8, destination_len: usize,
+    archive: *const u8, archive_len: usize,
+    staged_db: *const u8, staged_db_len: usize,
+    staged_files: *const u8, staged_files_len: usize,
+    callback: Option<OriginalsCallback>, context: *mut std::ffi::c_void,
+) -> i32 {
+    let inputs = [
+        (config, config_len), (state, state_len), (destination, destination_len),
+        (archive, archive_len), (staged_db, staged_db_len), (staged_files, staged_files_len),
+    ];
+    let Some(paths) = inputs.map(|(path, len)| unsafe { borrowed_text(path, len, 32_768) })
+        .into_iter().collect::<Option<Vec<_>>>() else {
+        return INVALID_ARGUMENT;
+    };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let (files, bytes) = host::stage_receiver_rejoin_ready(
+            std::path::Path::new(paths[0]), std::path::Path::new(paths[1]),
+            std::path::Path::new(paths[2]), std::path::Path::new(paths[3]),
+            std::path::Path::new(paths[4]), std::path::Path::new(paths[5]),
+        ).map_err(host_error_code)?;
+        serde_json::to_vec(&serde_json::json!({ "files": files, "bytes": bytes }))
+            .map_err(|_| 6)
+    }));
+    match result {
+        Ok(Ok(json)) => {
+            if let Some(callback) = callback { callback(context, json.as_ptr(), json.len()); }
+            OK
+        }
+        Ok(Err(code)) => code,
+        Err(_) => 6,
+    }
+}
+
 /// Switch to a fully verified receiver baseline, retaining both old trees.
 /// A failed switch leaves a durable marker for the resume function.
 /// The callback receives JSON containing old_destination and old_state.

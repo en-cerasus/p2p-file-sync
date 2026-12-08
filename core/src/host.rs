@@ -3989,6 +3989,26 @@ pub fn verify_receiver_rejoin_ready(
     Ok((hashes.len(), total_bytes))
 }
 
+/// Stage and verify a receiver's compact baseline without changing its live
+/// database or destination. The file fetch may be retried in the same output
+/// directory after an interrupted transfer. An existing staged database must
+/// pass its signed-baseline verification before it can be reused.
+pub fn stage_receiver_rejoin_ready(
+    configuration: &Path,
+    state_root: &Path,
+    destination: &Path,
+    archive: &Path,
+    staged_db: &Path,
+    staged_files: &Path,
+) -> Result<(usize, u64), HostError> {
+    if !staged_db.try_exists().map_err(HostError::Io)? {
+        stage_receiver_rejoin_database(configuration, state_root, destination, archive, staged_db)?;
+    }
+    fetch_receiver_rejoin_files(configuration, state_root, destination, staged_db, staged_files)?;
+    verify_receiver_rejoin_ready(configuration, state_root, destination,
+        archive, staged_db, staged_files)
+}
+
 /// Copy the verified compact tree beside the active receiver destination.
 /// The original destination and receiver state remain in place.
 pub fn prepare_receiver_rejoin_destination(

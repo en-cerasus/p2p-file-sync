@@ -327,6 +327,18 @@ fn lagging_writer_archives_old_state_from_pruned_peer_over_tls() {
     assert_eq!(std::fs::read(receiver_files.join("destination/song.tja")).unwrap(),
         b"signed chart");
     assert_eq!(std::fs::read(&receiver_file).unwrap(), b"local receiver edit");
+    let listener = first.bind().unwrap();
+    receiver_settings["address"] = listener.local_addr().unwrap().to_string().into();
+    std::fs::write(&receiver_direct, receiver_settings.to_string()).unwrap();
+    std::thread::scope(|threads| {
+        let server = threads.spawn(|| first.serve(listener.accept().unwrap().0).unwrap());
+        let (files, bytes) = p2p_sync_core::host::stage_receiver_rejoin_ready(
+            &receiver_direct, &receiver_state, &receiver_destination,
+            &receiver_archive, &staged_receiver_db, &receiver_files,
+        ).unwrap();
+        assert_eq!((files, bytes), (1, 12));
+        server.join().unwrap();
+    });
     let ready = std::process::Command::new(env!("CARGO_BIN_EXE_p2p-send"))
         .arg("verify-receiver-rejoin-ready")
         .args([&receiver_direct, &receiver_state, &receiver_destination,

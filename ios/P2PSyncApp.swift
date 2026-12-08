@@ -309,6 +309,52 @@ private actor SyncRunner {
             cancellation.cancel()
         }
     }
+
+    func runRejoinStage(folder: URL, archive: URL, cancellation: SyncCore.Cancellation,
+                        onRoute: @escaping @Sendable (String) -> Void = { _ in }) async throws -> SyncCore.StagedReceiverRejoin {
+        guard !running else { throw Failure.busy }
+        try Task.checkCancellation()
+        running = true
+        defer { running = false }
+        return try await withTaskCancellationHandler {
+            try await Task.detached(priority: .utility) {
+                let accessed = try startSyncConfigAccess(folder)
+                defer { if accessed { folder.stopAccessingSecurityScopedResource() } }
+                let manager = FileManager.default
+                let state = try manager.url(for: .applicationSupportDirectory, in: .userDomainMask,
+                                            appropriateFor: nil, create: true)
+                    .appendingPathComponent("P2PSync", isDirectory: true)
+                let destination = try manager.url(for: .documentDirectory, in: .userDomainMask,
+                                                  appropriateFor: nil, create: true)
+                    .appendingPathComponent("P2PSync", isDirectory: true)
+                let rtc = folder.appendingPathComponent("rtc.json")
+                let bridgeStop = SyncCore.Cancellation()
+                defer { bridgeStop.cancel() }
+                if manager.fileExists(atPath: rtc.path) {
+                    let ready = BridgeReady()
+                    Task.detached(priority: .utility) {
+                        try? SyncCore.runRTCBridge(configuration: rtc, cancellation: bridgeStop) { status in
+                            if status == "ready" { ready.finish(connected: true) }
+                            if status == "failed" { ready.finish(connected: false) }
+                            if status.hasPrefix("route:") || status == "relay-limit" { onRoute(status) }
+                        }
+                        ready.finish(connected: false)
+                    }
+                    guard await waitForBridge(ready, cancellation: cancellation) else {
+                        throw SyncCore.CoreError.rtcFailed(5)
+                    }
+                }
+                if cancellation.isCancelled() { throw CancellationError() }
+                return try SyncCore.stageReceiverRejoin(
+                    configuration: folder.appendingPathComponent("direct.json"),
+                    state: state, destination: destination, archive: archive,
+                    stagedDatabase: URL(fileURLWithPath: archive.path + ".staged.db"),
+                    stagedFiles: URL(fileURLWithPath: archive.path + ".staged-files", isDirectory: true))
+            }.value
+        } onCancel: {
+            cancellation.cancel()
+        }
+    }
 }
 
 @MainActor
@@ -336,6 +382,8 @@ struct DirectSyncView: View {
     @AppStorage(BackgroundSync.bookmarkKey) private var configBookmark = Data()
     @AppStorage(BackgroundSync.internalKey) private var internalConfigPath = ""
     @AppStorage(BackgroundSync.enabledKey) private var automaticSync = false
+    @AppStorage("P2PSync.receiverRejoinArchive") private var rejoinArchivePath = ""
+    @AppStorage("P2PSync.receiverRejoinArchiveConfig") private var rejoinArchiveConfig = ""
     @State private var configFolder: URL?
     @State private var pickingFolder = false
     @State private var syncing = false
@@ -368,6 +416,9 @@ struct DirectSyncView: View {
                     .disabled(configFolder == nil)
                 Button("復帰前のデータを退避") { Task { await archiveRejoin() } }
                     .disabled(configFolder == nil)
+                Button("復帰用データを取得・検証") { Task { await stageRejoin() } }
+                    .disabled(configFolder == nil || rejoinArchivePath.isEmpty ||
+                              rejoinArchiveConfig != configFolder?.path)
             }
             .disabled(syncing)
 
@@ -487,6 +538,8 @@ struct DirectSyncView: View {
             configBookmark = try bookmark(for: url)
             internalConfigPath = ""
             configFolder = url
+            rejoinArchivePath = ""
+            rejoinArchiveConfig = ""
             originals = []
             conflicts = []
             history = []
@@ -693,6 +746,8 @@ struct DirectSyncView: View {
                 folder: configFolder, cancellation: cancellation) { route in
                     Task { @MainActor in rtcRouteStatus = rtcStatusText(route) }
                 }
+            rejoinArchivePath = output.path
+            rejoinArchiveConfig = configFolder.path
             result = "旧DBと同期先を退避しました。「このiPhone内」→「P2P Sync」→「P2PSync Backups」→「\(output.lastPathComponent)」で確認できます。現在の同期先は切り替えていません。"
         } catch SyncRunner.Failure.busy {
             result = "別の同期が進行中です。"
@@ -706,6 +761,49 @@ struct DirectSyncView: View {
                     " 不完全なフォルダーがP2PSync Backupsに残る場合があります。"
         } catch {
             result = "退避を完了できませんでした。接続先と空き容量を確認してください。"
+        }
+    }
+
+    private func stageRejoin() async {
+        guard let configFolder, !syncing, phase == .active, !pickingFolder,
+              rejoinArchiveConfig == configFolder.path, !rejoinArchivePath.isEmpty else { return }
+        let archive = URL(fileURLWithPath: rejoinArchivePath, isDirectory: true)
+        guard FileManager.default.fileExists(atPath: archive.path) else {
+            result = "旧データの退避先が見つかりません。もう一度退避してください。"
+            return
+        }
+        automaticSync = false
+        syncing = true
+        archiving = true
+        stopping = false
+        result = "署名済み復帰データを取得・検証中…"
+        rtcRouteStatus = ""
+        let cancellation = SyncCore.Cancellation()
+        syncCancellation = cancellation
+        let executionTime = SyncExecutionTime(cancellation: cancellation)
+        defer {
+            executionTime.end()
+            syncing = false
+            archiving = false
+            syncCancellation = nil
+            stopping = false
+        }
+        do {
+            let staged = try await SyncRunner.shared.runRejoinStage(
+                folder: configFolder, archive: archive, cancellation: cancellation) { route in
+                    Task { @MainActor in rtcRouteStatus = rtcStatusText(route) }
+                }
+            result = "復帰用データ \(staged.files) 件（\(staged.bytes.formatted()) バイト）を署名とSHA-256で検証しました。現在の同期先は切り替えていません。"
+        } catch SyncRunner.Failure.busy {
+            result = "別の同期が進行中です。"
+        } catch SyncRunner.Failure.permissionUnavailable {
+            self.configFolder = nil
+            result = "接続設定フォルダーを開けませんでした。もう一度選択してください。"
+        } catch SyncCore.CoreError.rejoinStageFailed(let status) {
+            result = "復帰用データを検証できませんでした。" + pullFailureMessage(status) +
+                " 旧データと取得済みの一部は残ります。"
+        } catch {
+            result = "復帰用データを検証できませんでした。接続先と空き容量を確認してください。"
         }
     }
 

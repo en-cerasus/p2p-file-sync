@@ -25,6 +25,7 @@ enum SyncCore {
         case pullFailed(Int32)
         case rejoinPreviewFailed(Int32)
         case rejoinArchiveFailed(Int32)
+        case rejoinStageFailed(Int32)
         case pullFailedAfterRecovery(Int32, UInt64, UInt64)
         case missingOriginalsReport
         case writerFailed(Int32)
@@ -730,6 +731,11 @@ enum SyncCore {
         let local_later_events: Int
         let differing_paths: [[String]]
         let local_prefix_verified: Bool
+    }
+
+    struct StagedReceiverRejoin: Decodable, Sendable {
+        let files: Int
+        let bytes: UInt64
     }
 
     private struct PendingFile: Codable {
@@ -1764,5 +1770,51 @@ enum SyncCore {
         }
         if let operationError { throw operationError }
         if let coordinationError { throw coordinationError }
+    }
+
+    static func stageReceiverRejoin(configuration: URL, state: URL, destination: URL,
+                                    archive: URL, stagedDatabase: URL,
+                                    stagedFiles: URL) throws -> StagedReceiverRejoin {
+        let paths = [configuration, state, destination, archive, stagedDatabase, stagedFiles]
+            .map { Array($0.path.utf8) }
+        var report = PullContext(cancellation: Cancellation(), json: nil)
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        var coordinationError: NSError?
+        var operationError: Error?
+        coordinator.coordinate(readingItemAt: destination, options: [],
+                               error: &coordinationError) { coordinated in
+            guard coordinated.standardizedFileURL == destination.standardizedFileURL else {
+                operationError = CoreError.coordinatedPathChanged
+                return
+            }
+            let status = withUnsafeMutablePointer(to: &report) { context in
+                paths[0].withUnsafeBufferPointer { a in
+                    paths[1].withUnsafeBufferPointer { b in
+                        paths[2].withUnsafeBufferPointer { c in
+                            paths[3].withUnsafeBufferPointer { d in
+                                paths[4].withUnsafeBufferPointer { e in
+                                    paths[5].withUnsafeBufferPointer { f in
+                                        p2p_sync_stage_receiver_rejoin_v1(
+                                            a.baseAddress, a.count, b.baseAddress, b.count,
+                                            c.baseAddress, c.count, d.baseAddress, d.count,
+                                            e.baseAddress, e.count, f.baseAddress, f.count,
+                                            { context, data, length in
+                                                guard let context, let data else { return }
+                                                context.assumingMemoryBound(to: PullContext.self).pointee.json =
+                                                    Data(bytes: data, count: length)
+                                            }, UnsafeMutableRawPointer(context))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if status != P2P_SYNC_OK { operationError = CoreError.rejoinStageFailed(status) }
+        }
+        if let operationError { throw operationError }
+        if let coordinationError { throw coordinationError }
+        guard let json = report.json else { throw CoreError.missingOriginalsReport }
+        return try JSONDecoder().decode(StagedReceiverRejoin.self, from: json)
     }
 }
