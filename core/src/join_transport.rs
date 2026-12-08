@@ -841,6 +841,34 @@ fn new_peer_activation_material(previous: &Path, current: &Path, state_root: &Pa
         digest))
 }
 
+fn has_local_activation_receipt(draft: &Path, joined: &Path, state_root: &Path)
+    -> Result<bool>
+{
+    let started: StartedJoin = serde_json::from_slice(&fs::read(draft.join("join.json"))?)?;
+    let root = joined.parent().context("missing joined share directory")?;
+    let config: serde_json::Value = serde_json::from_slice(&fs::read(joined)?)?;
+    let direct: serde_json::Value = serde_json::from_slice(&fs::read(root.join("direct.json"))?)?;
+    let generation = started.invitation_generation.checked_add(1)
+        .context("generation overflow")?;
+    if config["share"] != started.share || config["generation"].as_u64() != Some(generation)
+        || direct["server_pin"] != started.manager_certificate_pin {
+        bail!("joined share differs from signed invitation");
+    }
+    let transition = fs::read(root.join("migration/transition.bin"))?;
+    if transition.is_empty() || transition.len() > 48 * 1024 {
+        bail!("invalid joined transition");
+    }
+    let mut expected = [0; 40];
+    expected[..8].copy_from_slice(&generation.to_be_bytes());
+    expected[8..].copy_from_slice(&crate::sha256(&transition));
+    let marker = root.join("activation-confirmed.bin");
+    if !marker.try_exists()? { return Ok(false); }
+    if fs::read(marker)? != expected { bail!("joined activation receipt changed"); }
+    drop(host::Sender::open(joined, state_root)
+        .map_err(|error| anyhow::anyhow!("confirmed generation is unusable: {error:?}"))?);
+    Ok(true)
+}
+
 /// Confirm that the manager actually activated the joined generation. The
 /// joining device signs a fresh challenge, and the manager waits for its ACK.
 pub fn serve_new_peer_activation_once(
@@ -924,6 +952,22 @@ pub fn confirm_new_peer_activation_once(
     }
     drop(host::Sender::open(joined, state_root)
         .map_err(|error| anyhow::anyhow!("could not open joined generation: {error:?}"))?);
+    let marker = root.join("activation-confirmed.bin");
+    let mut receipt = [0; 40];
+    receipt[..8].copy_from_slice(&generation.to_be_bytes());
+    receipt[8..].copy_from_slice(&digest);
+    if marker.try_exists()? {
+        if fs::read(&marker)? != receipt { bail!("joined activation receipt changed"); }
+    } else {
+        let mut temporary = tempfile::NamedTempFile::new_in(root)?;
+        temporary.write_all(&receipt)?;
+        temporary.as_file().sync_all()?;
+        match temporary.persist_noclobber(&marker) {
+            Ok(_) => (),
+            Err(_error) if marker.try_exists()? && fs::read(&marker)? == receipt => (),
+            Err(error) => return Err(error.error.into()),
+        }
+    }
     stream.write_all(&[VERIFIED_RECEIPT])?;
     stream.flush()?;
     Ok(())
@@ -943,9 +987,14 @@ pub fn confirm_new_peer_activation_via_rtc(
     draft: &Path, joined: &Path, state_root: &Path,
     cancelled: &(dyn Fn() -> bool + Sync), status: &(dyn Fn(&str) + Sync),
 ) -> Result<()> {
+    let already_confirmed = has_local_activation_receipt(draft, joined, state_root)?;
     let started: StartedJoin = serde_json::from_slice(&fs::read(draft.join("join.json"))?)?;
-    with_client_bridge(started.signal_url, started.room, cancelled, status,
-        |address| confirm_new_peer_activation_once(draft, joined, state_root, address))
+    let result = with_client_bridge(started.signal_url, started.room, cancelled, status,
+        |address| confirm_new_peer_activation_once(draft, joined, state_root, address));
+    if result.is_err() && already_confirmed && !cancelled() {
+        return Ok(());
+    }
+    result
 }
 
 #[cfg(test)]
@@ -1205,6 +1254,16 @@ mod tests {
         confirm_new_peer_activation_once(&draft, &joined.server_configuration,
             &peer_state, address).unwrap();
         manager_thread.join().unwrap().unwrap();
+        assert!(has_local_activation_receipt(&draft, &joined.server_configuration,
+            &peer_state).unwrap());
+        let marker = root.path().join("joined/activation-confirmed.bin");
+        let intact = fs::read(&marker).unwrap();
+        let mut altered = intact.clone();
+        altered[8] ^= 1;
+        fs::write(&marker, altered).unwrap();
+        assert!(has_local_activation_receipt(&draft, &joined.server_configuration,
+            &peer_state).is_err());
+        fs::write(&marker, intact).unwrap();
         drop(Sender::open(&joined.server_configuration, &peer_state).unwrap());
     }
 
