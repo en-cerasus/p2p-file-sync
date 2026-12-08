@@ -12,6 +12,7 @@ use std::{
 
 use anyhow::{bail, Context, Result};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use serde::Serialize;
 use rustls::{
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
     crypto::{ring::default_provider, verify_tls12_signature, verify_tls13_signature},
@@ -238,7 +239,11 @@ fn send_package(stream: &mut impl Write, package: &Path) -> Result<()> {
 fn receive_package(stream: &mut impl Read, target: &Path) -> Result<()> {
     let mut status = [0];
     stream.read_exact(&mut status)?;
-    if status != [0] {
+    receive_package_after_status(stream, status[0], target)
+}
+
+fn receive_package_after_status(stream: &mut impl Read, status: u8, target: &Path) -> Result<()> {
+    if status != 0 {
         bail!("join rejected by manager");
     }
     let mut count = [0; 4];
@@ -477,12 +482,76 @@ pub fn serve_existing_peer_once_with_cancel(
     Ok(())
 }
 
-/// Fetch, verify, and stage an existing peer's generation before acknowledging
-/// the manager. The old configuration and source files remain untouched.
+/// Result of resuming a saved delivery or receiving the manager's next action.
+#[derive(Debug, Serialize)]
+pub struct ExistingPeerProgress {
+    pub server_configuration: PathBuf,
+    pub direct_configuration: PathBuf,
+    pub generation: u64,
+    pub activated: bool,
+}
+
+impl ExistingPeerProgress {
+    fn from_stage(staged: provision::StagedExistingPeerTransition, activated: bool) -> Self {
+        Self { server_configuration: staged.server_configuration,
+            direct_configuration: staged.direct_configuration,
+            generation: staged.generation, activated }
+    }
+}
+
+fn existing_peer_locally_active(previous: &Path, state_root: &Path)
+    -> Result<Option<ExistingPeerProgress>> {
+    let old = host::read_sender_roster(previous)
+        .map_err(|error| anyhow::anyhow!("invalid old roster: {error:?}"))?;
+    let current_root = previous.parent().context("missing peer share directory")?;
+    let base = if current_root.file_name().is_some_and(|name| name.to_string_lossy()
+        .parse::<u64>().is_ok()) && current_root.parent().and_then(Path::file_name)
+        .is_some_and(|name| name == "generations") {
+        current_root.parent().and_then(Path::parent).context("missing peer share root")?
+    } else { current_root };
+    let generation = old.membership().generation.checked_add(1).context("generation overflow")?;
+    let staged_root = base.join("generations").join(generation.to_string());
+    let staged = staged_root.join("server.json");
+    if !staged.try_exists()? { return Ok(None); }
+    let transition = read_limited(&staged_root.join("migration/transition.bin"), 48 * 1024)?;
+    let digest = crate::sha256(&transition);
+    let mut expected = [0; 40];
+    expected[..8].copy_from_slice(&generation.to_be_bytes());
+    expected[8..].copy_from_slice(&digest);
+    let marker = state_root.join(provision::hex(&old.membership().share))
+        .join("active-generation");
+    let actual = fs::read(marker)?;
+    if actual == expected {
+        host::verify_generation_bundle(previous, &staged,
+            &staged_root.join("authority-public.bin"), &staged_root.join("migration"))
+            .map_err(|error| anyhow::anyhow!("invalid active peer transition: {error:?}"))?;
+        drop(host::Sender::open(&staged, state_root)
+            .map_err(|error| anyhow::anyhow!("activated peer is unusable: {error:?}"))?);
+        return Ok(Some(ExistingPeerProgress { server_configuration: staged,
+            direct_configuration: staged_root.join("direct.json"), generation,
+            activated: true }));
+    }
+    if actual.len() != 40 || actual[..8] != old.membership().generation.to_be_bytes() {
+        bail!("local active generation differs from pending transition");
+    }
+    Ok(None)
+}
+
+/// Preserve the old configuration and source files until a signed activation
+/// notice has been received, or a prior local activation is verified.
 pub fn fetch_existing_peer_generation(
     configuration: &Path, state_root: &Path, address: SocketAddr, output: &Path,
-) -> Result<provision::StagedExistingPeerTransition> {
+) -> Result<ExistingPeerProgress> {
     if !address.ip().is_loopback() { bail!("delivery bridge must listen on loopback"); }
+    let parent = fs::canonicalize(output.parent().context("package has no parent")?)?;
+    let output = parent.join(output.file_name().context("package has no name")?);
+    if let Some(active) = existing_peer_locally_active(configuration, state_root)? {
+        return Ok(active);
+    }
+    if output.try_exists()? {
+        provision::verify_existing_peer_transition(configuration, state_root, &output)?;
+        provision::stage_existing_peer_transition(configuration, state_root, &output)?;
+    }
     let root = configuration.parent().context("missing peer share directory")?;
     let direct: serde_json::Value = serde_json::from_slice(&fs::read(root.join("direct.json"))?)?;
     let pin = decode_pin(direct["server_pin"].as_str().context("missing manager pin")?)?;
@@ -504,10 +573,17 @@ pub fn fetch_existing_peer_generation(
     stream.write_all(&peer)?;
     stream.write_all(&signature.to_bytes())?;
     stream.flush()?;
-    let parent = fs::canonicalize(output.parent().context("package has no parent")?)?;
-    let output = parent.join(output.file_name().context("package has no name")?);
+    let mut status = [0];
+    stream.read_exact(&mut status)?;
+    if status[0] == ACTIVATION_MAGIC[0] {
+        if !output.try_exists()? { bail!("activation received before saved delivery"); }
+        let staged = provision::stage_existing_peer_transition(configuration, state_root, &output)?;
+        apply_existing_peer_activation_stream(configuration, &staged.server_configuration,
+            state_root, &mut stream, Some(status[0]))?;
+        return Ok(ExistingPeerProgress::from_stage(staged, true));
+    }
     let temporary = tempfile::Builder::new().prefix(".p2psync-peer-delivery-").tempdir_in(&parent)?;
-    receive_package(&mut stream, temporary.path())?;
+    receive_package_after_status(&mut stream, status[0], temporary.path())?;
     provision::verify_existing_peer_transition(configuration, state_root, temporary.path())?;
     if output.try_exists()? {
         provision::verify_existing_peer_transition(configuration, state_root, &output)?;
@@ -525,7 +601,7 @@ pub fn fetch_existing_peer_generation(
     }
     stream.write_all(&[VERIFIED_RECEIPT])?;
     stream.flush()?;
-    Ok(staged)
+    Ok(ExistingPeerProgress::from_stage(staged, false))
 }
 
 fn share_signal_url(configuration: &Path) -> Result<String> {
@@ -643,7 +719,10 @@ pub fn serve_existing_peer_via_rtc_once(
 pub fn fetch_existing_peer_via_rtc(
     configuration: &Path, state_root: &Path, output: &Path,
     cancelled: &(dyn Fn() -> bool + Sync), status: &(dyn Fn(&str) + Sync),
-) -> Result<provision::StagedExistingPeerTransition> {
+) -> Result<ExistingPeerProgress> {
+    if let Some(active) = existing_peer_locally_active(configuration, state_root)? {
+        return Ok(active);
+    }
     let roster = host::read_sender_roster(configuration)
         .map_err(|error| anyhow::anyhow!("invalid existing peer roster: {error:?}"))?;
     let root = configuration.parent().context("missing peer share directory")?;
@@ -769,10 +848,22 @@ pub fn apply_existing_peer_activation_once(
     stream.write_all(&peer)?;
     stream.write_all(&signature.to_bytes())?;
     stream.flush()?;
+    apply_existing_peer_activation_stream(previous, staged, state_root, &mut stream, None)
+}
+
+fn apply_existing_peer_activation_stream(
+    previous: &Path, staged: &Path, state_root: &Path,
+    stream: &mut (impl Read + Write), first_magic_byte: Option<u8>,
+) -> Result<()> {
     let mut magic = [0; 16];
     let mut generation = [0; 8];
     let mut digest = [0; 32];
-    stream.read_exact(&mut magic)?;
+    if let Some(first) = first_magic_byte {
+        magic[0] = first;
+        stream.read_exact(&mut magic[1..])?;
+    } else {
+        stream.read_exact(&mut magic)?;
+    }
     stream.read_exact(&mut generation)?;
     stream.read_exact(&mut digest)?;
     if &magic != ACTIVATION_MAGIC { bail!("invalid activation notice"); }
@@ -1208,6 +1299,7 @@ mod tests {
             address, &root.path().join("received-peer-package")).unwrap();
         manager_thread.join().unwrap().unwrap();
         assert_eq!(staged.generation, 3);
+        assert!(!staged.activated);
         assert_eq!(fs::read(staged.server_configuration.parent().unwrap()
             .join("event-key.bin")).unwrap(), original_key);
         let saved_transition = fs::read(root.path().join(
@@ -1224,6 +1316,7 @@ mod tests {
             address, &root.path().join("received-peer-package")).unwrap();
         retry_server.join().unwrap().unwrap();
         assert_eq!(retried.server_configuration, staged.server_configuration);
+        assert!(!retried.activated);
         assert_eq!(fs::read(root.path().join("received-peer-package/migration/transition.bin"))
             .unwrap(), saved_transition);
         let manager_state = root.path().join("manager-state");
@@ -1248,8 +1341,10 @@ mod tests {
         let manager_thread = std::thread::spawn(move ||
             serve_existing_peer_activation_once(&active, &manager_state,
                 existing_id, listener, &|| false));
-        apply_existing_peer_activation_once(&joined.server_configuration,
-            &staged.server_configuration, &peer_state, address).unwrap();
+        let resumed = fetch_existing_peer_generation(&joined.server_configuration, &peer_state,
+            address, &root.path().join("received-peer-package")).unwrap();
+        assert!(resumed.activated);
+        assert_eq!(resumed.server_configuration, staged.server_configuration);
         manager_thread.join().unwrap().unwrap();
         // A lost acknowledgement can be retried without changing old data.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1261,6 +1356,12 @@ mod tests {
         apply_existing_peer_activation_once(&joined.server_configuration,
             &staged.server_configuration, &peer_state, address).unwrap();
         manager_thread.join().unwrap().unwrap();
+        let offline_resume = fetch_existing_peer_generation(&joined.server_configuration,
+            &peer_state, address, &root.path().join("received-peer-package")).unwrap();
+        assert!(offline_resume.activated);
+        let offline_via_rtc = fetch_existing_peer_via_rtc(&joined.server_configuration,
+            &peer_state, &root.path().join("received-peer-package"), &|| false, &|_| {}).unwrap();
+        assert!(offline_via_rtc.activated);
         drop(Sender::open(&staged.server_configuration, &peer_state).unwrap());
         assert!(Sender::open(&joined.server_configuration, &peer_state).is_err());
     }

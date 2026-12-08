@@ -1106,26 +1106,23 @@ internal sealed class SyncWindow : Window
                 SavePreferences();
             }
             var token = joinCancellation.Token;
-            var staged = pendingExistingStaged;
-            if (staged is null)
+            joinStatus.Text = "管理端末と保存済みの世代を確認しています…";
+            var (fetchStatus, received) = await Task.Run(() => SyncCore.FetchExistingJoin(previous,
+                state, package, token,
+                message => Dispatcher.BeginInvoke(() => joinStatus.Text = $"世代受信: {message}")));
+            if (fetchStatus != 0 || received is null)
             {
-                joinStatus.Text = "管理端末から次の世代を受け取っています…";
-                var (fetchStatus, received) = await Task.Run(() => SyncCore.FetchExistingJoin(previous,
-                    state, package, token,
-                    message => Dispatcher.BeginInvoke(() => joinStatus.Text = $"世代受信: {message}")));
-                if (fetchStatus != 0 || received is null)
-                {
-                    joinStatus.Text = fetchStatus == 7 ? "世代受信を中断しました。後で再開できます。" :
-                        "次の世代を受信できませんでした。管理端末の受付と通信状態を確認してください。";
-                    return;
-                }
-                staged = received.ServerConfiguration;
-                pendingExistingStaged = staged;
-                SavePreferences();
+                joinStatus.Text = fetchStatus == 7 ? "世代受信を中断しました。後で再開できます。" :
+                    "次の世代を受信できませんでした。管理端末の受付と通信状態を確認してください。";
+                return;
             }
+            var staged = received.ServerConfiguration;
+            var activatedDuringFetch = received.Activated;
+            pendingExistingStaged = staged;
+            SavePreferences();
             if (token.IsCancellationRequested) return;
-            joinStatus.Text = "管理端末の有効化通知を待っています…";
-            var activated = await Task.Run(() => SyncCore.ApplyExistingJoin(previous, staged,
+            if (!activatedDuringFetch) joinStatus.Text = "管理端末の有効化通知を待っています…";
+            var activated = activatedDuringFetch ? 0 : await Task.Run(() => SyncCore.ApplyExistingJoin(previous, staged,
                 state, token, message => Dispatcher.BeginInvoke(() => joinStatus.Text = $"切り替え: {message}")));
             if (activated != 0)
             {
@@ -2306,7 +2303,8 @@ internal static class SyncCore
     internal sealed record StagedExistingJoin(
         [property: JsonPropertyName("server_configuration")] string ServerConfiguration,
         [property: JsonPropertyName("direct_configuration")] string DirectConfiguration,
-        [property: JsonPropertyName("generation")] ulong Generation);
+        [property: JsonPropertyName("generation")] ulong Generation,
+        [property: JsonPropertyName("activated")] bool Activated);
 
     internal sealed record PeerEntry(
         [property: JsonPropertyName("peer")] string Peer,

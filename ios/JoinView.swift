@@ -508,28 +508,25 @@ struct JoinView: View {
                 pendingExistingPreviousPath = previous.path
                 pendingExistingPackagePath = package.path
             }
-            let staged: URL
-            if !pendingExistingStagedPath.isEmpty {
-                staged = URL(fileURLWithPath: pendingExistingStagedPath)
-            } else {
-                status = "管理端末から次の世代を受け取っています…"
-                let received = try await Task.detached(priority: .utility) {
-                    try SyncCore.fetchExistingJoin(configuration: previous, state: state,
-                                                   output: package, cancellation: stop) { message in
-                        Task { @MainActor in route = rtcStatusText(message) }
-                    }
-                }.value
-                staged = URL(fileURLWithPath: received.server_configuration)
-                pendingExistingStagedPath = staged.path
-            }
-            if stop.isCancelled() { throw JoinError.cancelled }
-            status = "管理端末の有効化通知を待っています…"
-            try await Task.detached(priority: .utility) {
-                try SyncCore.applyExistingJoin(previous: previous, staged: staged, state: state,
-                                               cancellation: stop) { message in
+            status = "管理端末と保存済みの世代を確認しています…"
+            let received = try await Task.detached(priority: .utility) {
+                try SyncCore.fetchExistingJoin(configuration: previous, state: state,
+                                               output: package, cancellation: stop) { message in
                     Task { @MainActor in route = rtcStatusText(message) }
                 }
             }.value
+            let staged = URL(fileURLWithPath: received.server_configuration)
+            pendingExistingStagedPath = staged.path
+            if stop.isCancelled() { throw JoinError.cancelled }
+            if !received.activated {
+                status = "管理端末の有効化通知を待っています…"
+                try await Task.detached(priority: .utility) {
+                    try SyncCore.applyExistingJoin(previous: previous, staged: staged, state: state,
+                                                   cancellation: stop) { message in
+                        Task { @MainActor in route = rtcStatusText(message) }
+                    }
+                }.value
+            }
             let newFolder = staged.deletingLastPathComponent().path
             let oldFolder = previous.deletingLastPathComponent().path
             if writerConfigPath == oldFolder { writerConfigPath = newFolder }

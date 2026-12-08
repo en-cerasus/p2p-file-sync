@@ -449,6 +449,7 @@ enum SyncCore {
         let server_configuration: String
         let direct_configuration: String
         let generation: UInt64
+        let activated: Bool
     }
 
     private final class ExistingJoinContext: @unchecked Sendable {
