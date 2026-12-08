@@ -23,6 +23,24 @@ fn input<'a>(pointer: *const u8, length: usize, max: usize) -> Option<&'a str> {
     unsafe { borrowed_text(pointer, length, max) }
 }
 
+/// Return the registered peer IDs, display names and cryptographic roles of
+/// this device's current generation. Connection observations are separate.
+/// # Safety
+/// Input is borrowed UTF-8; callback must not unwind or retain JSON.
+#[no_mangle]
+pub unsafe extern "C" fn p2p_sync_join_peers_v1(
+    configuration: *const u8, configuration_len: usize,
+    callback: Option<OriginalsCallback>, context: *mut c_void,
+) -> i32 {
+    let (Some(configuration), Some(callback)) =
+        (path(configuration, configuration_len), callback) else { return INVALID_ARGUMENT };
+    match catch_unwind(AssertUnwindSafe(|| provision::list_peers(configuration))) {
+        Ok(Ok(peers)) => report(peers, callback, context),
+        Ok(Err(_)) => 4,
+        Err(_) => 6,
+    }
+}
+
 /// Issue a one-use admission key. `role` is 0 for reader or 1 for writer.
 /// Result JSON includes the secret key and must only be shown to the user.
 /// # Safety

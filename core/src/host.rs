@@ -54,6 +54,8 @@ struct Config {
     share: String,
     generation: u64,
     members: BTreeMap<String, ConfigRole>,
+    #[serde(default, rename = "member_names")]
+    _member_names: Option<BTreeMap<String, String>>,
     address: SocketAddr,
     server_name: String,
     server_pin: String,
@@ -137,6 +139,8 @@ struct SenderConfig {
     share: String,
     generation: u64,
     members: BTreeMap<String, ConfigRole>,
+    #[serde(default, rename = "member_names")]
+    _member_names: Option<BTreeMap<String, String>>,
     bind: SocketAddr,
     client_pin: Option<String>,
     client_pins: Option<Vec<String>>,

@@ -22,6 +22,14 @@ struct JoinView: View {
     @State private var cancellation: SyncCore.Cancellation?
     @State private var status = ""
     @State private var route = ""
+    @State private var registeredPeers: [SyncCore.PeerEntry] = []
+    @State private var peerGeneration: UInt64 = 0
+    @State private var peerStatus = ""
+
+    private var peerConfigFolder: URL? {
+        let path = !writerConfigPath.isEmpty ? writerConfigPath : directConfigPath
+        return path.isEmpty ? nil : URL(fileURLWithPath: path, isDirectory: true)
+    }
 
     private var joinedConfigFolder: URL? {
         guard !directConfigPath.isEmpty else { return nil }
@@ -70,6 +78,21 @@ struct JoinView: View {
                     }
                     Text("まず管理端末が通常配信中に履歴を更新します。参加受付中に次の世代を準備し、切り替え通知を受けてからこの端末も切り替えます。")
                         .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            if peerConfigFolder != nil {
+                Section("登録端末") {
+                    Button("端末一覧を更新") { Task { await loadPeers() } }
+                        .disabled(joining)
+                    ForEach(registeredPeers) { peer in
+                        VStack(alignment: .leading) {
+                            Text(peer.label + (peer.local ? "（この端末）" : ""))
+                            Text(String(peer.peer.prefix(12)) + "・" +
+                                (peer.role == "Writer" ? "読み書き可能" : "読み取り専用"))
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    if !peerStatus.isEmpty { Text(peerStatus).font(.caption).foregroundStyle(.secondary) }
                 }
             }
             if !status.isEmpty {
@@ -169,6 +192,20 @@ struct JoinView: View {
     }
 
     private enum JoinError: Error { case missingDraft, cancelled }
+
+    private func loadPeers() async {
+        guard let folder = peerConfigFolder else { return }
+        do {
+            let list = try await Task.detached(priority: .utility) {
+                try SyncCore.listPeers(configuration: folder.appendingPathComponent("server.json"))
+            }.value
+            registeredPeers = list.peers
+            peerGeneration = list.generation
+            peerStatus = "世代 \(peerGeneration)。接続状態と最終同期は未確認です。"
+        } catch {
+            peerStatus = "端末一覧を読み込めませんでした。共有設定を確認してください。"
+        }
+    }
 
     private func catchUpExisting() async {
         guard !joining, let folder = joinedConfigFolder else { return }

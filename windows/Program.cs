@@ -45,6 +45,9 @@ internal sealed class SyncWindow : Window
     private readonly Button catchUpJoinedButton = new() { Content = "参加済み共有の履歴を更新", Margin = new Thickness(0, 8, 0, 0) };
     private readonly Button cancelJoinButton = new() { Content = "参加受付を中断", Margin = new Thickness(0, 8, 0, 0) };
     private readonly TextBlock joinStatus = new() { TextWrapping = TextWrapping.Wrap };
+    private readonly Button loadPeersButton = new() { Content = "登録端末を確認", Margin = new Thickness(0, 12, 0, 0) };
+    private readonly ListBox peerList = new() { MaxHeight = 180 };
+    private readonly TextBlock peerStatus = new() { TextWrapping = TextWrapping.Wrap };
     private readonly Button writerConfigButton = new() { Content = "書き込みピア設定を選択" };
     private readonly TextBlock writerConfigLabel = new() { TextWrapping = TextWrapping.Wrap };
     private readonly Button writerStateButton = new() { Content = "書き込みピアの状態フォルダーを選択" };
@@ -177,6 +180,9 @@ internal sealed class SyncWindow : Window
         panel.Children.Add(catchUpJoinedButton);
         panel.Children.Add(cancelJoinButton);
         panel.Children.Add(joinStatus);
+        panel.Children.Add(loadPeersButton);
+        panel.Children.Add(peerList);
+        panel.Children.Add(peerStatus);
         AddPicker(panel, writerConfigButton, writerConfigLabel, "書き込みピア設定が未選択です");
         AddPicker(panel, writerStateButton, writerStateLabel, "状態フォルダーが未選択です");
         AddPicker(panel, writerSourceButton, writerSourceLabel, "共有元フォルダーが未選択です");
@@ -296,6 +302,7 @@ internal sealed class SyncWindow : Window
         resumeJoinButton.Click += async (_, _) => await JoinWithKey(true);
         resumeNoticeButton.Click += async (_, _) => await ResumeNotices();
         catchUpJoinedButton.Click += async (_, _) => await CatchUpJoinedPeer();
+        loadPeersButton.Click += async (_, _) => await LoadPeers();
         cancelJoinButton.Click += (_, _) =>
         {
             joinCancellation?.Cancel();
@@ -801,6 +808,37 @@ internal sealed class SyncWindow : Window
         }
     }
 
+    private async Task LoadPeers()
+    {
+        var server = writerConfiguration;
+        if (server is null && configuration is not null)
+        {
+            var candidate = Path.Combine(Path.GetDirectoryName(configuration)!, "server.json");
+            if (File.Exists(candidate)) server = candidate;
+        }
+        if (server is null) return;
+        loadPeersButton.IsEnabled = false;
+        try
+        {
+            var (status, list) = await Task.Run(() => SyncCore.ListPeers(server));
+            if (status != 0 || list is null)
+            {
+                peerStatus.Text = "登録端末を読み込めませんでした。共有設定を確認してください。";
+                return;
+            }
+            peerList.ItemsSource = list.Peers.Select(peer =>
+                $"{peer.Label} [{peer.Peer[..12]}]  /  {(peer.Role == "Writer" ? "読み書き" : "読み取り専用")}" +
+                (peer.Local ? "  (この端末)" : "")).ToArray();
+            peerStatus.Text = $"世代 {list.Generation}・{list.Peers.Length} 台。接続状態と最終同期は未確認です。";
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or
+            DllNotFoundException or EntryPointNotFoundException or JsonException)
+        {
+            peerStatus.Text = "登録端末を読み込めませんでした。";
+        }
+        finally { UpdateControls(); }
+    }
+
     private (string Key, string Name)? AskJoinDetails()
     {
         var dialog = new Window { Owner = this, Title = "共有キーで参加", Width = 530,
@@ -1169,6 +1207,7 @@ internal sealed class SyncWindow : Window
             && pendingJoinPackage is not null && pendingJoinShare is not null;
         resumeNoticeButton.IsEnabled = !busy && !writerServing && pendingNoticeConfig is not null
             && (pendingNoticePeers.Length > 0 || pendingNewNoticeRoom is not null) && writerState is not null;
+        loadPeersButton.IsEnabled = !busy && (writerConfiguration is not null || configuration is not null);
         catchUpJoinedButton.IsEnabled = !busy && !writerServing && JoinedConfigDirectory() is not null;
         cancelJoinButton.IsEnabled = joining && joinCancellation?.IsCancellationRequested == false;
         writerSourceButton.IsEnabled = !busy && !writerServing;
@@ -2154,6 +2193,18 @@ internal static class SyncCore
         [property: JsonPropertyName("received")] string[] Received,
         [property: JsonPropertyName("existing")] string[] Existing);
 
+    internal sealed record PeerEntry(
+        [property: JsonPropertyName("peer")] string Peer,
+        [property: JsonPropertyName("display_name")] string DisplayName,
+        [property: JsonPropertyName("label")] string Label,
+        [property: JsonPropertyName("role")] string Role,
+        [property: JsonPropertyName("local")] bool Local);
+
+    internal sealed record PeerList(
+        [property: JsonPropertyName("share")] string Share,
+        [property: JsonPropertyName("generation")] ulong Generation,
+        [property: JsonPropertyName("peers")] PeerEntry[] Peers);
+
     private static (int Status, T? Value) JoinResult<T>(Func<OriginalsCallback, int> invoke)
     {
         byte[]? json = null;
@@ -2204,6 +2255,13 @@ internal static class SyncCore
         var outputBytes = Encoding.UTF8.GetBytes(output);
         return JoinResult<JoinedShare>(callback => JoinAcceptNative(draftBytes, (nuint)draftBytes.Length,
             packageBytes, (nuint)packageBytes.Length, outputBytes, (nuint)outputBytes.Length,
+            callback, IntPtr.Zero));
+    }
+
+    internal static (int Status, PeerList? Peers) ListPeers(string configuration)
+    {
+        var bytes = Encoding.UTF8.GetBytes(configuration);
+        return JoinResult<PeerList>(callback => JoinPeersNative(bytes, (nuint)bytes.Length,
             callback, IntPtr.Zero));
     }
 
@@ -2881,6 +2939,10 @@ internal static class SyncCore
     [DllImport("p2p_sync_core", EntryPoint = "p2p_sync_join_accept_v1", CallingConvention = CallingConvention.Cdecl)]
     private static extern int JoinAcceptNative(byte[] draft, nuint draftLength,
         byte[] package, nuint packageLength, byte[] output, nuint outputLength,
+        OriginalsCallback callback, IntPtr context);
+
+    [DllImport("p2p_sync_core", EntryPoint = "p2p_sync_join_peers_v1", CallingConvention = CallingConvention.Cdecl)]
+    private static extern int JoinPeersNative(byte[] config, nuint configLength,
         OriginalsCallback callback, IntPtr context);
 
     [DllImport("p2p_sync_core", EntryPoint = "p2p_sync_join_serve_v1", CallingConvention = CallingConvention.Cdecl)]

@@ -84,6 +84,38 @@ enum SyncCore {
         let server_configuration: String
     }
 
+    struct PeerList: Decodable, Sendable {
+        let generation: UInt64
+        let peers: [PeerEntry]
+    }
+
+    struct PeerEntry: Decodable, Identifiable, Sendable {
+        let peer: String
+        let display_name: String
+        let label: String
+        let role: String
+        let local: Bool
+        var id: String { peer }
+    }
+
+    static func listPeers(configuration: URL) throws -> PeerList {
+        let bytes = Array(configuration.path.utf8)
+        var report = WriterReportContext(json: nil)
+        let result = withUnsafeMutablePointer(to: &report) { context in
+            bytes.withUnsafeBufferPointer { config in
+                p2p_sync_join_peers_v1(config.baseAddress, config.count,
+                    { context, data, length in
+                        guard let context, let data else { return }
+                        context.assumingMemoryBound(to: WriterReportContext.self).pointee.json =
+                            Data(bytes: data, count: length)
+                    }, UnsafeMutableRawPointer(context))
+            }
+        }
+        guard result == P2P_SYNC_OK else { throw CoreError.joinFailed(result) }
+        guard let json = report.json else { throw CoreError.missingWriterReport }
+        return try JSONDecoder().decode(PeerList.self, from: json)
+    }
+
     static func beginJoin(key: String, displayName: String, output: URL) throws -> StartedJoin {
         let keyBytes = Array(key.utf8)
         let nameBytes = Array(displayName.utf8)

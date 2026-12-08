@@ -159,6 +159,8 @@ struct InvitationRecord {
 pub struct PreparedRegistration {
     pub device: String,
     pub request_digest: String,
+    #[serde(default)]
+    pub display_name: String,
     pub certificate_der: String,
     pub certificate_pin: String,
     pub admission_wire: String,
@@ -560,11 +562,13 @@ pub fn stage_existing_peer_transition(
     });
     server["generation"] = verified.generation.into();
     server["members"] = manager["members"].clone();
+    server["member_names"] = manager["member_names"].clone();
     server["client_identities"] = identities.into();
     server["client_pins"] = pins.into();
     server["migration"] = migration.clone();
     direct["generation"] = verified.generation.into();
     direct["members"] = manager["members"].clone();
+    direct["member_names"] = manager["member_names"].clone();
     direct["migration"] = migration;
     let server_bytes = serde_json::to_vec_pretty(&server)?;
     let direct_bytes = serde_json::to_vec_pretty(&direct)?;
@@ -631,6 +635,62 @@ pub struct JoinedShare {
     pub generation: u64,
     pub direct_configuration: PathBuf,
     pub server_configuration: PathBuf,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PeerList {
+    pub share: String,
+    pub generation: u64,
+    pub peers: Vec<PeerEntry>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PeerEntry {
+    pub peer: String,
+    pub display_name: String,
+    pub label: String,
+    pub role: Role,
+    pub local: bool,
+}
+
+/// Read the current generation's roster for either GUI. The supplied path is
+/// the private server.json of this device; names are presentation metadata.
+pub fn list_peers(configuration: &Path) -> Result<PeerList> {
+    let roster = host::read_sender_roster(configuration)
+        .map_err(|error| anyhow::anyhow!("invalid peer roster: {error:?}"))?;
+    let root = configuration.parent().context("missing share directory")?;
+    let metadata: serde_json::Value = serde_json::from_slice(
+        &read_limited(&root.join("share.json"), 4096)?)?;
+    let config: serde_json::Value = serde_json::from_slice(
+        &read_limited(configuration, 256 * 1024)?)?;
+    let local = metadata["peer"].as_str().context("missing local peer")?;
+    if metadata["share"] != config["share"]
+        || !roster.membership().members.contains(&parse_hex::<32>(local)?) {
+        bail!("local peer metadata differs from roster");
+    }
+    let names = config["member_names"].as_object();
+    let own_name = metadata["display_name"].as_str().context("missing local name")?;
+    let mut peers = Vec::new();
+    for (peer, role) in roster.roles() {
+        let id = hex(peer);
+        let name = if id == local { Some(own_name) }
+            else { names.and_then(|entries| entries.get(&id)).and_then(|value| value.as_str()) };
+        let name = name.filter(|name| !name.is_empty() && name.chars().count() <= 64
+            && !name.chars().any(char::is_control)
+            && name.nfc().eq(name.chars())).unwrap_or("");
+        let duplicate = !name.is_empty() && roster.roles().keys().any(|other| {
+            let other_id = hex(other);
+            other_id != id && names.and_then(|entries| entries.get(&other_id))
+                .and_then(|value| value.as_str()) == Some(name)
+        });
+        let label = if name.is_empty() { id[..12].to_owned() }
+            else if duplicate { format!("{name} ({})", &id[..12]) }
+            else { name.to_owned() };
+        peers.push(PeerEntry { peer: id.clone(), display_name: name.to_owned(),
+            label, role: *role, local: id == local });
+    }
+    Ok(PeerList { share: hex(&roster.membership().share),
+        generation: roster.membership().generation, peers })
 }
 
 fn available_loopback_addresses() -> Result<(SocketAddr, SocketAddr)> {
@@ -707,6 +767,7 @@ pub fn accept_join_package(draft: &Path, package: &Path, output: &Path) -> Resul
     let direct = json!({
         "share": verified.share, "generation": verified.generation,
         "members": next["members"],
+        "member_names": next["member_names"],
         "address": bridge_address.to_string(), "server_name": "p2p-sync.local",
         "server_pin": manifest.manager_certificate_pin,
         "event_peer": manifest.manager_peer,
@@ -723,6 +784,7 @@ pub fn accept_join_package(draft: &Path, package: &Path, output: &Path) -> Resul
     let server = json!({
         "share": verified.share, "generation": verified.generation,
         "members": next["members"], "bind": own_address.to_string(),
+        "member_names": next["member_names"],
         "client_pins": pins, "client_identities": identities,
         "ca_der": "ca.der", "certificate_der": "certificate.der",
         "private_key_der": "private-key.der", "event_key": "event-key.bin",
@@ -783,6 +845,8 @@ fn reopen_accepted_join(draft: &Path, package: &Path, output: &Path) -> Result<J
         || server["generation"] != verified.generation
         || direct["generation"] != verified.generation
         || server["members"] != next["members"] || direct["members"] != next["members"]
+        || server["member_names"] != next["member_names"]
+        || direct["member_names"] != next["member_names"]
         || direct["server_pin"] != started.manager_certificate_pin
         || direct["event_peer"] != started.manager_peer
         || rtc["signal_url"] != started.signal_url || rtc["room"] != manifest.sync_room
@@ -831,6 +895,7 @@ pub fn verify_join_package(draft: &Path, package: &Path) -> Result<VerifiedJoinP
     let certificate_pin = parse_hex::<32>(&prepared.certificate_pin)?;
     if prepared.device != started.peer
         || prepared.request_digest != hex(&crate::sha256(&request_wire))
+        || (!prepared.display_name.is_empty() && prepared.display_name != request.display_name)
         || crate::sha256(&certificate_der) != certificate_pin
     { bail!("registration does not match local request"); }
     let now = u64::try_from(OffsetDateTime::now_utc().unix_timestamp())?;
@@ -1049,6 +1114,15 @@ pub fn stage_join_generation(configuration: &Path, state_root: &Path, room: &str
     members.insert(prepared.device.clone(), match record.role {
         Role::Reader => "reader", Role::Writer => "writer",
     }.into());
+    let names = next.as_object_mut().context("invalid next configuration")?
+        .entry("member_names").or_insert_with(|| json!({}));
+    let names = names.as_object_mut().context("invalid member names")?;
+    let manager_peer = metadata["peer"].as_str().context("missing manager peer")?;
+    let manager_name = metadata["display_name"].as_str().context("missing manager name")?;
+    names.entry(manager_peer).or_insert_with(|| manager_name.into());
+    if !prepared.display_name.is_empty() {
+        names.insert(prepared.device.clone(), prepared.display_name.clone().into());
+    }
     let pins = next["client_pins"].as_array_mut().context("invalid client pins")?;
     if pins.iter().any(|existing| existing.as_str() == Some(prepared.certificate_pin.as_str())) {
         bail!("certificate already registered");
@@ -1146,6 +1220,7 @@ fn prepare_registration_at(configuration: &Path, request_wire: &[u8], now: u64)
         let prepared: PreparedRegistration = serde_json::from_slice(&fs::read(prepared_path)?)?;
         if prepared.device != hex(&request.device)
             || prepared.request_digest != request_digest
+            || (!prepared.display_name.is_empty() && prepared.display_name != request.display_name)
             || prepared.certificate_pin != hex(&crate::sha256(
                 &URL_SAFE_NO_PAD.decode(&prepared.certificate_der)?))
         { bail!("invitation already prepared for another request"); }
@@ -1168,6 +1243,7 @@ fn prepare_registration_at(configuration: &Path, request_wire: &[u8], now: u64)
         .map_err(|error| anyhow::anyhow!("could not sign admission: {error:?}"))?;
     let prepared = PreparedRegistration {
         device: hex(&request.device), request_digest,
+        display_name: request.display_name,
         certificate_der: URL_SAFE_NO_PAD.encode(&certificate.der),
         certificate_pin: certificate.pin,
         admission_wire: URL_SAFE_NO_PAD.encode(admission_wire),
@@ -1319,9 +1395,12 @@ pub fn create_share(output: &Path, display_name: &str) -> Result<CreatedShare> {
     write_new(&root.join("authority-key.bin"), &authority_seed)?;
     let mut members = serde_json::Map::new();
     members.insert(peer_hex.clone(), "writer".into());
+    let mut names = serde_json::Map::new();
+    names.insert(peer_hex.clone(), display_name.clone().into());
     let server = json!({
         "share": share_hex, "generation": 1,
         "members": members,
+        "member_names": names,
         "bind": bind.to_string(),
         "client_pins": [], "client_identities": {},
         "ca_der": "ca.der", "certificate_der": "certificate.der",
@@ -1629,6 +1708,11 @@ mod tests {
         let original_key = fs::read(root.path().join("joined-first/event-key.bin")).unwrap();
         let staged_peer = stage_existing_peer_transition(&joined.server_configuration,
             &joined_state, &second_package).unwrap();
+        let peer_list = list_peers(&staged_peer.server_configuration).unwrap();
+        assert!(peer_list.peers.iter().any(|peer| peer.display_name == "second Windows"
+            && peer.role == Role::Writer && !peer.local));
+        assert!(peer_list.peers.iter().any(|peer| peer.display_name == "iPhone"
+            && peer.role == Role::Reader && peer.local));
         let retried = stage_existing_peer_transition(&joined.server_configuration,
             &joined_state, &second_package).unwrap();
         assert_eq!(staged_peer.server_configuration, retried.server_configuration);
@@ -1688,6 +1772,12 @@ mod tests {
         let joined = accept_join_package(&draft, &package, &root.path().join("joined")).unwrap();
         assert_eq!(joined.role, Role::Reader);
         assert_eq!(joined.generation, 2);
+        let peers = list_peers(&joined.server_configuration).unwrap();
+        assert_eq!(peers.peers.len(), 2);
+        assert!(peers.peers.iter().any(|peer| peer.local && peer.display_name == "iPhone 11"
+            && peer.role == Role::Reader));
+        assert!(peers.peers.iter().any(|peer| !peer.local && peer.display_name == "Windows"
+            && peer.role == Role::Writer));
         let joined_rtc: serde_json::Value = serde_json::from_slice(&fs::read(
             joined.server_configuration.parent().unwrap().join("rtc.json")).unwrap()).unwrap();
         assert_eq!(joined_rtc["mode"], "listen");
