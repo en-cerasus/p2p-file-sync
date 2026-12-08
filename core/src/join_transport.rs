@@ -165,6 +165,15 @@ fn file_limit(name: &str) -> Option<u64> {
     }
 }
 
+fn read_limited(path: &Path, limit: u64) -> Result<Vec<u8>> {
+    let file = File::open(path)?;
+    if !file.metadata()?.is_file() { bail!("expected a regular package file"); }
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit { bail!("package file exceeds size limit"); }
+    Ok(bytes)
+}
+
 fn package_files(root: &Path) -> Result<Vec<(String, PathBuf, u64)>> {
     let mut names: Vec<String> = [
         "ca.der",
@@ -497,13 +506,23 @@ pub fn fetch_existing_peer_generation(
     stream.flush()?;
     let parent = fs::canonicalize(output.parent().context("package has no parent")?)?;
     let output = parent.join(output.file_name().context("package has no name")?);
-    if output.try_exists()? { bail!("delivery package already exists"); }
     let temporary = tempfile::Builder::new().prefix(".p2psync-peer-delivery-").tempdir_in(&parent)?;
     receive_package(&mut stream, temporary.path())?;
     provision::verify_existing_peer_transition(configuration, state_root, temporary.path())?;
+    if output.try_exists()? {
+        provision::verify_existing_peer_transition(configuration, state_root, &output)?;
+        for (name, limit) in [("package.json", 4096), ("registration.json", 16 * 1024),
+            ("migration/transition.bin", 48 * 1024)] {
+            if read_limited(&output.join(name), limit)? != read_limited(&temporary.path().join(name), limit)? {
+                bail!("saved delivery differs from manager retry");
+            }
+        }
+    }
     let staged = provision::stage_existing_peer_transition(configuration, state_root, temporary.path())?;
-    fs::rename(temporary.path(), &output)?;
-    #[cfg(unix)] File::open(&parent)?.sync_all()?;
+    if !output.try_exists()? {
+        fs::rename(temporary.path(), &output)?;
+        #[cfg(unix)] File::open(&parent)?.sync_all()?;
+    }
     stream.write_all(&[VERIFIED_RECEIPT])?;
     stream.flush()?;
     Ok(staged)
@@ -1191,6 +1210,22 @@ mod tests {
         assert_eq!(staged.generation, 3);
         assert_eq!(fs::read(staged.server_configuration.parent().unwrap()
             .join("event-key.bin")).unwrap(), original_key);
+        let saved_transition = fs::read(root.path().join(
+            "received-peer-package/migration/transition.bin")).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let retry_config = first_stage.configuration.clone();
+        let retry_state = root.path().join("manager-state");
+        let retry_room = second.room.clone();
+        let retry_server = std::thread::spawn(move ||
+            serve_existing_peer_once(&retry_config, &retry_state, &retry_room,
+                existing_id, listener));
+        let retried = fetch_existing_peer_generation(&joined.server_configuration, &peer_state,
+            address, &root.path().join("received-peer-package")).unwrap();
+        retry_server.join().unwrap().unwrap();
+        assert_eq!(retried.server_configuration, staged.server_configuration);
+        assert_eq!(fs::read(root.path().join("received-peer-package/migration/transition.bin"))
+            .unwrap(), saved_transition);
         let manager_state = root.path().join("manager-state");
         let next_manager = provision::stage_join_generation(&first_stage.configuration,
             &manager_state, &second.room).unwrap();
