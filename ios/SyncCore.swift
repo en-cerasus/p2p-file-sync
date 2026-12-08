@@ -84,6 +84,224 @@ enum SyncCore {
         let server_configuration: String
     }
 
+    struct IssuedJoinKey: Decodable, Sendable {
+        let key: String
+        let room: String
+    }
+
+    struct JoinReadiness: Decodable, Sendable {
+        let ready: Bool
+        let missing: [String]
+        let existing: [String]
+    }
+
+    static func issueJoinKey(configuration: URL, writer: Bool) throws -> IssuedJoinKey {
+        let bytes = Array(configuration.path.utf8)
+        var report = WriterReportContext(json: nil)
+        let result = withUnsafeMutablePointer(to: &report) { context in
+            bytes.withUnsafeBufferPointer { config in
+                p2p_sync_join_issue_v1(config.baseAddress, config.count, writer ? 1 : 0, 600,
+                    { context, data, length in
+                        guard let context, let data else { return }
+                        context.assumingMemoryBound(to: WriterReportContext.self).pointee.json =
+                            Data(bytes: data, count: length)
+                    }, UnsafeMutableRawPointer(context))
+            }
+        }
+        guard result == P2P_SYNC_OK else { throw CoreError.joinFailed(result) }
+        guard let json = report.json else { throw CoreError.missingWriterReport }
+        return try JSONDecoder().decode(IssuedJoinKey.self, from: json)
+    }
+
+    static func joinReadiness(configuration: URL, state: URL, room: String) throws -> JoinReadiness {
+        let a = Array(configuration.path.utf8)
+        let b = Array(state.path.utf8)
+        let c = Array(room.utf8)
+        var report = WriterReportContext(json: nil)
+        let result = withUnsafeMutablePointer(to: &report) { context in
+            a.withUnsafeBufferPointer { config in
+                b.withUnsafeBufferPointer { stateBytes in
+                    c.withUnsafeBufferPointer { roomBytes in
+                        p2p_sync_join_readiness_v1(config.baseAddress, config.count,
+                            stateBytes.baseAddress, stateBytes.count,
+                            roomBytes.baseAddress, roomBytes.count,
+                            { context, data, length in
+                                guard let context, let data else { return }
+                                context.assumingMemoryBound(to: WriterReportContext.self).pointee.json =
+                                    Data(bytes: data, count: length)
+                            }, UnsafeMutableRawPointer(context))
+                    }
+                }
+            }
+        }
+        guard result == P2P_SYNC_OK else { throw CoreError.joinFailed(result) }
+        guard let json = report.json else { throw CoreError.missingWriterReport }
+        return try JSONDecoder().decode(JoinReadiness.self, from: json)
+    }
+
+    static func activateJoin(configuration: URL, state: URL, room: String) throws -> URL {
+        let a = Array(configuration.path.utf8)
+        let b = Array(state.path.utf8)
+        let c = Array(room.utf8)
+        var report = WriterReportContext(json: nil)
+        let result = withUnsafeMutablePointer(to: &report) { context in
+            a.withUnsafeBufferPointer { config in
+                b.withUnsafeBufferPointer { stateBytes in
+                    c.withUnsafeBufferPointer { roomBytes in
+                        p2p_sync_join_activate_v1(config.baseAddress, config.count,
+                            stateBytes.baseAddress, stateBytes.count,
+                            roomBytes.baseAddress, roomBytes.count,
+                            { context, data, length in
+                                guard let context, let data else { return }
+                                context.assumingMemoryBound(to: WriterReportContext.self).pointee.json =
+                                    Data(bytes: data, count: length)
+                            }, UnsafeMutableRawPointer(context))
+                    }
+                }
+            }
+        }
+        guard result == P2P_SYNC_OK else { throw CoreError.joinFailed(result) }
+        guard let json = report.json, let path = try? JSONDecoder().decode(String.self, from: json)
+            else { throw CoreError.missingWriterReport }
+        return URL(fileURLWithPath: path)
+    }
+
+    static func serveJoin(configuration: URL, state: URL, room: String,
+                          cancellation: Cancellation,
+                          onStatus: @escaping @Sendable (String) -> Void) throws {
+        let a = Array(configuration.path.utf8)
+        let b = Array(state.path.utf8)
+        let c = Array(room.utf8)
+        var callbacks = RTCContext(cancellation: cancellation, onStatus: onStatus)
+        let result = withUnsafeMutablePointer(to: &callbacks) { context in
+            a.withUnsafeBufferPointer { config in
+                b.withUnsafeBufferPointer { stateBytes in
+                    c.withUnsafeBufferPointer { roomBytes in
+                        p2p_sync_join_serve_v1(config.baseAddress, config.count,
+                            stateBytes.baseAddress, stateBytes.count,
+                            roomBytes.baseAddress, roomBytes.count,
+                            { context, data, length in
+                                guard let context, let data else { return }
+                                let callbacks = context.assumingMemoryBound(to: RTCContext.self).pointee
+                                if let message = String(data: Data(bytes: data, count: length), encoding: .utf8) {
+                                    callbacks.onStatus(message)
+                                }
+                            }, { context in
+                                guard let context else { return 0 }
+                                return context.assumingMemoryBound(to: RTCContext.self)
+                                    .pointee.cancellation.isCancelled() ? 1 : 0
+                            }, UnsafeMutableRawPointer(context))
+                    }
+                }
+            }
+        }
+        guard result == P2P_SYNC_OK else { throw CoreError.joinFailed(result) }
+    }
+
+    static func serveExistingJoin(configuration: URL, state: URL, room: String, peer: String,
+                                  cancellation: Cancellation,
+                                  onStatus: @escaping @Sendable (String) -> Void) throws {
+        let a = Array(configuration.path.utf8)
+        let b = Array(state.path.utf8)
+        let c = Array(room.utf8)
+        let d = Array(peer.utf8)
+        var callbacks = RTCContext(cancellation: cancellation, onStatus: onStatus)
+        let result = withUnsafeMutablePointer(to: &callbacks) { context in
+            a.withUnsafeBufferPointer { config in
+                b.withUnsafeBufferPointer { stateBytes in
+                    c.withUnsafeBufferPointer { roomBytes in
+                        d.withUnsafeBufferPointer { peerBytes in
+                            p2p_sync_join_serve_existing_v1(config.baseAddress, config.count,
+                                stateBytes.baseAddress, stateBytes.count,
+                                roomBytes.baseAddress, roomBytes.count,
+                                peerBytes.baseAddress, peerBytes.count,
+                                { context, data, length in
+                                    guard let context, let data else { return }
+                                    let callbacks = context.assumingMemoryBound(to: RTCContext.self).pointee
+                                    if let message = String(data: Data(bytes: data, count: length), encoding: .utf8) {
+                                        callbacks.onStatus(message)
+                                    }
+                                }, { context in
+                                    guard let context else { return 0 }
+                                    return context.assumingMemoryBound(to: RTCContext.self)
+                                        .pointee.cancellation.isCancelled() ? 1 : 0
+                                }, UnsafeMutableRawPointer(context))
+                        }
+                    }
+                }
+            }
+        }
+        guard result == P2P_SYNC_OK else { throw CoreError.joinFailed(result) }
+    }
+
+    static func notifyNewJoin(previous: URL, current: URL, state: URL, room: String,
+                              cancellation: Cancellation,
+                              onStatus: @escaping @Sendable (String) -> Void) throws {
+        let a = Array(previous.path.utf8)
+        let b = Array(current.path.utf8)
+        let c = Array(state.path.utf8)
+        let d = Array(room.utf8)
+        var callbacks = RTCContext(cancellation: cancellation, onStatus: onStatus)
+        let result = withUnsafeMutablePointer(to: &callbacks) { context in
+            a.withUnsafeBufferPointer { previousBytes in
+                b.withUnsafeBufferPointer { currentBytes in
+                    c.withUnsafeBufferPointer { stateBytes in
+                        d.withUnsafeBufferPointer { roomBytes in
+                            p2p_sync_join_serve_activation_v1(previousBytes.baseAddress, previousBytes.count,
+                                currentBytes.baseAddress, currentBytes.count,
+                                stateBytes.baseAddress, stateBytes.count,
+                                roomBytes.baseAddress, roomBytes.count,
+                                { context, data, length in
+                                    guard let context, let data else { return }
+                                    let callbacks = context.assumingMemoryBound(to: RTCContext.self).pointee
+                                    if let message = String(data: Data(bytes: data, count: length), encoding: .utf8) {
+                                        callbacks.onStatus(message)
+                                    }
+                                }, { context in
+                                    guard let context else { return 0 }
+                                    return context.assumingMemoryBound(to: RTCContext.self)
+                                        .pointee.cancellation.isCancelled() ? 1 : 0
+                                }, UnsafeMutableRawPointer(context))
+                        }
+                    }
+                }
+            }
+        }
+        guard result == P2P_SYNC_OK else { throw CoreError.joinFailed(result) }
+    }
+
+    static func notifyExistingJoin(configuration: URL, state: URL, peer: String,
+                                   cancellation: Cancellation,
+                                   onStatus: @escaping @Sendable (String) -> Void) throws {
+        let a = Array(configuration.path.utf8)
+        let b = Array(state.path.utf8)
+        let c = Array(peer.utf8)
+        var callbacks = RTCContext(cancellation: cancellation, onStatus: onStatus)
+        let result = withUnsafeMutablePointer(to: &callbacks) { context in
+            a.withUnsafeBufferPointer { config in
+                b.withUnsafeBufferPointer { stateBytes in
+                    c.withUnsafeBufferPointer { peerBytes in
+                        p2p_sync_join_notify_existing_v1(config.baseAddress, config.count,
+                            stateBytes.baseAddress, stateBytes.count,
+                            peerBytes.baseAddress, peerBytes.count,
+                            { context, data, length in
+                                guard let context, let data else { return }
+                                let callbacks = context.assumingMemoryBound(to: RTCContext.self).pointee
+                                if let message = String(data: Data(bytes: data, count: length), encoding: .utf8) {
+                                    callbacks.onStatus(message)
+                                }
+                            }, { context in
+                                guard let context else { return 0 }
+                                return context.assumingMemoryBound(to: RTCContext.self)
+                                    .pointee.cancellation.isCancelled() ? 1 : 0
+                            }, UnsafeMutableRawPointer(context))
+                    }
+                }
+            }
+        }
+        guard result == P2P_SYNC_OK else { throw CoreError.joinFailed(result) }
+    }
+
     struct PeerList: Decodable, Sendable {
         let generation: UInt64
         let peers: [PeerEntry]

@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import UIKit
 
 /// Joining uses the same Rust admission flow as Windows. All private keys,
 /// drafts and received packages stay inside this app's Application Support.
@@ -16,8 +17,18 @@ struct JoinView: View {
     @AppStorage("pendingExistingPreviousPath") private var pendingExistingPreviousPath = ""
     @AppStorage("pendingExistingStagedPath") private var pendingExistingStagedPath = ""
     @AppStorage("pendingExistingPackagePath") private var pendingExistingPackagePath = ""
+    @AppStorage("pendingManagerConfigPath") private var pendingManagerConfigPath = ""
+    @AppStorage("pendingManagerStatePath") private var pendingManagerStatePath = ""
+    @AppStorage("pendingManagerRoom") private var pendingManagerRoom = ""
+    @AppStorage("pendingManagerPeers") private var pendingManagerPeers = ""
+    @AppStorage("pendingNewNoticePreviousPath") private var pendingNewNoticePreviousPath = ""
+    @AppStorage("pendingNewNoticeConfigPath") private var pendingNewNoticeConfigPath = ""
+    @AppStorage("pendingNewNoticeRoom") private var pendingNewNoticeRoom = ""
+    @AppStorage("pendingExistingNoticePeers") private var pendingExistingNoticePeers = ""
     @State private var keyText = ""
     @State private var deviceName = "iPhone"
+    @State private var issuedKey = ""
+    @State private var issueWriterKey = false
     @State private var joining = false
     @State private var cancellation: SyncCore.Cancellation?
     @State private var status = ""
@@ -29,6 +40,13 @@ struct JoinView: View {
     private var peerConfigFolder: URL? {
         let path = !writerConfigPath.isEmpty ? writerConfigPath : directConfigPath
         return path.isEmpty ? nil : URL(fileURLWithPath: path, isDirectory: true)
+    }
+
+    private var managerFolder: URL? {
+        guard !writerConfigPath.isEmpty else { return nil }
+        let folder = URL(fileURLWithPath: writerConfigPath, isDirectory: true)
+        return FileManager.default.fileExists(atPath: folder.appendingPathComponent("authority-key.bin").path)
+            ? folder : nil
     }
 
     private var joinedConfigFolder: URL? {
@@ -43,6 +61,28 @@ struct JoinView: View {
 
     var body: some View {
         Form {
+            if managerFolder != nil {
+                Section("端末を招待") {
+                    Toggle("読み書き可能なキー", isOn: $issueWriterKey)
+                    Button("参加キーを発行して受付") { Task { await issueManagerKey() } }
+                        .disabled(joining || !pendingManagerRoom.isEmpty || !pendingNewNoticeRoom.isEmpty
+                            || !pendingExistingNoticePeers.isEmpty)
+                    if !issuedKey.isEmpty {
+                        Text(issuedKey).textSelection(.enabled)
+                        Button("キーをコピー") { UIPasteboard.general.string = issuedKey }
+                        Text("キーを参加端末へ渡し、この画面を開いたまま待ちます。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    if !pendingManagerRoom.isEmpty {
+                        Button("参加受付を再開") { Task { await resumeManagerJoin() } }
+                            .disabled(joining)
+                    }
+                    if !pendingNewNoticeRoom.isEmpty || !pendingExistingNoticePeers.isEmpty {
+                        Button("端末への切り替え通知を再開") { Task { await resumeManagerNotices() } }
+                            .disabled(joining)
+                    }
+                }
+            }
             Section("共有に参加") {
                 SecureField("共有キーを貼り付け", text: $keyText)
                     .textInputAutocapitalization(.never)
@@ -192,6 +232,182 @@ struct JoinView: View {
     }
 
     private enum JoinError: Error { case missingDraft, cancelled }
+
+    private func managerStateFolder() throws -> URL {
+        let support = try FileManager.default.url(for: .applicationSupportDirectory,
+                                                  in: .userDomainMask, appropriateFor: nil, create: true)
+        let state = support.appendingPathComponent("P2PSync/WriterState", isDirectory: true)
+        try FileManager.default.createDirectory(at: state, withIntermediateDirectories: true)
+        return state
+    }
+
+    private func issueManagerKey() async {
+        guard !joining, let folder = managerFolder, pendingManagerRoom.isEmpty,
+              pendingNewNoticeRoom.isEmpty, pendingExistingNoticePeers.isEmpty else { return }
+        joining = true
+        let stop = SyncCore.Cancellation()
+        cancellation = stop
+        defer { joining = false; cancellation = nil }
+        do {
+            let config = folder.appendingPathComponent("server.json")
+            let state = try managerStateFolder()
+            let writer = issueWriterKey
+            let issued = try await Task.detached(priority: .utility) {
+                try SyncCore.issueJoinKey(configuration: config, writer: writer)
+            }.value
+            pendingManagerConfigPath = config.path
+            pendingManagerStatePath = state.path
+            pendingManagerRoom = issued.room
+            pendingManagerPeers = ""
+            issuedKey = issued.key
+            status = "参加キーを発行しました。参加端末の接続を待っています…"
+            try await continueManagerJoin(config: config, state: state, room: issued.room, stop: stop)
+        } catch {
+            status = stop.isCancelled() ? "受付を中断しました。後で再開できます。" :
+                "参加受付を完了できませんでした。配信を停止し、参加端末と接続状態を確認して再開してください。"
+        }
+    }
+
+    private func resumeManagerJoin() async {
+        guard !joining, !pendingManagerConfigPath.isEmpty,
+              !pendingManagerStatePath.isEmpty, !pendingManagerRoom.isEmpty else { return }
+        joining = true
+        let stop = SyncCore.Cancellation()
+        cancellation = stop
+        defer { joining = false; cancellation = nil }
+        do {
+            try await continueManagerJoin(
+                config: URL(fileURLWithPath: pendingManagerConfigPath),
+                state: URL(fileURLWithPath: pendingManagerStatePath, isDirectory: true),
+                room: pendingManagerRoom, stop: stop)
+        } catch {
+            status = stop.isCancelled() ? "受付を中断しました。後で再開できます。" :
+                "参加受付を再開できませんでした。配信を停止し、各端末の準備状態を確認してください。"
+        }
+    }
+
+    private func continueManagerJoin(config: URL, state: URL, room: String,
+                                     stop: SyncCore.Cancellation) async throws {
+        var readiness = try? await Task.detached(priority: .utility) {
+            try SyncCore.joinReadiness(configuration: config, state: state, room: room)
+        }.value
+        if readiness == nil {
+            if let active = try? await Task.detached(priority: .utility, operation: {
+                try SyncCore.activateJoin(configuration: config, state: state, room: room)
+            }).value {
+                await finishManagerActivation(previous: config, active: active, state: state,
+                                              room: room, stop: stop)
+                return
+            }
+            status = "新しい端末の接続を待っています…"
+            try await Task.detached(priority: .utility) {
+                try SyncCore.serveJoin(configuration: config, state: state, room: room,
+                                       cancellation: stop) { message in
+                    Task { @MainActor in route = rtcStatusText(message) }
+                }
+            }.value
+            readiness = try await Task.detached(priority: .utility) {
+                try SyncCore.joinReadiness(configuration: config, state: state, room: room)
+            }.value
+        }
+        guard var ready = readiness else { throw JoinError.missingDraft }
+        pendingManagerPeers = ready.existing.joined(separator: ",")
+        if ready.missing.contains(where: { !ready.existing.contains($0) }) {
+            status = "参加端末の受領を待っています…"
+            try await Task.detached(priority: .utility) {
+                try SyncCore.serveJoin(configuration: config, state: state, room: room,
+                                       cancellation: stop) { message in
+                    Task { @MainActor in route = rtcStatusText(message) }
+                }
+            }.value
+            ready = try await Task.detached(priority: .utility) {
+                try SyncCore.joinReadiness(configuration: config, state: state, room: room)
+            }.value
+        }
+        for peer in ready.missing {
+            guard ready.existing.contains(peer) else { throw JoinError.missingDraft }
+            status = "既存端末 \(peer.prefix(12)) の準備を待っています…"
+            try await Task.detached(priority: .utility) {
+                try SyncCore.serveExistingJoin(configuration: config, state: state, room: room,
+                                               peer: peer, cancellation: stop) { message in
+                    Task { @MainActor in route = rtcStatusText(message) }
+                }
+            }.value
+        }
+        let finalReadiness = try await Task.detached(priority: .utility) {
+            try SyncCore.joinReadiness(configuration: config, state: state, room: room)
+        }.value
+        guard finalReadiness.ready else { throw JoinError.missingDraft }
+        pendingManagerPeers = finalReadiness.existing.joined(separator: ",")
+        status = "全端末の準備を確認しました。新しい世代を有効化しています…"
+        let active = try await Task.detached(priority: .utility) {
+            try SyncCore.activateJoin(configuration: config, state: state, room: room)
+        }.value
+        await finishManagerActivation(previous: config, active: active, state: state,
+                                      room: room, stop: stop)
+    }
+
+    private func finishManagerActivation(previous: URL, active: URL, state: URL,
+                                         room: String, stop: SyncCore.Cancellation) async {
+        writerConfigPath = active.deletingLastPathComponent().path
+        pendingNewNoticePreviousPath = previous.path
+        pendingNewNoticeConfigPath = active.path
+        pendingNewNoticeRoom = room
+        pendingExistingNoticePeers = pendingManagerPeers
+        pendingManagerConfigPath = ""
+        pendingManagerStatePath = ""
+        pendingManagerRoom = ""
+        pendingManagerPeers = ""
+        do { try await notifyManagerPeers(state: state, stop: stop) }
+        catch {
+            status = stop.isCancelled() ? "切り替え通知を中断しました。後で再開できます。" :
+                "端末へ切り替えを通知できませんでした。後で再開できます。"
+        }
+    }
+
+    private func resumeManagerNotices() async {
+        guard !joining, !pendingNewNoticeConfigPath.isEmpty else { return }
+        joining = true
+        let stop = SyncCore.Cancellation()
+        cancellation = stop
+        defer { joining = false; cancellation = nil }
+        do { try await notifyManagerPeers(state: try managerStateFolder(), stop: stop) }
+        catch {
+            status = stop.isCancelled() ? "切り替え通知を中断しました。後で再開できます。" :
+                "切り替え通知を再開できませんでした。各端末と接続状態を確認してください。"
+        }
+    }
+
+    private func notifyManagerPeers(state: URL, stop: SyncCore.Cancellation) async throws {
+        let active = URL(fileURLWithPath: pendingNewNoticeConfigPath)
+        if !pendingNewNoticeRoom.isEmpty {
+            let previous = URL(fileURLWithPath: pendingNewNoticePreviousPath)
+            let room = pendingNewNoticeRoom
+            status = "新しい端末の有効化確認を待っています…"
+            try await Task.detached(priority: .utility) {
+                try SyncCore.notifyNewJoin(previous: previous, current: active, state: state,
+                                           room: room, cancellation: stop) { message in
+                    Task { @MainActor in route = rtcStatusText(message) }
+                }
+            }.value
+            pendingNewNoticePreviousPath = ""
+            pendingNewNoticeRoom = ""
+        }
+        while let peer = pendingExistingNoticePeers.split(separator: ",").first.map(String.init) {
+            status = "既存端末 \(peer.prefix(12)) の切り替えを待っています…"
+            try await Task.detached(priority: .utility) {
+                try SyncCore.notifyExistingJoin(configuration: active, state: state,
+                                                peer: peer, cancellation: stop) { message in
+                    Task { @MainActor in route = rtcStatusText(message) }
+                }
+            }.value
+            pendingExistingNoticePeers = pendingExistingNoticePeers.split(separator: ",")
+                .dropFirst().joined(separator: ",")
+        }
+        pendingNewNoticeConfigPath = ""
+        issuedKey = ""
+        status = "全端末の切り替えを確認しました。新しい世代で配信できます。"
+    }
 
     private func loadPeers() async {
         guard let folder = peerConfigFolder else { return }
