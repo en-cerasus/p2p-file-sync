@@ -587,19 +587,81 @@ fn lagging_writer_archives_old_state_from_pruned_peer_over_tls() {
     if let Err(error) = Sender::open(&second_config, &lagging_state) {
         panic!("rejoined host did not reopen: {error:?}");
     }
-    // Exercise the ordinary receiver entry points with the signed compact DB.
-    // The dedicated activation command will perform these moves once implemented.
+    // Activate the reviewed receiver state and retain both original trees.
     std::fs::write(&receiver_file, b"local receiver edit").unwrap();
-    let receiver_old_destination = receiver_destination.with_file_name("receiver-old-destination");
-    let receiver_old_state = active_receiver_state.with_file_name("receiver-old-state");
-    std::fs::rename(&receiver_destination, &receiver_old_destination).unwrap();
-    std::fs::rename(&active_receiver_state, &receiver_old_state).unwrap();
-    std::fs::rename(prepared_receiver.join("source"), &receiver_destination).unwrap();
-    std::fs::rename(&prepared_receiver_state, &active_receiver_state).unwrap();
+    let (receiver_old_destination, receiver_old_state) =
+        p2p_sync_core::host::activate_receiver_rejoin_switch(
+            &receiver_direct, &receiver_state, &receiver_destination,
+            &receiver_archive, &staged_receiver_db, &receiver_files,
+            &prepared_receiver, &prepared_receiver_state,
+        ).unwrap();
     assert_eq!(std::fs::read(&receiver_file).unwrap(), b"signed chart");
     assert_eq!(std::fs::read(receiver_old_destination.join("song.tja")).unwrap(),
         b"local receiver edit");
     assert!(receiver_old_state.join("sync.db").is_file());
+    assert!(!receiver_state.join(&share).join("receiver-rejoin-switch.json").exists());
+    // Restore this isolated fixture to its reviewed pre-switch state, then
+    // model a crash after the durable marker and the first directory move.
+    std::fs::rename(&receiver_destination, prepared_receiver.join("source")).unwrap();
+    std::fs::rename(&active_receiver_state, &prepared_receiver_state).unwrap();
+    std::fs::rename(&receiver_old_destination, &receiver_destination).unwrap();
+    std::fs::rename(&receiver_old_state, &active_receiver_state).unwrap();
+    let nonce = "00000000000000000000000000000001";
+    let normalized_receiver_destination = receiver_destination.canonicalize().unwrap();
+    let normalized_receiver_state = active_receiver_state.canonicalize().unwrap();
+    let receiver_name = normalized_receiver_destination.file_name().unwrap().to_str().unwrap();
+    let state_name = normalized_receiver_state.file_name().unwrap().to_str().unwrap();
+    let receiver_old_destination = normalized_receiver_destination.with_file_name(
+        format!("{receiver_name}.rejoin-old-{nonce}"));
+    let receiver_old_state = normalized_receiver_state.with_file_name(
+        format!("{state_name}.rejoin-old-{nonce}"));
+    let receiver_marker = receiver_state.join(&share).join("receiver-rejoin-switch.json");
+    std::fs::write(&receiver_marker, serde_json::json!({
+        "version": 1,
+        "configuration": receiver_direct.canonicalize().unwrap(),
+        "state_root": receiver_state.canonicalize().unwrap(),
+        "destination": receiver_destination.canonicalize().unwrap(),
+        "old_destination": receiver_old_destination,
+        "prepared_destination": prepared_receiver.canonicalize().unwrap(),
+        "state": active_receiver_state.canonicalize().unwrap(),
+        "old_state": receiver_old_state,
+        "prepared_state": prepared_receiver_state.canonicalize().unwrap(),
+        "archive": receiver_archive.canonicalize().unwrap(),
+        "staged_db": staged_receiver_db.canonicalize().unwrap(),
+        "staged_files": receiver_files.canonicalize().unwrap(),
+    }).to_string()).unwrap();
+    assert!(matches!(p2p_sync_core::host::recover_receiver_from_anchor_cancellable(
+        &receiver_direct, &receiver_state, &receiver_destination, &|| false,
+    ), Err(HostError::RejoinIncomplete)));
+    let original_receiver_marker = std::fs::read(&receiver_marker).unwrap();
+    let mut changed_receiver_marker: serde_json::Value =
+        serde_json::from_slice(&original_receiver_marker).unwrap();
+    changed_receiver_marker["old_state"] =
+        serde_json::json!(root.path().join("outside-state"));
+    std::fs::write(&receiver_marker, changed_receiver_marker.to_string()).unwrap();
+    assert!(matches!(p2p_sync_core::host::resume_receiver_rejoin_switch(
+        &receiver_direct, &receiver_state,
+    ), Err(HostError::Configuration)));
+    std::fs::write(&receiver_marker, original_receiver_marker).unwrap();
+    std::fs::rename(&receiver_destination, &receiver_old_destination).unwrap();
+    std::fs::write(receiver_old_destination.join("song.tja"), b"damaged backup").unwrap();
+    let interrupted = p2p_sync_core::host::resume_receiver_rejoin_switch(
+        &receiver_direct, &receiver_state,
+    ).unwrap_err();
+    assert!(!matches!(interrupted, HostError::Configuration));
+    assert!(receiver_marker.is_file());
+    std::fs::write(receiver_old_destination.join("song.tja"), b"local receiver edit").unwrap();
+    std::fs::rename(&active_receiver_state, &receiver_old_state).unwrap();
+    let (saved_destination, saved_state) =
+        p2p_sync_core::host::resume_receiver_rejoin_switch(
+            &receiver_direct, &receiver_state,
+        ).unwrap_or_else(|error| panic!("receiver resume after repair: {error:?}"));
+    assert_eq!(saved_destination, receiver_old_destination);
+    assert_eq!(saved_state, receiver_old_state);
+    assert!(!receiver_marker.exists());
+    assert_eq!(std::fs::read(saved_destination.join("song.tja")).unwrap(), b"local receiver edit");
+    assert!(saved_state.join("sync.db").is_file());
+    assert_eq!(std::fs::read(&receiver_file).unwrap(), b"signed chart");
     assert_eq!(p2p_sync_core::host::recover_receiver_from_anchor_cancellable(
         &receiver_direct, &receiver_state, &receiver_destination, &|| false,
     ).unwrap(), 0);

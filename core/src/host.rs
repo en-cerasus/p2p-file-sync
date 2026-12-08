@@ -173,6 +173,23 @@ struct RejoinSwitch {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+struct ReceiverRejoinSwitch {
+    version: u8,
+    configuration: PathBuf,
+    state_root: PathBuf,
+    destination: PathBuf,
+    old_destination: PathBuf,
+    prepared_destination: PathBuf,
+    state: PathBuf,
+    old_state: PathBuf,
+    prepared_state: PathBuf,
+    archive: PathBuf,
+    staged_db: PathBuf,
+    staged_files: PathBuf,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct CompactionSwitch {
     version: u8,
     configuration: PathBuf,
@@ -2451,7 +2468,7 @@ impl Sender {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum ConfigRole {
     Reader,
@@ -2517,17 +2534,22 @@ struct LocalReceiverLayout {
 /// Serialize receiver work with its own future rejoin switch. Sender sessions
 /// have a separate lock so normal two-way synchronization can continue.
 fn lock_receiver_session(share_root: &Path) -> Result<File, HostError> {
-    fs::create_dir_all(share_root).map_err(HostError::Io)?;
-    let session = OpenOptions::new().read(true).write(true).create(true)
-        .truncate(false).open(share_root.join("receiver-run.lock"))
-        .map_err(HostError::Io)?;
-    session.try_lock().map_err(|_| HostError::RejoinIncomplete)?;
+    let session = lock_receiver_session_raw(share_root)?;
     for marker in ["rejoin-switch.json", "compaction-switch.json",
                    "receiver-rejoin-switch.json"] {
         if share_root.join(marker).try_exists().map_err(HostError::Io)? {
             return Err(HostError::RejoinIncomplete);
         }
     }
+    Ok(session)
+}
+
+fn lock_receiver_session_raw(share_root: &Path) -> Result<File, HostError> {
+    fs::create_dir_all(share_root).map_err(HostError::Io)?;
+    let session = OpenOptions::new().read(true).write(true).create(true)
+        .truncate(false).open(share_root.join("receiver-run.lock"))
+        .map_err(HostError::Io)?;
+    session.try_lock().map_err(|_| HostError::RejoinIncomplete)?;
     Ok(session)
 }
 
@@ -3393,6 +3415,200 @@ fn run_rejoin_switch(plan: &RejoinSwitch, config: &SenderConfig) -> Result<(), H
     Ok(())
 }
 
+fn validate_receiver_rejoin_switch(
+    plan: &ReceiverRejoinSwitch,
+    configuration: &Path,
+    state_root: &Path,
+    share: &str,
+    generation: u64,
+) -> Result<(), HostError> {
+    let destination_name = plan.destination.file_name().and_then(|name| name.to_str())
+        .ok_or(HostError::Configuration)?;
+    let state_name = plan.state.file_name().and_then(|name| name.to_str())
+        .ok_or(HostError::Configuration)?;
+    let old_state_name = plan.old_state.file_name().and_then(|name| name.to_str())
+        .ok_or(HostError::Configuration)?;
+    let id = old_state_name.strip_prefix(&format!("{state_name}.rejoin-old-"))
+        .ok_or(HostError::Configuration)?;
+    let expected_state_name: String = crate::sha256(plan.destination.as_os_str().as_encoded_bytes())
+        .iter().map(|byte| format!("{byte:02x}")).collect();
+    if plan.version != 1 || id.len() != 32 || !id.bytes().all(|byte| byte.is_ascii_hexdigit())
+        || plan.configuration != fs::canonicalize(configuration).map_err(HostError::Io)?
+        || plan.state_root != state_root
+        || plan.state.parent().and_then(Path::parent)
+            != Some(state_root.join(share.to_ascii_lowercase()).as_path())
+        || plan.state.parent().and_then(Path::file_name).and_then(|name| name.to_str())
+            != Some(generation.to_string().as_str())
+        || state_name != expected_state_name
+        || plan.old_destination.file_name().and_then(|name| name.to_str())
+            != Some(format!("{destination_name}.rejoin-old-{id}").as_str())
+        || plan.destination.starts_with(state_root) || state_root.starts_with(&plan.destination)
+        || plan.configuration.starts_with(&plan.destination)
+        || plan.prepared_destination == plan.destination
+        || plan.prepared_destination == plan.old_destination
+        || plan.prepared_state == plan.state || plan.prepared_state == plan.old_state
+        || plan.archive.starts_with(state_root) || plan.archive.starts_with(&plan.destination)
+        || plan.staged_db.starts_with(state_root) || plan.staged_db.starts_with(&plan.destination)
+        || plan.staged_files.starts_with(state_root) || plan.staged_files.starts_with(&plan.destination)
+    {
+        return Err(HostError::Configuration);
+    }
+    for path in [&plan.destination, &plan.old_destination, &plan.prepared_destination,
+                 &plan.state, &plan.old_state, &plan.prepared_state] {
+        if sibling_path(path)? != *path { return Err(HostError::Configuration); }
+        match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Err(HostError::Configuration),
+        }
+    }
+    if plan.destination.parent() != plan.old_destination.parent()
+        || plan.destination.parent() != plan.prepared_destination.parent()
+        || plan.state.parent() != plan.old_state.parent()
+        || plan.state.parent() != plan.prepared_state.parent()
+        || fs::canonicalize(&plan.archive).map_err(HostError::Io)? != plan.archive
+        || fs::canonicalize(&plan.staged_db).map_err(HostError::Io)? != plan.staged_db
+        || fs::canonicalize(&plan.staged_files).map_err(HostError::Io)? != plan.staged_files
+    {
+        return Err(HostError::Configuration);
+    }
+    Ok(())
+}
+
+fn run_receiver_rejoin_switch(
+    plan: &ReceiverRejoinSwitch,
+    config: &Config,
+) -> Result<(), HostError> {
+    let next_destination = plan.prepared_destination.join("source");
+    let old_destination_present = plan.old_destination.try_exists().map_err(HostError::Io)?;
+    let destination_present = plan.destination.try_exists().map_err(HostError::Io)?;
+    let next_destination_present = next_destination.try_exists().map_err(HostError::Io)?;
+    let old_state_present = plan.old_state.try_exists().map_err(HostError::Io)?;
+    let state_present = plan.state.try_exists().map_err(HostError::Io)?;
+    let next_state_present = plan.prepared_state.try_exists().map_err(HostError::Io)?;
+    if (!old_destination_present && !destination_present)
+        || (!old_state_present && !state_present)
+        || (old_destination_present && destination_present && next_destination_present)
+        || (old_state_present && state_present && next_state_present)
+        || (!next_destination_present && !(old_destination_present && destination_present))
+        || (!next_state_present && !(old_state_present && state_present))
+    {
+        return Err(HostError::RejoinIncomplete);
+    }
+    let roster = build_roster(&config.share, config.generation, config.members.clone())?;
+    let anchor = config.recovery_anchor.as_ref().ok_or(HostError::Configuration)?;
+    let owner = hex::<32>(&anchor.peer)?;
+    let directory = plan.configuration.parent().ok_or(HostError::Configuration)?;
+    let anchor_path = fs::canonicalize(directory.join(&anchor.file)).map_err(HostError::Io)?;
+    if anchor_path.starts_with(&plan.state_root)
+        || anchor_path.starts_with(&plan.destination)
+        || config.endpoints()?.first().and_then(|peer| peer.event_peer) != Some(owner)
+    {
+        return Err(HostError::Configuration);
+    }
+    let owner_anchor = read_bounded(&anchor_path, MAX_RECOVERY_ANCHOR_BYTES)?;
+    let seed: [u8; 32] = read_bounded(
+        &directory.join(config.event_key.as_ref().ok_or(HostError::Configuration)?), 32,
+    )?.try_into().map_err(|_| HostError::Configuration)?;
+    let self_peer = PeerSigningKey::from_bytes(&seed).verifying_key().to_bytes();
+    if !roster.is_reader(&self_peer) || self_peer == owner {
+        return Err(HostError::Configuration);
+    }
+    let (old_report, bundle) = rejoin::verify_archive_for_owner(&roster, &plan.archive, owner)
+        .map_err(HostError::RejoinArchive)?;
+    recovery::verify_compaction_hash_states(&roster, &bundle.plan.prefix_hash_states,
+        &owner_anchor, owner, &bundle.plan.frontier).map_err(HostError::Recovery)?;
+    let old_destination = if old_destination_present { &plan.old_destination }
+        else { &plan.destination };
+    crate::source_review::verify_source_matches_full_archive(
+        old_destination, &plan.archive.join("source-all"),
+    ).map_err(HostError::Io)?;
+    let old_state = if old_state_present { &plan.old_state } else { &plan.state };
+    let old_blobs = BlobStore::open_existing(old_state.join("files")).map_err(HostError::Io)?;
+    let (mut old_store, digest) = open_host_store(old_state, &old_blobs, &roster,
+        directory, config.migration.as_ref(),
+        Some((anchor, self_peer, &plan.state_root)))?;
+    check_generation(&plan.state_root.join(config.share.to_ascii_lowercase())
+        .join("active-generation"), config.generation, digest, false)?;
+    let witness = plan.state.parent().and_then(Path::parent)
+        .ok_or(HostError::Configuration)?.join("witness")
+        .join(config.generation.to_string())
+        .join(plan.state.file_name().ok_or(HostError::Configuration)?);
+    old_store.enable_event_witness(witness).map_err(HostError::Store)?;
+    old_store.verify_event_witness().map_err(HostError::Store)?;
+    rejoin::verify_current_database_against_archive(&mut old_store, &old_report)
+        .map_err(HostError::RejoinArchive)?;
+    drop(old_store);
+    let next_state = if next_state_present { &plan.prepared_state }
+        else if old_state_present { &plan.state }
+        else { return Err(HostError::RejoinIncomplete) };
+    let mut staged = Store::open_pruned_verified(
+        &plan.staged_db, &roster, self_peer, &owner_anchor,
+    ).map_err(HostError::Store)?;
+    let mut next = Store::open_pruned_verified(
+        next_state.join("sync.db"), &roster, self_peer, &owner_anchor,
+    ).map_err(HostError::Store)?;
+    staged.refresh().map_err(HostError::Store)?;
+    next.refresh().map_err(HostError::Store)?;
+    recovery::verify_anchor(&roster, &mut next, &owner_anchor, owner)
+        .map_err(HostError::Recovery)?;
+    if staged.authenticated_compaction_plan() != next.authenticated_compaction_plan()
+        || staged.event_order() != next.event_order()
+        || crate::replica::ReplicaSnapshot::capture(staged.replica())
+            != crate::replica::ReplicaSnapshot::capture(next.replica())
+        || !next.pending_files().map_err(|_| HostError::RejoinIncomplete)?.is_empty()
+    {
+        return Err(HostError::RejoinIncomplete);
+    }
+    let cache = BlobStore::open_existing(next_state.join("files")).map_err(HostError::Io)?;
+    for object in next.replica().objects() {
+        let heads: Vec<_> = next.replica().heads(object).collect();
+        if heads.len() != 1 { return Err(HostError::RejoinIncomplete); }
+        if let Some(EntryKind::File(hash)) = heads[0].change.entry().map(|entry| &entry.kind) {
+            let file = cache.open_candidate(*hash).map_err(HostError::Io)?;
+            let length = file.metadata().map_err(HostError::Io)?.len();
+            drop(file);
+            cache.open_verified(Blob { hash: *hash, length }).map_err(HostError::Io)?;
+        }
+    }
+    if next_destination_present {
+        crate::source_review::verify_source_matches_full_archive(
+            &plan.staged_files.join("destination"), &plan.prepared_destination,
+        ).map_err(HostError::Io)?;
+    } else if old_destination_present && destination_present {
+        if !crate::source_review::candidates(&plan.destination, next.replica())
+            .map_err(HostError::Io)?.is_empty() {
+            return Err(HostError::RejoinIncomplete);
+        }
+    } else {
+        return Err(HostError::RejoinIncomplete);
+    }
+    drop(next);
+    drop(staged);
+    if !old_destination_present {
+        fs::rename(&plan.destination, &plan.old_destination).map_err(HostError::Io)?;
+    }
+    if !old_state_present {
+        fs::rename(&plan.state, &plan.old_state).map_err(HostError::Io)?;
+    }
+    if !plan.destination.try_exists().map_err(HostError::Io)? {
+        fs::rename(&next_destination, &plan.destination).map_err(HostError::Io)?;
+    }
+    if !plan.state.try_exists().map_err(HostError::Io)? {
+        fs::rename(&plan.prepared_state, &plan.state).map_err(HostError::Io)?;
+    }
+    if !plan.old_destination.is_dir() || !plan.old_state.is_dir()
+        || !plan.destination.is_dir() || !plan.state.is_dir()
+        || !crate::source_review::candidates(&plan.destination,
+            Store::open_pruned_verified(plan.state.join("sync.db"), &roster, self_peer,
+                &owner_anchor).map_err(HostError::Store)?.replica())
+            .map_err(HostError::Io)?.is_empty()
+    {
+        return Err(HostError::RejoinIncomplete);
+    }
+    Ok(())
+}
+
 fn write_bundle_file(output: &Path, name: &str, bytes: &[u8]) -> Result<(), HostError> {
     let mut temporary = tempfile::NamedTempFile::new_in(output).map_err(HostError::Io)?;
     temporary.write_all(bytes).map_err(HostError::Io)?;
@@ -3978,6 +4194,93 @@ pub fn verify_receiver_rejoin_switch_ready(
         cache.open_verified(Blob { hash: *hash, length }).map_err(HostError::Io)?;
     }
     Ok(hashes.len())
+}
+
+/// Replace a receiver's destination and state only after their signed staged
+/// versions and a full old-state archive have been verified. Both old trees
+/// remain under unique sibling names. A durable marker blocks normal work
+/// until a failed or interrupted switch has been resumed.
+pub fn activate_receiver_rejoin_switch(
+    configuration: &Path,
+    state_root: &Path,
+    destination: &Path,
+    archive: &Path,
+    staged_db: &Path,
+    staged_files: &Path,
+    prepared_destination: &Path,
+    prepared_state: &Path,
+) -> Result<(PathBuf, PathBuf), HostError> {
+    verify_receiver_rejoin_switch_ready(configuration, state_root, destination,
+        archive, staged_db, staged_files, prepared_destination, prepared_state)?;
+    let state_root = fs::canonicalize(state_root).map_err(HostError::Io)?;
+    let layout = local_receiver_layout(configuration, &state_root, destination)?;
+    let sender_session = OpenOptions::new().read(true).write(true).create(true)
+        .truncate(false).open(layout.share_root.join("rejoin-run.lock"))
+        .map_err(HostError::Io)?;
+    sender_session.try_lock().map_err(|_| HostError::RejoinIncomplete)?;
+    let receiver_session = lock_receiver_session(&layout.share_root)?;
+    verify_receiver_rejoin_switch_ready(configuration, &state_root, destination,
+        archive, staged_db, staged_files, prepared_destination, prepared_state)?;
+    let mut nonce = [0_u8; 16];
+    getrandom::fill(&mut nonce)
+        .map_err(|error| HostError::Io(std::io::Error::other(error.to_string())))?;
+    let id: String = nonce.iter().map(|byte| format!("{byte:02x}")).collect();
+    let destination_name = layout.destination.file_name().and_then(|name| name.to_str())
+        .ok_or(HostError::Configuration)?;
+    let state_name = layout.state.file_name().and_then(|name| name.to_str())
+        .ok_or(HostError::Configuration)?;
+    let old_destination = layout.destination.with_file_name(
+        format!("{destination_name}.rejoin-old-{id}"));
+    let old_state = layout.state.with_file_name(format!("{state_name}.rejoin-old-{id}"));
+    if old_destination.try_exists().map_err(HostError::Io)?
+        || old_state.try_exists().map_err(HostError::Io)? {
+        return Err(HostError::Configuration);
+    }
+    let plan = ReceiverRejoinSwitch {
+        version: 1,
+        configuration: fs::canonicalize(configuration).map_err(HostError::Io)?,
+        state_root,
+        destination: layout.destination,
+        old_destination,
+        prepared_destination: fs::canonicalize(prepared_destination).map_err(HostError::Io)?,
+        state: layout.state,
+        old_state,
+        prepared_state: fs::canonicalize(prepared_state).map_err(HostError::Io)?,
+        archive: fs::canonicalize(archive).map_err(HostError::Io)?,
+        staged_db: fs::canonicalize(staged_db).map_err(HostError::Io)?,
+        staged_files: fs::canonicalize(staged_files).map_err(HostError::Io)?,
+    };
+    let marker = layout.share_root.join("receiver-rejoin-switch.json");
+    let bytes = serde_json::to_vec_pretty(&plan).map_err(|_| HostError::Configuration)?;
+    write_bundle_file(&layout.share_root, "receiver-rejoin-switch.json", &bytes)?;
+    drop(receiver_session);
+    drop(sender_session);
+    debug_assert!(marker.is_file());
+    resume_receiver_rejoin_switch(configuration, &plan.state_root)
+}
+
+/// Resume the exact saved receiver switch. Do not remove its marker or old
+/// trees by hand after an error; failed verification leaves them in place.
+pub fn resume_receiver_rejoin_switch(
+    configuration: &Path,
+    state_root: &Path,
+) -> Result<(PathBuf, PathBuf), HostError> {
+    let config: Config = serde_json::from_slice(&read_bounded(configuration, MAX_CONFIG_BYTES)?)
+        .map_err(|_| HostError::Configuration)?;
+    let state_root = fs::canonicalize(state_root).map_err(HostError::Io)?;
+    let share_root = state_root.join(config.share.to_ascii_lowercase());
+    let marker = share_root.join("receiver-rejoin-switch.json");
+    let plan: ReceiverRejoinSwitch = serde_json::from_slice(&read_bounded(&marker, 32 * 1024)?)
+        .map_err(|_| HostError::Configuration)?;
+    validate_receiver_rejoin_switch(&plan, configuration, &state_root,
+        &config.share, config.generation)?;
+    let sender_session = OpenOptions::new().read(true).write(true).create(false)
+        .open(share_root.join("rejoin-run.lock")).map_err(HostError::Io)?;
+    sender_session.try_lock().map_err(|_| HostError::RejoinIncomplete)?;
+    let _receiver_session = lock_receiver_session_raw(&share_root)?;
+    run_receiver_rejoin_switch(&plan, &config)?;
+    fs::remove_file(&marker).map_err(HostError::Io)?;
+    Ok((plan.old_destination, plan.old_state))
 }
 
 fn receiver_rejoin_context(
