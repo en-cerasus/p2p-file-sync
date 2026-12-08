@@ -541,9 +541,9 @@ fn with_manager_bridge<T>(
     })
 }
 
-fn with_client_bridge<T>(
+fn with_client_bridge_timeout<T>(
     signal_url: String, room: String, cancelled: &(dyn Fn() -> bool + Sync),
-    status: &(dyn Fn(&str) + Sync),
+    status: &(dyn Fn(&str) + Sync), timeout: Duration,
     fetch: impl FnOnce(SocketAddr) -> Result<T>,
 ) -> Result<T> {
     let reservation = TcpListener::bind("127.0.0.1:0")?;
@@ -559,7 +559,7 @@ fn with_client_bridge<T>(
                 status(phase);
                 if phase == "ready" { ready.store(true, Ordering::Relaxed); }
             }));
-        let deadline = Instant::now() + Duration::from_secs(2 * 60);
+        let deadline = Instant::now() + timeout;
         let outcome = loop {
             if cancelled() { break Err(anyhow::anyhow!("join delivery cancelled")); }
             if bridge.is_finished() { break Err(anyhow::anyhow!("WebRTC bridge ended before connection")); }
@@ -572,6 +572,14 @@ fn with_client_bridge<T>(
         bridge_result?;
         outcome
     })
+}
+
+fn with_client_bridge<T>(
+    signal_url: String, room: String, cancelled: &(dyn Fn() -> bool + Sync),
+    status: &(dyn Fn(&str) + Sync), fetch: impl FnOnce(SocketAddr) -> Result<T>,
+) -> Result<T> {
+    with_client_bridge_timeout(signal_url, room, cancelled, status,
+        Duration::from_secs(2 * 60), fetch)
 }
 
 /// Run a manager's invitation room through the existing STUN-only bridge.
@@ -989,7 +997,10 @@ pub fn confirm_new_peer_activation_via_rtc(
 ) -> Result<()> {
     let already_confirmed = has_local_activation_receipt(draft, joined, state_root)?;
     let started: StartedJoin = serde_json::from_slice(&fs::read(draft.join("join.json"))?)?;
-    let result = with_client_bridge(started.signal_url, started.room, cancelled, status,
+    let timeout = if already_confirmed { Duration::from_secs(30) }
+        else { Duration::from_secs(2 * 60) };
+    let result = with_client_bridge_timeout(started.signal_url, started.room, cancelled, status,
+        timeout,
         |address| confirm_new_peer_activation_once(draft, joined, state_root, address));
     if result.is_err() && already_confirmed && !cancelled() {
         return Ok(());

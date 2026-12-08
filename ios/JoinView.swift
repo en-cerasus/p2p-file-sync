@@ -14,6 +14,7 @@ struct JoinView: View {
     @AppStorage("pendingJoinDraftPath") private var pendingDraftPath = ""
     @AppStorage("pendingJoinPackagePath") private var pendingPackagePath = ""
     @AppStorage("pendingJoinSharePath") private var pendingSharePath = ""
+    @AppStorage("pendingJoinConfirmed") private var pendingJoinConfirmed = false
     @AppStorage("pendingExistingPreviousPath") private var pendingExistingPreviousPath = ""
     @AppStorage("pendingExistingStagedPath") private var pendingExistingStagedPath = ""
     @AppStorage("pendingExistingPackagePath") private var pendingExistingPackagePath = ""
@@ -47,6 +48,14 @@ struct JoinView: View {
         let folder = URL(fileURLWithPath: writerConfigPath, isDirectory: true)
         return FileManager.default.fileExists(atPath: folder.appendingPathComponent("authority-key.bin").path)
             ? folder : nil
+    }
+
+    private var pendingJoinIsCurrent: Bool {
+        !pendingSharePath.isEmpty && directConfigPath == pendingSharePath
+    }
+
+    private var pendingJoinNeedsAttention: Bool {
+        !pendingDraftPath.isEmpty && (!pendingJoinConfirmed || pendingJoinIsCurrent)
     }
 
     private var joinedConfigFolder: URL? {
@@ -89,14 +98,17 @@ struct JoinView: View {
                     .autocorrectionDisabled()
                 TextField("端末の表示名", text: $deviceName)
                 Button("参加を開始") { Task { await join(resume: false) } }
-                    .disabled(joining || keyText.isEmpty || deviceName.isEmpty || !pendingDraftPath.isEmpty)
-                if !pendingDraftPath.isEmpty {
-                    Button("前回の参加を再開") { Task { await join(resume: true) } }
+                    .disabled(joining || keyText.isEmpty || deviceName.isEmpty || pendingJoinNeedsAttention)
+                if pendingJoinNeedsAttention {
+                    Button(pendingJoinConfirmed && pendingJoinIsCurrent ? "参加確認を再送" : "前回の参加を再開") {
+                        Task { await join(resume: true) }
+                    }
                         .disabled(joining)
                     Button("前回の試行を保留して新しく始める") {
                         pendingDraftPath = ""
                         pendingPackagePath = ""
                         pendingSharePath = ""
+                        pendingJoinConfirmed = false
                         status = "前回の試行は私有領域に残しています。新しいキーを入力できます。"
                     }
                     .disabled(joining)
@@ -150,6 +162,7 @@ struct JoinView: View {
 
     private func join(resume: Bool) async {
         guard !joining else { return }
+        if resume && pendingJoinConfirmed && !pendingJoinIsCurrent { return }
         joining = true
         status = "参加の準備をしています…"
         route = ""
@@ -189,6 +202,7 @@ struct JoinView: View {
                 pendingDraftPath = draft.path
                 pendingPackagePath = package.path
                 pendingSharePath = share.path
+                pendingJoinConfirmed = false
             }
             if stop.isCancelled() { throw JoinError.cancelled }
             if !FileManager.default.fileExists(atPath: package.appendingPathComponent("package.json").path) {
@@ -221,10 +235,8 @@ struct JoinView: View {
                 writerBookmark = Data()
                 writerConfigPath = share.path
             }
-            pendingDraftPath = ""
-            pendingPackagePath = ""
-            pendingSharePath = ""
-            status = "管理端末の有効化を確認しました（\(joined.role == "Writer" ? "読み書き可能" : "読み取り専用")）。同期できます。"
+            pendingJoinConfirmed = true
+            status = "管理端末の有効化を確認しました（\(joined.role == "Writer" ? "読み書き可能" : "読み取り専用")）。同期できます。必要なら参加確認を再送できます。"
         } catch {
             status = stop.isCancelled() ? "参加を中断しました。前回の参加を再開できます。" :
                 "参加できませんでした。キーの期限、管理端末の受付、通信状態を確認してください。前回の参加は再開できます。"

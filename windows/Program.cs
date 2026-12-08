@@ -116,6 +116,7 @@ internal sealed class SyncWindow : Window
     private string? pendingJoinDraft;
     private string? pendingJoinPackage;
     private string? pendingJoinShare;
+    private bool pendingJoinConfirmed;
     private string? pendingNoticeConfig;
     private string[] pendingNoticePeers = [];
     private string? pendingNewNoticePrevious;
@@ -878,6 +879,8 @@ internal sealed class SyncWindow : Window
     private async Task JoinWithKey(bool resume)
     {
         if (joining || syncing || writerServing) return;
+        if (resume && pendingJoinConfirmed && configuration is not null && pendingJoinShare is not null
+            && configuration != Path.Combine(pendingJoinShare, "direct.json")) return;
         var details = resume ? null : AskJoinDetails();
         if (!resume && details is null) return;
         if (resume && (pendingJoinDraft is null || pendingJoinPackage is null || pendingJoinShare is null)) return;
@@ -918,6 +921,7 @@ internal sealed class SyncWindow : Window
                 pendingJoinDraft = draft;
                 pendingJoinPackage = package;
                 pendingJoinShare = share;
+                pendingJoinConfirmed = false;
                 SavePreferences();
             }
             var token = joinCancellation.Token;
@@ -975,9 +979,9 @@ internal sealed class SyncWindow : Window
                 writerSource = null;
                 writerSourceLabel.Text = "共有元フォルダーを選択してください";
             }
-            pendingJoinDraft = pendingJoinPackage = pendingJoinShare = null;
+            pendingJoinConfirmed = true;
             SavePreferences();
-            joinStatus.Text = $"管理端末の有効化を確認しました（{(joined.Role == "Writer" ? "読み書き可能" : "読み取り専用")}）。同期できます。";
+            joinStatus.Text = $"管理端末の有効化を確認しました（{(joined.Role == "Writer" ? "読み書き可能" : "読み取り専用")}）。同期できます。通知の受領確認が必要なら再送できます。";
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or
             DllNotFoundException or EntryPointNotFoundException or JsonException)
@@ -1099,7 +1103,8 @@ internal sealed class SyncWindow : Window
         string? PendingNoticeConfig = null, string[]? PendingNoticePeers = null,
         string? PendingManagerConfig = null, string? PendingManagerState = null,
         string? PendingManagerRoom = null, string[]? PendingManagerPeers = null,
-        string? PendingNewNoticePrevious = null, string? PendingNewNoticeRoom = null);
+        string? PendingNewNoticePrevious = null, string? PendingNewNoticeRoom = null,
+        bool PendingJoinConfirmed = false);
 
     private static string PreferencesPath => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "P2PSync", "preferences.json");
@@ -1125,6 +1130,7 @@ internal sealed class SyncWindow : Window
             pendingJoinDraft = Directory.Exists(preferences.PendingJoinDraft) ? preferences.PendingJoinDraft : null;
             pendingJoinPackage = preferences.PendingJoinPackage;
             pendingJoinShare = preferences.PendingJoinShare;
+            pendingJoinConfirmed = preferences.PendingJoinConfirmed;
             pendingNoticeConfig = File.Exists(preferences.PendingNoticeConfig) ? preferences.PendingNoticeConfig : null;
             pendingNoticePeers = preferences.PendingNoticePeers ?? [];
             pendingNewNoticePrevious = File.Exists(preferences.PendingNewNoticePrevious)
@@ -1160,7 +1166,7 @@ internal sealed class SyncWindow : Window
                 pendingJoinDraft, pendingJoinPackage, pendingJoinShare,
                 pendingNoticeConfig, pendingNoticePeers,
                 pendingManagerConfig, pendingManagerState, pendingManagerRoom, pendingManagerPeers,
-                pendingNewNoticePrevious, pendingNewNoticeRoom);
+                pendingNewNoticePrevious, pendingNewNoticeRoom, pendingJoinConfirmed);
             using (var file = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
                 JsonSerializer.Serialize(file, preferences);
@@ -1204,7 +1210,11 @@ internal sealed class SyncWindow : Window
             && pendingManagerState is not null && pendingManagerRoom is not null;
         enterJoinButton.IsEnabled = !busy && !writerServing;
         resumeJoinButton.IsEnabled = !busy && !writerServing && pendingJoinDraft is not null
-            && pendingJoinPackage is not null && pendingJoinShare is not null;
+            && pendingJoinPackage is not null && pendingJoinShare is not null
+            && (!pendingJoinConfirmed || configuration == Path.Combine(pendingJoinShare, "direct.json"));
+        resumeJoinButton.Content = pendingJoinShare is not null && configuration is not null
+            && configuration == Path.Combine(pendingJoinShare, "direct.json")
+            ? "参加確認を再送" : "前回の参加を再開";
         resumeNoticeButton.IsEnabled = !busy && !writerServing && pendingNoticeConfig is not null
             && (pendingNoticePeers.Length > 0 || pendingNewNoticeRoom is not null) && writerState is not null;
         loadPeersButton.IsEnabled = !busy && (writerConfiguration is not null || configuration is not null);
