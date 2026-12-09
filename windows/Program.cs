@@ -101,6 +101,7 @@ internal sealed class SyncWindow : Window
     private readonly Button resolveConflictButton = new() { Content = "選択した版を採用", Margin = new Thickness(0, 8, 0, 0) };
     private readonly Button startServerButton = new() { Content = "配信を開始", Margin = new Thickness(0, 12, 0, 0) };
     private readonly Button stopServerButton = new() { Content = "配信を停止", Margin = new Thickness(0, 8, 0, 0) };
+    private readonly CheckBox autoServe = new() { Content = "次回起動時に配信を開始", Margin = new Thickness(0, 8, 0, 0) };
     private readonly TextBlock serverStatus = new() { Text = "配信停止中", TextWrapping = TextWrapping.Wrap };
     private readonly TextBlock serverRtcRouteStatus = new() { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 4, 0, 0) };
     private readonly TextBlock writerStatus = new() { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 8, 0, 0) };
@@ -243,6 +244,7 @@ internal sealed class SyncWindow : Window
         writerPanel.Children.Add(cancelCatchUpButton);
         writerPanel.Children.Add(startServerButton);
         writerPanel.Children.Add(stopServerButton);
+        writerPanel.Children.Add(autoServe);
         writerPanel.Children.Add(serverStatus);
         writerPanel.Children.Add(serverRtcRouteStatus);
         writerPanel.Children.Add(writerStatus);
@@ -345,6 +347,8 @@ internal sealed class SyncWindow : Window
             var picker = new OpenFileDialog { Filter = "配信設定 (*.json)|*.json", CheckFileExists = true };
             if (picker.ShowDialog(this) == true)
             {
+                if (!string.Equals(writerConfiguration, picker.FileName, StringComparison.OrdinalIgnoreCase))
+                    autoServe.IsChecked = false;
                 writerConfiguration = picker.FileName;
                 writerConfigLabel.Text = writerConfiguration;
                 writerHistoryList.ItemsSource = null;
@@ -452,6 +456,8 @@ internal sealed class SyncWindow : Window
         resolveConflictButton.Click += async (_, _) => await ResolveWriterConflict();
         startServerButton.Click += async (_, _) => await StartServer();
         stopServerButton.Click += (_, _) => StopServer();
+        autoServe.Checked += (_, _) => SavePreferences();
+        autoServe.Unchecked += (_, _) => SavePreferences();
         syncButton.Click += async (_, _) => await RunSync();
         recoverReceiverButton.Click += async (_, _) => await RunSync(recovery: true);
         previewReceiverRejoinButton.Click += async (_, _) => await ReviewReceiverRejoin(ReceiverRejoinAction.Preview);
@@ -493,6 +499,10 @@ internal sealed class SyncWindow : Window
         Loaded += async (_, _) =>
         {
             UpdateControls();
+            if (autoServe.IsChecked == true && writerConfiguration is not null && writerState is not null)
+            {
+                _ = StartServer();
+            }
             if (autoSync.IsChecked == true)
             {
                 await RunSync();
@@ -566,6 +576,7 @@ internal sealed class SyncWindow : Window
             var state = Path.Combine(privateRoot, "State");
             Directory.CreateDirectory(state);
             writerConfiguration = created.ServerConfiguration;
+            autoServe.IsChecked = false;
             writerState = state;
             writerSource = null;
             writerConfigLabel.Text = writerConfiguration;
@@ -1172,6 +1183,7 @@ internal sealed class SyncWindow : Window
             if (joined.Role == "Writer")
             {
                 writerConfiguration = joined.ServerConfiguration;
+                autoServe.IsChecked = false;
                 writerConfigLabel.Text = writerConfiguration;
                 writerState = state;
                 writerStateLabel.Text = writerState;
@@ -1385,7 +1397,8 @@ internal sealed class SyncWindow : Window
         string? PendingRevocationPeer = null, string[]? PendingRevocationPeers = null,
         string? ReceiverRejoinArchive = null,
         string? ReceiverRejoinPreparedDestination = null,
-        string? ReceiverRejoinPreparedState = null);
+        string? ReceiverRejoinPreparedState = null,
+        bool AutomaticServe = false);
 
     private static string PreferencesPath => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "P2PSync", "preferences.json");
@@ -1451,6 +1464,7 @@ internal sealed class SyncWindow : Window
             writerStateLabel.Text = writerState ?? "書き込みピアの状態フォルダーを選択してください";
             writerSourceLabel.Text = writerSource ?? "共有元フォルダーを選択してください";
             autoSync.IsChecked = preferences.AutomaticSync;
+            autoServe.IsChecked = preferences.AutomaticServe;
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)
         {
@@ -1473,7 +1487,8 @@ internal sealed class SyncWindow : Window
                 pendingExistingPrevious, pendingExistingPackage, pendingExistingStaged,
                 pendingRevocationConfig, pendingRevocationState, pendingRevocationPeer,
                 pendingRevocationPeers, receiverRejoinArchive,
-                receiverRejoinPreparedDestination, receiverRejoinPreparedState);
+                receiverRejoinPreparedDestination, receiverRejoinPreparedState,
+                autoServe.IsChecked == true);
             using (var file = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
                 JsonSerializer.Serialize(file, preferences);
@@ -1577,6 +1592,7 @@ internal sealed class SyncWindow : Window
             && writerState is not null;
         cancelCatchUpButton.IsEnabled = catchUpCancellation?.IsCancellationRequested == false;
         startServerButton.IsEnabled = !busy && !writerServing && writerConfiguration is not null && writerState is not null;
+        autoServe.IsEnabled = writerConfiguration is not null && writerState is not null;
         stopServerButton.IsEnabled = writerServing && serverCancellation?.IsCancellationRequested == false;
         trayStartServer.Enabled = startServerButton.IsEnabled;
         trayStopServer.Enabled = stopServerButton.IsEnabled;
