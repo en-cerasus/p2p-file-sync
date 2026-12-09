@@ -388,6 +388,8 @@ internal sealed class SyncWindow : Window
             var picker = new OpenFolderDialog { Title = "書き込みピアの状態フォルダー" };
             if (picker.ShowDialog(this) == true)
             {
+                if (!string.Equals(writerState, picker.FolderName, StringComparison.OrdinalIgnoreCase))
+                    autoServe.IsChecked = false;
                 writerState = picker.FolderName;
                 writerStateLabel.Text = writerState;
                 writerHistoryList.ItemsSource = null;
@@ -1464,7 +1466,8 @@ internal sealed class SyncWindow : Window
             writerStateLabel.Text = writerState ?? "書き込みピアの状態フォルダーを選択してください";
             writerSourceLabel.Text = writerSource ?? "共有元フォルダーを選択してください";
             autoSync.IsChecked = preferences.AutomaticSync;
-            autoServe.IsChecked = preferences.AutomaticServe;
+            autoServe.IsChecked = preferences.AutomaticServe
+                && writerConfiguration is not null && writerState is not null;
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)
         {
