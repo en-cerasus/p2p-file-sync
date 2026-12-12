@@ -20,7 +20,7 @@ WindowsとiOSでは同じ候補から移動後の実ファイルを選び、元�
 
 RustのMSVCツールチェーン、Visual StudioのC++ビルドツールとWindows SDK、.NET 10 SDKが必要です。
 
-GitHub Actionsの「Test and build Windows client」はWindows/コアのmain更新時と手動起動時にRust試験と自己完結型 `win-x64` 発行を行い、`P2PSync-Windows` 成果物へGUI EXE、Rust DLL、手動設定用CLIを保存します。3タブ画面を含むCI #30は成功し、成果物のZIP検査とWindows上での起動確認を行いました。インストーラーとコード署名は未実装です。
+GitHub Actionsの「Test and build Windows client」はWindows/コアのmain更新時と手動起動時にRust試験と自己完結型 `win-x64` 発行を行い、`P2PSync-Windows` 成果物へGUI EXE、Rust DLL、手動設定用CLIを保存します。ファイル単位の転送進捗を含むCI #33は成功しました。以前の配布成果物のZIP検査とWindows上での起動確認も行いました。インストーラーとコード署名は未実装です。
 
 ```powershell
 cargo test --locked --workspace
@@ -43,7 +43,7 @@ rustup target add aarch64-apple-ios
 bash ios/build-ipa.sh
 ```
 
-GitHub Actionsの「Build unsigned iOS IPA」も手動で実行できます。後署名、iPhone 11へのインストール、起動は別の確認手順です。
+GitHub Actionsの「Build unsigned iOS IPA」も手動で実行できます。ファイル単位の転送進捗を含むCI #179はIPAのビルド・ZIP検査・成果物アップロードとmacOS上のRust試験が成功しました。後署名、iPhone 11へのインストール、起動は別の確認手順です。
 
 iOSの共有画面にも共有作成、参加キーの発行・入力と世代更新の操作を実装しています。共有元はアプリ内の `Documents/P2PShared`、受信先は `Documents/P2PSync` です。アプリの前面では自動同期を試し、バックグラウンドでの実行時刻はiOSが決めます。新しい参加・復旧画面のiPhone 11実機確認は残っています。
 
