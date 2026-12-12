@@ -15,7 +15,12 @@ using Microsoft.Win32;
 internal static class Program
 {
     [STAThread]
-    private static void Main() => new Application().Run(new SyncWindow());
+    private static int Main(string[] args)
+    {
+        if (args.Length > 0 && args[0] == "--apply-update")
+            return WindowsUpdater.ApplyFromArguments(args);
+        return new Application().Run(new SyncWindow());
+    }
 }
 
 internal sealed class SyncWindow : Window
@@ -26,6 +31,9 @@ internal sealed class SyncWindow : Window
     private readonly TextBlock result = new() { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 16, 0, 0) };
     private readonly TextBlock transferProgressText = new() { Visibility = Visibility.Collapsed, Margin = new Thickness(0, 8, 0, 0) };
     private readonly ProgressBar transferProgressBar = new() { Visibility = Visibility.Collapsed, Minimum = 0, Maximum = 100, Height = 12, Margin = new Thickness(0, 4, 0, 0) };
+    private readonly Button checkUpdateButton = new() { Content = "更新を確認", Margin = new Thickness(0, 8, 0, 0) };
+    private readonly Button applyUpdateButton = new() { Content = "更新して再起動", Margin = new Thickness(0, 8, 0, 0), Visibility = Visibility.Collapsed };
+    private readonly TextBlock updateStatus = new() { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 4, 0, 0) };
     private readonly TabControl navigationTabs = new();
     private readonly TabItem writerTab = new() { Header = "共有元・履歴" };
     private readonly TextBlock rtcRouteStatus = new() { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 4, 0, 0) };
@@ -151,6 +159,8 @@ internal sealed class SyncWindow : Window
     private string? pendingExistingPackage;
     private string? pendingExistingStaged;
     private bool closing;
+    private bool checkingUpdate;
+    private PreparedUpdate? preparedUpdate;
     private string? configuration;
     private string? destination;
     private string? receiverRejoinArchive;
@@ -222,6 +232,10 @@ internal sealed class SyncWindow : Window
         panel.Children.Add(conflicts);
         history.Content = historyList;
         panel.Children.Add(history);
+        panel.Children.Add(new TextBlock { Text = "アプリの更新", FontSize = 18, Margin = new Thickness(0, 20, 0, 0) });
+        panel.Children.Add(checkUpdateButton);
+        panel.Children.Add(applyUpdateButton);
+        panel.Children.Add(updateStatus);
         sharePanel.Children.Add(new TextBlock { Text = "共有・端末", FontSize = 24, FontWeight = FontWeights.SemiBold });
         sharePanel.Children.Add(createShareButton);
         sharePanel.Children.Add(issueJoinButton);
@@ -465,6 +479,8 @@ internal sealed class SyncWindow : Window
         autoServe.Checked += (_, _) => SavePreferences();
         autoServe.Unchecked += (_, _) => SavePreferences();
         syncButton.Click += async (_, _) => await RunSync();
+        checkUpdateButton.Click += async (_, _) => await CheckForUpdates();
+        applyUpdateButton.Click += (_, _) => ApplyPreparedUpdate();
         recoverReceiverButton.Click += async (_, _) => await RunSync(recovery: true);
         previewReceiverRejoinButton.Click += async (_, _) => await ReviewReceiverRejoin(ReceiverRejoinAction.Preview);
         archiveReceiverRejoinButton.Click += async (_, _) => await ReviewReceiverRejoin(ReceiverRejoinAction.Archive);
@@ -505,6 +521,7 @@ internal sealed class SyncWindow : Window
         Loaded += async (_, _) =>
         {
             UpdateControls();
+            _ = CheckForUpdates();
             if (autoServe.IsChecked == true && writerConfiguration is not null && writerState is not null)
             {
                 _ = StartServer();
@@ -514,6 +531,58 @@ internal sealed class SyncWindow : Window
                 await RunSync();
             }
         };
+    }
+
+    private async Task CheckForUpdates()
+    {
+        if (checkingUpdate || closing)
+            return;
+        if (!WindowsUpdater.IsReleaseBuild)
+        {
+            checkUpdateButton.IsEnabled = false;
+            updateStatus.Text = "配布版で自動更新を利用できます。";
+            return;
+        }
+        checkingUpdate = true;
+        checkUpdateButton.IsEnabled = false;
+        updateStatus.Text = "更新を確認しています…";
+        try
+        {
+            var candidate = await Task.Run(WindowsUpdater.CheckAndStageAsync);
+            if (closing) return;
+            preparedUpdate = candidate;
+            applyUpdateButton.Visibility = candidate is null ? Visibility.Collapsed : Visibility.Visible;
+            updateStatus.Text = candidate is null ? "公開済みの更新はありません。" :
+                $"v{candidate.Version.ToString(3)} を検証済みです。再起動して適用できます。";
+        }
+        catch (Exception error)
+        {
+            if (!closing) updateStatus.Text = "更新を確認できませんでした: " + error.Message;
+        }
+        finally
+        {
+            checkingUpdate = false;
+            if (!closing) checkUpdateButton.IsEnabled = true;
+        }
+    }
+
+    private void ApplyPreparedUpdate()
+    {
+        if (preparedUpdate is null || checkingUpdate)
+            return;
+        if (MessageBox.Show(this,
+                "更新のため同期・配信を中断し、アプリを再起動します。続けますか？",
+                "P2P Sync 更新", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes)
+            return;
+        try
+        {
+            WindowsUpdater.StartApply(preparedUpdate);
+            Close();
+        }
+        catch (Exception error)
+        {
+            updateStatus.Text = "更新を開始できませんでした: " + error.Message;
+        }
     }
 
     private void ShowWindow()

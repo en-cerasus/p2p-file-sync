@@ -6,6 +6,7 @@
     <UseWPF>true</UseWPF>
     <UseWindowsForms>true</UseWindowsForms>
     <Nullable>enable</Nullable>
+    <Version>0.1.0</Version>
   </PropertyGroup>
   <ItemGroup>
     <None Include="../target/release/p2p_sync_core.dll"
@@ -13,5 +14,8 @@
           CopyToOutputDirectory="Always"
           CopyToPublishDirectory="Always"
           ExcludeFromSingleFile="true" />
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="P2PSync.release" CopyToOutputDirectory="Never" CopyToPublishDirectory="Always" />
   </ItemGroup>
 </Project>

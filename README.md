@@ -20,7 +20,11 @@ WindowsとiOSでは同じ候補から移動後の実ファイルを選び、元�
 
 RustのMSVCツールチェーン、Visual StudioのC++ビルドツールとWindows SDK、.NET 10 SDKが必要です。
 
-GitHub Actionsの「Test and build Windows client」はWindows/コアのmain更新時と手動起動時にRust試験と自己完結型 `win-x64` 発行を行い、`P2PSync-Windows` 成果物へGUI EXE、Rust DLL、手動設定用CLIを保存します。ファイル単位の転送進捗を含むCI #33は成功しました。以前の配布成果物のZIP検査とWindows上での起動確認も行いました。インストーラーとコード署名は未実装です。
+GitHub Actionsの「Test and build Windows client」はWindows/コアのmain更新時と手動起動時にRust試験と自己完結型 `win-x64` 発行を行い、`P2PSync-Windows` 成果物へ配布用 `P2PSync-Windows.zip` を保存します。ZIPにはGUI EXE、Rust DLL、CLI、WPFのネイティブDLLと版数ファイルが入ります。ファイル単位の転送進捗を含むCI #33は成功しました。以前の配布成果物のZIP検査とWindows上での起動確認も行いました。インストーラーとコード署名は未実装です。
+
+配布版Windowsアプリは起動時にこのリポジトリの最新の正式GitHub Releaseを確認します。新しい `vX.Y.Z` の `P2PSync-Windows.zip` があれば、GitHubが返すSHA-256、サイズ、ZIP内のファイル名と版数を検証してから「更新して再起動」を表示します。選択すると同期・配信を中断してアプリを閉じ、配布フォルダー内のプログラムを交換します。旧プログラムは `%LOCALAPPDATA%/P2PSync/Updates` に退避し、交換で失敗した場合は復元を試みます。共有設定・同期状態・共有ファイルは更新対象に含めません。GitHubへ接続できないときも通常の同期は使えます。以前の配布物には更新機能がないため、最初の更新対応版だけは手動で入れ替える必要があります。
+
+正式版を公開するときは、`windows/P2PSync.csproj` と `windows/P2PSync.release` を同じ3桁版数に更新し、CIが生成した内側の `P2PSync-Windows.zip` を、対応する `vX.Y.Z` のGitHub Releaseへ同じ名前で添付します。下書き・プレリリースと版数が合わないZIPは自動更新の対象外です。現時点では公開済みの更新用Releaseがないため、実際のダウンロードから入れ替えまでの実機試験は未完了です。
 
 ```powershell
 cargo test --locked --workspace
