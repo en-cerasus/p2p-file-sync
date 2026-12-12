@@ -142,7 +142,7 @@ internal static class WindowsUpdater
                 var valid = true;
                 foreach (var entry in archive.Entries)
                 {
-                    if (!AllowedPackageName(entry.FullName) || !names.Add(entry.FullName))
+                    if (names.Count >= 64 || !AllowedPackageName(entry.FullName) || !names.Add(entry.FullName))
                     {
                         valid = false;
                         break;
@@ -178,9 +178,10 @@ internal static class WindowsUpdater
         long total = 0;
         foreach (var entry in archive.Entries)
         {
-            if (!AllowedPackageName(entry.FullName) ||
+            if (seen.Count >= 64 || !AllowedPackageName(entry.FullName) ||
                 !seen.Add(entry.FullName) || entry.Length <= 0 ||
-                entry.Length > MaximumExtractedBytes - total)
+                entry.Length > MaximumExtractedBytes - total ||
+                (entry.FullName == "P2PSync.release" && entry.Length > 32))
                 throw new InvalidDataException("更新ZIPの内容が不正です。");
             total += entry.Length;
             entry.ExtractToFile(Path.Combine(payload, entry.FullName));
@@ -236,12 +237,26 @@ internal static class WindowsUpdater
                     throw new TimeoutException("元のアプリが終了しませんでした。");
             }
             catch (ArgumentException) { /* The old app has already exited. */ }
+            ReplaceInstalledFiles(stage, install, launch: true);
+            return 0;
+        }
+        catch (Exception error)
+        {
+            MessageBox.Show("自動更新に失敗しました。元の配布フォルダーと更新の退避データを確認してください。\n" +
+                error.Message, "P2P Sync 更新", MessageBoxButton.OK, MessageBoxImage.Error);
+            return 1;
+        }
+    }
 
+    internal static void ReplaceInstalledFiles(string stage, string install, bool launch,
+        Action<string>? afterReplace = null)
+    {
             var files = Directory.EnumerateFiles(Path.Combine(stage, "payload"))
                 .Select(Path.GetFileName).OfType<string>()
                 .OrderBy(name => name == "P2PSync.release" ? 2 : name == "P2PSync.exe" ? 1 : 0)
                 .ThenBy(name => name, StringComparer.Ordinal).ToArray();
-            if (!RequiredFiles.All(files.Contains) || files.Any(name => !AllowedPackageName(name)))
+            if (files.Length > 64 || !RequiredFiles.All(files.Contains) ||
+                files.Any(name => !AllowedPackageName(name)))
                 throw new InvalidDataException("更新ファイルの内容が不正です。");
             var backup = Path.Combine(stage, "backup");
             Directory.CreateDirectory(backup);
@@ -266,12 +281,14 @@ internal static class WindowsUpdater
                 {
                     ReplaceFile(Path.Combine(stage, "payload", name), Path.Combine(install, name));
                     replaced.Add(name);
+                    afterReplace?.Invoke(name);
                 }
-                Process.Start(new ProcessStartInfo(Path.Combine(install, "P2PSync.exe"))
-                {
-                    UseShellExecute = true,
-                    WorkingDirectory = install,
-                });
+                if (launch)
+                    Process.Start(new ProcessStartInfo(Path.Combine(install, "P2PSync.exe"))
+                    {
+                        UseShellExecute = true,
+                        WorkingDirectory = install,
+                    });
             }
             catch (Exception updateError)
             {
@@ -289,21 +306,14 @@ internal static class WindowsUpdater
                 }
                 if (rollbackError is not null)
                     throw new AggregateException("更新と復元の両方に失敗しました。", updateError, rollbackError);
-                Process.Start(new ProcessStartInfo(Path.Combine(install, "P2PSync.exe"))
-                {
-                    UseShellExecute = true,
-                    WorkingDirectory = install,
-                });
+                if (launch)
+                    Process.Start(new ProcessStartInfo(Path.Combine(install, "P2PSync.exe"))
+                    {
+                        UseShellExecute = true,
+                        WorkingDirectory = install,
+                    });
                 throw new IOException("元の配布ファイルを復元しました。", updateError);
             }
-            return 0;
-        }
-        catch (Exception error)
-        {
-            MessageBox.Show("自動更新に失敗しました。元の配布フォルダーと更新の退避データを確認してください。\n" +
-                error.Message, "P2P Sync 更新", MessageBoxButton.OK, MessageBoxImage.Error);
-            return 1;
-        }
     }
 
     private static void ReplaceFile(string source, string destination)
