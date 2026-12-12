@@ -91,6 +91,8 @@ struct JoinView: View {
                     if !pendingManagerRoom.isEmpty {
                         Button("参加受付を再開") { Task { await resumeManagerJoin() } }
                             .disabled(joining)
+                        Button("未使用の参加キーを破棄") { Task { await abandonUnpreparedJoin() } }
+                            .disabled(joining || !pendingManagerPeers.isEmpty)
                     }
                     if !pendingNewNoticeRoom.isEmpty || !pendingExistingNoticePeers.isEmpty {
                         Button("端末への切り替え通知を再開") { Task { await resumeManagerNotices() } }
@@ -321,6 +323,27 @@ struct JoinView: View {
         } catch {
             status = stop.isCancelled() ? "受付を中断しました。後で再開できます。" :
                 "参加受付を再開できませんでした。配信を停止し、各端末の準備状態を確認してください。"
+        }
+    }
+
+    private func abandonUnpreparedJoin() async {
+        guard !joining, !pendingManagerConfigPath.isEmpty,
+              !pendingManagerRoom.isEmpty, pendingManagerPeers.isEmpty else { return }
+        joining = true
+        defer { joining = false }
+        do {
+            let config = URL(fileURLWithPath: pendingManagerConfigPath)
+            let room = pendingManagerRoom
+            try await Task.detached(priority: .utility) {
+                try SyncCore.abandonUnpreparedJoin(configuration: config, room: room)
+            }.value
+            pendingManagerConfigPath = ""
+            pendingManagerStatePath = ""
+            pendingManagerRoom = ""
+            issuedKey = ""
+            status = "未使用の参加キーを無効化しました。新しいキーを発行できます。"
+        } catch {
+            status = "参加準備が始まっているため、キーを破棄できません。参加受付を再開してください。"
         }
     }
 

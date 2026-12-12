@@ -62,6 +62,26 @@ pub unsafe extern "C" fn p2p_sync_join_issue_v1(
     }
 }
 
+/// Invalidate a join key only if no device has begun registration. Existing
+/// and staged joins are rejected so their recovery state remains intact.
+/// # Safety
+/// Inputs are borrowed UTF-8 for this call.
+#[no_mangle]
+pub unsafe extern "C" fn p2p_sync_join_abandon_unprepared_v1(
+    configuration: *const u8, configuration_len: usize,
+    room: *const u8, room_len: usize,
+) -> i32 {
+    let (Some(configuration), Some(room)) =
+        (path(configuration, configuration_len), input(room, room_len, 32))
+        else { return INVALID_ARGUMENT };
+    match catch_unwind(AssertUnwindSafe(||
+        provision::abandon_unprepared_invitation(configuration, room))) {
+        Ok(Ok(())) => OK,
+        Ok(Err(_)) => 4,
+        Err(_) => 6,
+    }
+}
+
 /// Make a fresh, private join draft on this device from a pasted key.
 /// # Safety
 /// Inputs are borrowed UTF-8; callback must not unwind or retain JSON.
@@ -458,5 +478,10 @@ mod tests {
             Some(capture), context) }, 4);
         assert_eq!(unsafe { p2p_sync_join_issue_v1(config.as_ptr(), config.len(),
             9, 600, Some(capture), context) }, INVALID_ARGUMENT);
+        let room = invitation["room"].as_str().unwrap().as_bytes();
+        assert_eq!(unsafe { p2p_sync_join_abandon_unprepared_v1(config.as_ptr(), config.len(),
+            room.as_ptr(), room.len()) }, OK);
+        assert!(provision::prepare_registration(&manager.server_configuration,
+            &std::fs::read(draft.join("join-request.bin")).unwrap()).is_err());
     }
 }

@@ -1785,6 +1785,39 @@ pub fn issue_invitation(configuration: &Path, role: Role, ttl_secs: u64, signal_
     Ok(IssuedInvitation { key, room, expires_at, role })
 }
 
+/// Invalidate an invitation that has not prepared any device. Preserve the
+/// record for audit, but remove it from the path accepted by registration.
+/// An in-progress or staged join must be resumed instead.
+pub fn abandon_unprepared_invitation(configuration: &Path, room: &str) -> Result<()> {
+    if configuration.file_name().is_none_or(|name| name != "server.json")
+        || room.len() != 32 || !room.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        bail!("invalid invitation location");
+    }
+    let root = configuration.parent().context("server configuration has no parent")?;
+    let directory = root.join("invitations");
+    let lock = OpenOptions::new().read(true).write(true).create(true)
+        .truncate(false).open(directory.join(".registration.lock"))?;
+    lock.lock()?;
+    let record_path = directory.join(format!("{room}.json"));
+    let cancelled_path = directory.join(format!("{room}.cancelled.json"));
+    if !record_path.try_exists()? && cancelled_path.try_exists()? { return Ok(()); }
+    let record: InvitationRecord = serde_json::from_slice(&read_limited(&record_path, 4096)?)?;
+    let current: serde_json::Value = serde_json::from_slice(&read_limited(configuration, 256 * 1024)?)?;
+    if current["share"].as_str() != Some(&record.share)
+        || current["generation"].as_u64() != Some(record.generation) {
+        bail!("invitation is not for the current generation");
+    }
+    let next = record.generation.checked_add(1).context("generation overflow")?;
+    if directory.join(format!("{room}.prepared.json")).try_exists()?
+        || root.join("generations").join(next.to_string()).try_exists()?
+        || root.join("join-receipts").join(room).try_exists()?
+        || cancelled_path.try_exists()? {
+        bail!("invitation has a prepared join or conflicting state");
+    }
+    fs::rename(record_path, cancelled_path)?;
+    Ok(())
+}
+
 #[derive(Debug, Serialize)]
 pub struct CreatedShare {
     pub share: String,
@@ -1899,6 +1932,31 @@ pub fn create_share(output: &Path, display_name: &str) -> Result<CreatedShare> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unprepared_invitation_can_be_abandoned_without_touching_share_data() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = create_share(&root.path().join("share"), "Windows").unwrap();
+        let issued = issue_invitation(&manager.server_configuration, Role::Reader, 600,
+            DEFAULT_SIGNAL_URL).unwrap();
+        let draft = root.path().join("draft");
+        begin_join(&issued.key, "iPhone", &draft).unwrap();
+        let request = fs::read(draft.join("join-request.bin")).unwrap();
+        abandon_unprepared_invitation(&manager.server_configuration, &issued.room).unwrap();
+        abandon_unprepared_invitation(&manager.server_configuration, &issued.room).unwrap();
+        assert!(prepare_registration(&manager.server_configuration, &request).is_err());
+        assert!(manager.server_configuration.is_file());
+        assert!(root.path().join("share/invitations")
+            .join(format!("{}.cancelled.json", issued.room)).is_file());
+
+        let active = issue_invitation(&manager.server_configuration, Role::Writer, 600,
+            DEFAULT_SIGNAL_URL).unwrap();
+        let next_draft = root.path().join("next-draft");
+        begin_join(&active.key, "another", &next_draft).unwrap();
+        let next_request = fs::read(next_draft.join("join-request.bin")).unwrap();
+        prepare_registration(&manager.server_configuration, &next_request).unwrap();
+        assert!(abandon_unprepared_invitation(&manager.server_configuration, &active.room).is_err());
+    }
 
     #[test]
     fn peer_revocation_stages_signed_generation_without_switching_or_deleting_data() {

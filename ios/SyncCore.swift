@@ -117,6 +117,18 @@ enum SyncCore {
         return try JSONDecoder().decode(IssuedJoinKey.self, from: json)
     }
 
+    static func abandonUnpreparedJoin(configuration: URL, room: String) throws {
+        let configBytes = Array(configuration.path.utf8)
+        let roomBytes = Array(room.utf8)
+        let result = configBytes.withUnsafeBufferPointer { config in
+            roomBytes.withUnsafeBufferPointer { room in
+                p2p_sync_join_abandon_unprepared_v1(config.baseAddress, config.count,
+                    room.baseAddress, room.count)
+            }
+        }
+        guard result == P2P_SYNC_OK else { throw CoreError.joinFailed(result) }
+    }
+
     static func joinReadiness(configuration: URL, state: URL, room: String) throws -> JoinReadiness {
         let a = Array(configuration.path.utf8)
         let b = Array(state.path.utf8)

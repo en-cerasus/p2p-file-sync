@@ -58,6 +58,7 @@ internal sealed class SyncWindow : Window
     private readonly Button createShareButton = new() { Content = "新しい共有を作成", Margin = new Thickness(0, 8, 0, 8) };
     private readonly Button issueJoinButton = new() { Content = "参加キーを発行", Margin = new Thickness(0, 8, 0, 0) };
     private readonly Button resumeManagerJoinButton = new() { Content = "参加受付を再開", Margin = new Thickness(0, 8, 0, 0) };
+    private readonly Button abandonJoinButton = new() { Content = "未使用の参加キーを破棄", Margin = new Thickness(0, 8, 0, 0) };
     private readonly Button enterJoinButton = new() { Content = "共有キーで参加", Margin = new Thickness(0, 8, 0, 0) };
     private readonly Button resumeJoinButton = new() { Content = "前回の参加を再開", Margin = new Thickness(0, 8, 0, 0) };
     private readonly Button resumeNoticeButton = new() { Content = "端末への切り替え通知を再開", Margin = new Thickness(0, 8, 0, 0) };
@@ -240,6 +241,7 @@ internal sealed class SyncWindow : Window
         sharePanel.Children.Add(createShareButton);
         sharePanel.Children.Add(issueJoinButton);
         sharePanel.Children.Add(resumeManagerJoinButton);
+        sharePanel.Children.Add(abandonJoinButton);
         sharePanel.Children.Add(enterJoinButton);
         sharePanel.Children.Add(resumeJoinButton);
         sharePanel.Children.Add(resumeNoticeButton);
@@ -385,6 +387,7 @@ internal sealed class SyncWindow : Window
         createShareButton.Click += async (_, _) => await CreateShare();
         issueJoinButton.Click += async (_, _) => await IssueJoinKey();
         resumeManagerJoinButton.Click += async (_, _) => await ResumeManagerJoin();
+        abandonJoinButton.Click += async (_, _) => await AbandonUnpreparedJoin();
         enterJoinButton.Click += async (_, _) => await JoinWithKey(false);
         resumeJoinButton.Click += async (_, _) => await JoinWithKey(true);
         resumeNoticeButton.Click += async (_, _) => await ResumeNotices();
@@ -897,6 +900,39 @@ internal sealed class SyncWindow : Window
         {
             joinCancellation.Dispose();
             joinCancellation = null;
+            joining = false;
+            UpdateControls();
+        }
+    }
+
+    private async Task AbandonUnpreparedJoin()
+    {
+        if (joining || syncing || writerServing || pendingManagerConfig is null
+            || pendingManagerRoom is null || pendingManagerPeers.Length != 0) return;
+        var current = pendingManagerConfig;
+        var room = pendingManagerRoom;
+        joining = true;
+        UpdateControls();
+        try
+        {
+            var status = await Task.Run(() => SyncCore.AbandonUnpreparedJoin(current, room));
+            if (status != 0)
+            {
+                joinStatus.Text = "参加準備が始まっているため、キーを破棄できません。参加受付を再開してください。";
+                return;
+            }
+            pendingManagerConfig = pendingManagerState = pendingManagerRoom = null;
+            pendingManagerPeers = [];
+            SavePreferences();
+            joinStatus.Text = "未使用の参加キーを無効化しました。新しいキーを発行できます。";
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or
+            DllNotFoundException or EntryPointNotFoundException or JsonException)
+        {
+            joinStatus.Text = "参加キーを破棄できませんでした。保存領域を確認してください。";
+        }
+        finally
+        {
             joining = false;
             UpdateControls();
         }
@@ -1617,6 +1653,8 @@ internal sealed class SyncWindow : Window
             && pendingNewNoticeRoom is null && pendingRevocationPeer is null;
         resumeManagerJoinButton.IsEnabled = !busy && !writerServing && pendingManagerConfig is not null
             && pendingManagerState is not null && pendingManagerRoom is not null;
+        abandonJoinButton.IsEnabled = !busy && !writerServing && pendingManagerConfig is not null
+            && pendingManagerRoom is not null && pendingManagerPeers.Length == 0;
         enterJoinButton.IsEnabled = !busy && !writerServing;
         resumeJoinButton.IsEnabled = !busy && !writerServing && pendingJoinDraft is not null
             && pendingJoinPackage is not null && pendingJoinShare is not null
@@ -2867,6 +2905,13 @@ internal static class SyncCore
             writer ? (byte)1 : (byte)0, 60 * 60, callback, IntPtr.Zero));
     }
 
+    internal static int AbandonUnpreparedJoin(string config, string room)
+    {
+        var a = Encoding.UTF8.GetBytes(config);
+        var b = Encoding.UTF8.GetBytes(room);
+        return JoinAbandonUnpreparedNative(a, (nuint)a.Length, b, (nuint)b.Length);
+    }
+
     internal static (int Status, StartedJoin? Join) BeginJoin(string key, string name, string output)
     {
         var keyBytes = Encoding.UTF8.GetBytes(key);
@@ -3767,6 +3812,10 @@ internal static class SyncCore
     [DllImport("p2p_sync_core", EntryPoint = "p2p_sync_join_issue_v1", CallingConvention = CallingConvention.Cdecl)]
     private static extern int JoinIssueNative(byte[] config, nuint configLength,
         byte role, ulong ttlSeconds, OriginalsCallback callback, IntPtr context);
+
+    [DllImport("p2p_sync_core", EntryPoint = "p2p_sync_join_abandon_unprepared_v1", CallingConvention = CallingConvention.Cdecl)]
+    private static extern int JoinAbandonUnpreparedNative(byte[] config, nuint configLength,
+        byte[] room, nuint roomLength);
 
     [DllImport("p2p_sync_core", EntryPoint = "p2p_sync_join_begin_v1", CallingConvention = CallingConvention.Cdecl)]
     private static extern int JoinBeginNative(byte[] key, nuint keyLength,

@@ -389,6 +389,10 @@ int32_t p2p_sync_writer_catch_up_v2(const uint8_t *config, size_t config_len,
 int32_t p2p_sync_join_issue_v1(const uint8_t *config, size_t config_len,
                                uint8_t role, uint64_t ttl_seconds,
                                p2p_sync_originals_callback result, void *context);
+/* Abandon only an invitation with no prepared registration. The old record
+   remains as an audit entry; a prepared or staged join returns an error. */
+int32_t p2p_sync_join_abandon_unprepared_v1(const uint8_t *config, size_t config_len,
+                                             const uint8_t *room, size_t room_len);
 int32_t p2p_sync_join_begin_v1(const uint8_t *key, size_t key_len,
                                const uint8_t *display_name, size_t display_name_len,
                                const uint8_t *output, size_t output_len,
