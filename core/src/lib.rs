@@ -156,6 +156,7 @@ pub unsafe extern "C" fn p2p_sync_pull(
             None,
             std::ptr::null_mut(),
             None,
+            None,
             false,
         )
     }
@@ -186,6 +187,7 @@ pub unsafe extern "C" fn p2p_sync_pull_v2(
             None,
             std::ptr::null_mut(),
             None,
+            None,
             false,
         )
     }
@@ -215,6 +217,7 @@ pub unsafe extern "C" fn p2p_sync_pull_v3(
             output,
             None,
             std::ptr::null_mut(),
+            None,
             None,
             false,
         )
@@ -283,6 +286,7 @@ pub unsafe extern "C" fn p2p_sync_pull_v4(
             output,
             originals,
             context,
+            None,
             None,
             false,
         )
@@ -355,6 +359,7 @@ pub unsafe extern "C" fn p2p_sync_pull_v5(
             originals,
             context,
             cancellation,
+            None,
             false,
         )
     }
@@ -389,8 +394,36 @@ pub unsafe extern "C" fn p2p_sync_pull_v6(
             originals,
             context,
             cancellation,
+            None,
             true,
         )
+    }
+}
+
+type TransferProgressCallback = extern "C" fn(*mut std::ffi::c_void, u64, u64);
+
+/// Pull with per-file transfer progress. Cached verified chunks count toward
+/// `present`; a new file starts a new `(present, total)` sequence. Callbacks
+/// run on the calling thread and may be repeated for the same file version.
+///
+/// # Safety
+/// Same buffers as p2p_sync_pull_v6. Callbacks must not unwind or retain the
+/// context after the call returns.
+#[no_mangle]
+pub unsafe extern "C" fn p2p_sync_pull_v7(
+    config: *const u8, config_len: usize,
+    state: *const u8, state_len: usize,
+    destination: *const u8, destination_len: usize,
+    output: *mut host::PullSummaryV3,
+    details: Option<OriginalsCallback>,
+    context: *mut std::ffi::c_void,
+    cancellation: Option<CancellationCallback>,
+    progress: Option<TransferProgressCallback>,
+) -> i32 {
+    unsafe {
+        pull_to_output([(config, config_len), (state, state_len),
+            (destination, destination_len)], output, details, context,
+            cancellation, progress, true)
     }
 }
 
@@ -1832,6 +1865,7 @@ unsafe fn pull_to_output<T: From<host::PullSummaryV3>>(
     originals: Option<OriginalsCallback>,
     context: *mut std::ffi::c_void,
     cancellation: Option<CancellationCallback>,
+    progress: Option<TransferProgressCallback>,
     detailed: bool,
 ) -> i32 {
     if output.is_null() {
@@ -1855,8 +1889,10 @@ unsafe fn pull_to_output<T: From<host::PullSummaryV3>>(
         let (Some(config), Some(state), Some(destination)) = (config, state, destination) else {
             return Err(INVALID_ARGUMENT);
         };
-        let (summary, entries) = host::pull_with_originals(config, state, destination, &|| {
+        let (summary, entries) = host::pull_with_originals_progress(config, state, destination, &|| {
             cancellation.is_some_and(|check| check(context) != 0)
+        }, &|present, total| {
+            if let Some(callback) = progress { callback(context, present, total); }
         })
         .map_err(host_error_code)?;
         let json = originals

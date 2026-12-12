@@ -71,6 +71,17 @@ pub(crate) fn sync_cancellable(
     destination: Destination<'_>,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<SyncReport, SyncError> {
+    sync_cancellable_progress(stream, store, roster, destination, cancelled, &|_, _| {})
+}
+
+pub(crate) fn sync_cancellable_progress(
+    stream: &mut (impl Read + Write),
+    store: &mut Store,
+    roster: &Roster,
+    destination: Destination<'_>,
+    cancelled: &dyn Fn() -> bool,
+    progress: &dyn Fn(u64, u64),
+) -> Result<SyncReport, SyncError> {
     check_cancelled(cancelled)?;
     let events_added = fetch_events(stream, store, roster)?;
     let report = publish_heads(
@@ -82,6 +93,7 @@ pub(crate) fn sync_cancellable(
             ..Default::default()
         },
         cancelled,
+        progress,
     )?;
     cache_versions(
         stream,
@@ -89,6 +101,7 @@ pub(crate) fn sync_cancellable(
         destination.chunks,
         destination.completed,
         false,
+        progress,
     )?;
     Ok(report)
 }
@@ -102,7 +115,7 @@ pub(crate) fn sync_serving_cache(
     completed: &BlobStore,
 ) -> Result<usize, SyncError> {
     let events_added = fetch_events(stream, store, roster)?;
-    cache_versions(stream, store, chunks, completed, true)?;
+    cache_versions(stream, store, chunks, completed, true, &|_, _| {})?;
     Ok(events_added)
 }
 
@@ -131,6 +144,7 @@ fn publish_heads(
     destination: &Destination<'_>,
     mut report: SyncReport,
     cancelled: &dyn Fn() -> bool,
+    progress: &dyn Fn(u64, u64),
 ) -> Result<SyncReport, SyncError> {
     store.refresh().map_err(SyncError::Store)?;
     let projection = Projection::new(store.replica());
@@ -228,6 +242,7 @@ fn publish_heads(
                 destination.chunks,
                 destination.completed,
                 event,
+                progress,
             ) {
                 Ok(blob) => blob,
                 Err(SyncError::Wire(WireError::UnavailableContent)) => {
@@ -307,6 +322,7 @@ fn publish_heads(
                 destination.chunks,
                 destination.completed,
                 event,
+                progress,
             ) {
                 Ok(blob) => Some(blob),
                 Err(SyncError::Wire(WireError::UnavailableContent)) => {
@@ -397,6 +413,7 @@ fn cache_versions(
     chunks: &BlobStore,
     completed: &BlobStore,
     include_live: bool,
+    progress: &dyn Fn(u64, u64),
 ) -> Result<(), SyncError> {
     let replica = store.replica();
     let originals = store
@@ -420,7 +437,7 @@ fn cache_versions(
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(SyncError::Content(error)),
         }
-        match fetch_content(stream, store, chunks, completed, event) {
+        match fetch_content(stream, store, chunks, completed, event, progress) {
             Ok(_) | Err(SyncError::Wire(WireError::UnavailableContent)) => {}
             Err(error) => return Err(error),
         }
@@ -434,6 +451,7 @@ fn fetch_content(
     chunks: &BlobStore,
     completed: &BlobStore,
     event: EventId,
+    progress: &dyn Fn(u64, u64),
 ) -> Result<crate::blob::Blob, SyncError> {
     let hash = store.authenticated_file_hash(event)
         .ok_or(SyncError::Wire(WireError::UnavailableContent))?;
@@ -449,11 +467,20 @@ fn fetch_content(
         Err(error) => return Err(SyncError::Content(error)),
     }
     let manifest = pull_manifest(stream, store, event).map_err(SyncError::Wire)?;
-    for index in manifest
+    let missing = manifest
         .missing_chunks(chunks)
-        .map_err(SyncError::Content)?
-    {
+        .map_err(SyncError::Content)?;
+    let total = manifest.file().length;
+    let remaining: u64 = missing.iter().map(|&index| {
+        manifest.chunk(index).expect("index comes from manifest").length
+    }).sum();
+    let mut present = total.saturating_sub(remaining);
+    progress(present, total);
+    for index in missing {
         pull_chunk(stream, &manifest, chunks, index).map_err(SyncError::Wire)?;
+        present = present.saturating_add(
+            manifest.chunk(index).expect("index comes from manifest").length);
+        progress(present, total);
     }
     manifest
         .finish(chunks, completed)

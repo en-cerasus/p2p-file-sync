@@ -285,19 +285,27 @@ fn exchanges_signed_events_only_after_mutual_tls_and_pin_validation() {
         assert_eq!(status, 7);
         assert_eq!(extended.sync.events_added, 999);
         assert_eq!(std::fs::read_dir(&destination).unwrap().count(), 0);
+        struct PullCallbacks {
+            json: Vec<u8>,
+            progress: Vec<(u64, u64)>,
+        }
         extern "C" fn copy_details(
             context: *mut std::ffi::c_void,
             bytes: *const u8,
             length: usize,
         ) {
             unsafe {
-                (*context.cast::<Vec<u8>>())
+                (*context.cast::<PullCallbacks>()).json
                     .extend_from_slice(std::slice::from_raw_parts(bytes, length));
             }
         }
-        let mut json = Vec::<u8>::new();
+        extern "C" fn record_progress(context: *mut std::ffi::c_void,
+                                      present: u64, total: u64) {
+            unsafe { (*context.cast::<PullCallbacks>()).progress.push((present, total)); }
+        }
+        let mut callbacks = PullCallbacks { json: Vec::new(), progress: Vec::new() };
         let status = unsafe {
-            p2p_sync_core::p2p_sync_pull_v6(
+            p2p_sync_core::p2p_sync_pull_v7(
                 config.as_ptr(),
                 config.len(),
                 state.as_ptr(),
@@ -306,15 +314,18 @@ fn exchanges_signed_events_only_after_mutual_tls_and_pin_validation() {
                 destination_path.len(),
                 &mut extended,
                 Some(copy_details),
-                (&mut json as *mut Vec<u8>).cast(),
+                (&mut callbacks as *mut PullCallbacks).cast(),
                 None,
+                Some(record_progress),
             )
         };
         report.events_added = extended.sync.events_added;
         report.files_published = extended.sync.files_published;
         report.files_blocked = extended.sync.files_blocked;
         assert_eq!(status, 0);
-        let details: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        let details: serde_json::Value = serde_json::from_slice(&callbacks.json).unwrap();
+        assert_eq!(callbacks.progress.first(), Some(&(0, data.len() as u64)));
+        assert_eq!(callbacks.progress.last(), Some(&(data.len() as u64, data.len() as u64)));
         assert_eq!(details["originals"], serde_json::json!([]));
         assert_eq!(details["conflicts"], serde_json::json!([]));
         assert_eq!(details["history"], serde_json::json!([]));

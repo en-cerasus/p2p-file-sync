@@ -976,6 +976,7 @@ enum SyncCore {
     private struct PullContext {
         let cancellation: Cancellation
         var json: Data?
+        var progress: (@Sendable (UInt64, UInt64) -> Void)? = nil
     }
 
     struct WriterSummary: Decodable, Sendable {
@@ -1612,7 +1613,8 @@ enum SyncCore {
     }
 
     static func pull(configuration: URL, state: URL, destination: URL,
-                     cancellation: Cancellation = Cancellation()) throws -> PullSummary {
+                     cancellation: Cancellation = Cancellation(),
+                     progress: @escaping @Sendable (UInt64, UInt64) -> Void = { _, _ in }) throws -> PullSummary {
         // Listing pending work is read-only. Check the remote anchor only when
         // a saved file operation may run before the normal pull checks it.
         do {
@@ -1638,12 +1640,12 @@ enum SyncCore {
         let config = Array(configuration.path.utf8)
         let storage = Array(state.path.utf8)
         let output = Array(destination.path.utf8)
-        var callbacks = PullContext(cancellation: cancellation, json: nil)
+        var callbacks = PullContext(cancellation: cancellation, json: nil, progress: progress)
         let status = withUnsafeMutablePointer(to: &callbacks) { context in
             config.withUnsafeBufferPointer { configBytes in
                 storage.withUnsafeBufferPointer { storageBytes in
                     output.withUnsafeBufferPointer { outputBytes in
-                        p2p_sync_pull_v6(
+                        p2p_sync_pull_v7(
                             configBytes.baseAddress, configBytes.count,
                             storageBytes.baseAddress, storageBytes.count,
                             outputBytes.baseAddress, outputBytes.count,
@@ -1654,6 +1656,11 @@ enum SyncCore {
                                 guard let context else { return 0 }
                                 return context.assumingMemoryBound(to: PullContext.self)
                                     .pointee.cancellation.isCancelled() ? 1 : 0
+                            },
+                            { context, present, total in
+                                guard let context else { return }
+                                context.assumingMemoryBound(to: PullContext.self)
+                                    .pointee.progress?(present, total)
                             }
                         )
                     }

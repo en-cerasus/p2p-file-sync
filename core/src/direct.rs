@@ -18,7 +18,7 @@ use crate::{
     recovery::{self, RecoveryError},
     retention::{Confirmation, PeerState},
     store::Store,
-    sync::{sync_cancellable, sync_serving_cache, Destination, FileResult, SyncError, SyncReport},
+    sync::{sync_serving_cache, Destination, FileResult, SyncError, SyncReport},
     tls::{CertificatePin, Client, Server, TlsError},
     wire::{
         exchange_confirmations, exchange_history_acks, finish_session, pull_recovery_anchor, pull_rejoin_bundle, send_confirmation,
@@ -97,11 +97,27 @@ pub(crate) fn pull_with_reader(
     reader: Option<&PeerSigningKey>,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<SyncReport, DirectError> {
+    pull_with_reader_progress(client, peer, timeout, store, roster, destination,
+        reader, cancelled, &|_, _| {})
+}
+
+pub(crate) fn pull_with_reader_progress(
+    client: &Client,
+    peer: &PeerEndpoint,
+    timeout: Duration,
+    store: &mut Store,
+    roster: &Roster,
+    destination: Destination<'_>,
+    reader: Option<&PeerSigningKey>,
+    cancelled: &dyn Fn() -> bool,
+    progress: &dyn Fn(u64, u64),
+) -> Result<SyncReport, DirectError> {
     if cancelled() {
         return Err(DirectError::Cancelled);
     }
     let (stream, history_capable) = connect(client, peer, timeout)?;
-    pull_authenticated_stream(stream, store, roster, destination, reader, reader, peer.event_peer, history_capable, cancelled)
+    pull_authenticated_stream_progress(stream, store, roster, destination, reader, reader,
+        peer.event_peer, history_capable, cancelled, progress)
 }
 
 fn pull_authenticated_stream(
@@ -114,6 +130,22 @@ fn pull_authenticated_stream(
     remote_author: Option<PeerId>,
     history_capable: bool,
     cancelled: &dyn Fn() -> bool,
+) -> Result<SyncReport, DirectError> {
+    pull_authenticated_stream_progress(stream, store, roster, destination, reader, identity,
+        remote_author, history_capable, cancelled, &|_, _| {})
+}
+
+fn pull_authenticated_stream_progress(
+    stream: impl io::Read + io::Write,
+    store: &mut Store,
+    roster: &Roster,
+    destination: Destination<'_>,
+    reader: Option<&PeerSigningKey>,
+    identity: Option<&PeerSigningKey>,
+    remote_author: Option<PeerId>,
+    history_capable: bool,
+    cancelled: &dyn Fn() -> bool,
+    progress: &dyn Fn(u64, u64),
 ) -> Result<SyncReport, DirectError> {
     if cancelled() {
         return Err(DirectError::Cancelled);
@@ -134,7 +166,8 @@ fn pull_authenticated_stream(
                 .map_err(DirectError::Recovery)?;
         }
         let root = destination.root;
-        let report = sync_cancellable(&mut connection, store, roster, destination, cancelled)
+        let report = crate::sync::sync_cancellable_progress(&mut connection, store, roster,
+            destination, cancelled, progress)
             .map_err(DirectError::Sync)?;
         exchange_confirmations(&mut connection, store, roster).map_err(DirectError::Wire)?;
         if let Some(reader) = reader {

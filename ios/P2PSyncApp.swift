@@ -132,7 +132,8 @@ private actor SyncRunner {
     }
 
     func run(folder: URL, cancellation: SyncCore.Cancellation,
-             onRoute: @escaping @Sendable (String) -> Void = { _ in }) async throws -> SyncCore.PullSummary {
+             onRoute: @escaping @Sendable (String) -> Void = { _ in },
+             onProgress: @escaping @Sendable (UInt64, UInt64) -> Void = { _, _ in }) async throws -> SyncCore.PullSummary {
         guard !running else { throw Failure.busy }
         try Task.checkCancellation()
         running = true
@@ -167,7 +168,8 @@ private actor SyncRunner {
                     }
                 }
                 return try SyncCore.pull(configuration: folder.appendingPathComponent("direct.json"),
-                                         state: state, destination: destination, cancellation: cancellation)
+                                         state: state, destination: destination,
+                                         cancellation: cancellation, progress: onProgress)
             }.value
         } onCancel: {
             cancellation.cancel()
@@ -463,6 +465,10 @@ struct DirectSyncView: View {
     @State private var rejoinProgress = ""
     @State private var result = ""
     @State private var rtcRouteStatus = ""
+    @State private var transferPresent: UInt64 = 0
+    @State private var transferTotal: UInt64 = 0
+    @State private var transferProgressVisible = false
+    @State private var syncRunID = UUID()
     @State private var originals: [SyncCore.ProtectedOriginal] = []
     @State private var conflicts: [SyncCore.FileConflict] = []
     @State private var history: [SyncCore.HistoryEntry] = []
@@ -512,6 +518,12 @@ struct DirectSyncView: View {
             if syncing {
                 ProgressView(archiving ? (rejoinProgress.isEmpty ? "復帰処理中…" : rejoinProgress) :
                              (stopping ? "同期を中断しています…" : "同期中…"))
+                if transferProgressVisible && !archiving {
+                    ProgressView(value: Double(transferPresent),
+                                 total: Double(max(transferTotal, 1))) {
+                        Text("ファイルを受信中: \(transferPresent.formatted()) / \(transferTotal.formatted()) バイト")
+                    }
+                }
                 Button("同期を中断", role: .cancel) {
                     automaticSync = false
                     stopping = true
@@ -670,6 +682,9 @@ struct DirectSyncView: View {
         syncing = true
         result = ""
         rtcRouteStatus = ""
+        transferProgressVisible = false
+        let runID = UUID()
+        syncRunID = runID
         let cancellation = SyncCore.Cancellation()
         syncCancellation = cancellation
         stopping = false
@@ -677,6 +692,7 @@ struct DirectSyncView: View {
         defer {
             executionTime.end()
             syncing = false
+            transferProgressVisible = false
             syncCancellation = nil
             stopping = false
         }
@@ -684,11 +700,19 @@ struct DirectSyncView: View {
             // Leaving the foreground stops polling, while UIKit may still
             // grant time for this already-started sync to finish.
             let operation = Task {
-                try await SyncRunner.shared.run(folder: configFolder, cancellation: cancellation) { route in
+                try await SyncRunner.shared.run(folder: configFolder, cancellation: cancellation,
+                    onRoute: { route in
                     Task { @MainActor in
                         rtcRouteStatus = rtcStatusText(route)
                     }
-                }
+                }, onProgress: { present, total in
+                    Task { @MainActor in
+                        guard syncing && syncRunID == runID else { return }
+                        transferPresent = present
+                        transferTotal = total
+                        transferProgressVisible = true
+                    }
+                })
             }
             let summary = try await operation.value
             originals = summary.originals

@@ -105,6 +105,19 @@ int32_t p2p_sync_pull_v6(const uint8_t *config, size_t config_len,
                          p2p_sync_originals_callback details, void *context,
                          p2p_sync_cancel_callback cancellation);
 
+/* Per-file transfer progress. `present` includes verified chunks already
+   cached from an interrupted transfer; each new file begins a new sequence.
+   The callback runs on the calling thread and must not unwind. */
+typedef void (*p2p_sync_transfer_progress_callback)(void *context,
+                                                     uint64_t present, uint64_t total);
+int32_t p2p_sync_pull_v7(const uint8_t *config, size_t config_len,
+                         const uint8_t *state, size_t state_len,
+                         const uint8_t *destination, size_t destination_len,
+                         p2p_sync_pull_summary_v3 *output,
+                         p2p_sync_originals_callback details, void *context,
+                         p2p_sync_cancel_callback cancellation,
+                         p2p_sync_transfer_progress_callback progress);
+
 /* Restore a receiver's private event and blob cache to its configured signed
    recovery anchor. The destination directory is read to identify state, but
    its files are never created, updated, or removed by this call. */

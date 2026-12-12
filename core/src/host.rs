@@ -4715,6 +4715,17 @@ pub(crate) fn pull_with_originals(
     destination: &Path,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<(PullSummaryV3, crate::archive::SyncDetails), HostError> {
+    pull_with_originals_progress(configuration, state_root, destination, cancelled,
+        &|_, _| {})
+}
+
+pub(crate) fn pull_with_originals_progress(
+    configuration: &Path,
+    state_root: &Path,
+    destination: &Path,
+    cancelled: &dyn Fn() -> bool,
+    progress: &dyn Fn(u64, u64),
+) -> Result<(PullSummaryV3, crate::archive::SyncDetails), HostError> {
     if cancelled() {
         return Err(HostError::Direct(DirectError::Cancelled));
     }
@@ -4813,7 +4824,7 @@ pub(crate) fn pull_with_originals(
     let mut first_error = None;
     let mut succeeded = false;
     for peer in &peers {
-        let report = direct::pull_with_reader(
+        let report = direct::pull_with_reader_progress(
             &client,
             peer,
             Duration::from_secs(15),
@@ -4826,6 +4837,7 @@ pub(crate) fn pull_with_originals(
             },
             reader.as_ref(),
             cancelled,
+            progress,
         );
         match report {
             Ok(report) => {

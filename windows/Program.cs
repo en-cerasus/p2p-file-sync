@@ -24,6 +24,8 @@ internal sealed class SyncWindow : Window
     private readonly TextBlock configLabel = new() { TextWrapping = TextWrapping.Wrap };
     private readonly TextBlock destinationLabel = new() { TextWrapping = TextWrapping.Wrap };
     private readonly TextBlock result = new() { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 16, 0, 0) };
+    private readonly TextBlock transferProgressText = new() { Visibility = Visibility.Collapsed, Margin = new Thickness(0, 8, 0, 0) };
+    private readonly ProgressBar transferProgressBar = new() { Visibility = Visibility.Collapsed, Minimum = 0, Maximum = 100, Height = 12, Margin = new Thickness(0, 4, 0, 0) };
     private readonly TabControl navigationTabs = new();
     private readonly TabItem writerTab = new() { Header = "共有元・履歴" };
     private readonly TextBlock rtcRouteStatus = new() { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 4, 0, 0) };
@@ -211,6 +213,8 @@ internal sealed class SyncWindow : Window
         panel.Children.Add(cancelButton);
         panel.Children.Add(autoSync);
         panel.Children.Add(result);
+        panel.Children.Add(transferProgressText);
+        panel.Children.Add(transferProgressBar);
         panel.Children.Add(rtcRouteStatus);
         originals.Content = originalList;
         panel.Children.Add(originals);
@@ -2201,6 +2205,7 @@ internal sealed class SyncWindow : Window
         cancellation = operation;
         UpdateControls();
         result.Text = recovery ? "履歴を復旧中…" : "同期中…";
+        transferProgressText.Visibility = transferProgressBar.Visibility = Visibility.Collapsed;
         rtcRouteStatus.Text = "";
         var state = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "P2PSync");
         using var bridgeStop = CancellationTokenSource.CreateLinkedTokenSource(operation.Token);
@@ -2234,7 +2239,14 @@ internal sealed class SyncWindow : Window
                     : SyncCore.ErrorMessage(restored.Status);
                 return;
             }
-            var pull = await Task.Run(() => SyncCore.Pull(config, state, root, operation.Token));
+            var pull = await Task.Run(() => SyncCore.Pull(config, state, root, operation.Token,
+                (present, total) => Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    if (closing || !syncing || operation.IsCancellationRequested) return;
+                    transferProgressText.Text = $"ファイルを受信中: {present:N0} / {total:N0} バイト";
+                    transferProgressBar.Value = total == 0 ? 100 : Math.Min(100, 100.0 * present / total);
+                    transferProgressText.Visibility = transferProgressBar.Visibility = Visibility.Visible;
+                }))));
             bridgeStop.Cancel();
             result.Text = pull.Status == 0
                 ? $"イベント {pull.Summary.EventsAdded} 件、新規 {pull.Summary.FilesPublished} 件、更新 {pull.Summary.FilesUpdated} 件、削除 {pull.Summary.FilesRemoved} 件、変更なし {pull.Summary.FilesPresent} 件、保留 {pull.Summary.FilesBlocked} 件\n保護原本 {pull.Summary.ProtectedFiles} 件 ({pull.Summary.ProtectedBytes:N0} バイト)、未取得 {pull.Summary.ProtectedMissing} 件\n履歴の保存容量 {pull.HistoryBytes:N0} バイト、未取得 {pull.HistoryMissing} 件"
@@ -2272,6 +2284,7 @@ internal sealed class SyncWindow : Window
             bridgeStop.Cancel();
             syncing = false;
             cancellation = null;
+            transferProgressText.Visibility = transferProgressBar.Visibility = Visibility.Collapsed;
             UpdateControls();
         }
     }
@@ -3300,7 +3313,8 @@ internal static class SyncCore
         [property: JsonPropertyName("history_missing")] ulong HistoryMissing);
 
     internal static (int Status, PullSummary Summary, ProtectedOriginal[] Originals, FileConflict[] Conflicts, HistoryEntry[] History, ulong HistoryBytes, ulong HistoryMissing) Pull(
-        string config, string state, string destination, CancellationToken cancellation)
+        string config, string state, string destination, CancellationToken cancellation,
+        Action<ulong, ulong>? progress = null)
     {
         byte[] configBytes = Encoding.UTF8.GetBytes(config);
         byte[] stateBytes = Encoding.UTF8.GetBytes(state);
@@ -3316,7 +3330,8 @@ internal static class SyncCore
                 }
                 json = new byte[(int)length];
                 Marshal.Copy(data, json, 0, json.Length);
-            }, IntPtr.Zero, _ => cancellation.IsCancellationRequested ? (byte)1 : (byte)0);
+            }, IntPtr.Zero, _ => cancellation.IsCancellationRequested ? (byte)1 : (byte)0,
+            (_, present, total) => progress?.Invoke(present, total));
         if (status != 0)
         {
             return (status, summary, [], [], [], 0, 0);
@@ -3673,6 +3688,9 @@ internal static class SyncCore
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate byte CancellationCallback(IntPtr context);
 
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate void TransferProgressCallback(IntPtr context, ulong present, ulong total);
+
     [DllImport("p2p_sync_core", EntryPoint = "p2p_sync_create_share_v1", CallingConvention = CallingConvention.Cdecl)]
     private static extern int CreateShareNative(byte[] output, nuint outputLength,
         byte[] displayName, nuint displayNameLength, OriginalsCallback callback, IntPtr context);
@@ -3768,11 +3786,12 @@ internal static class SyncCore
     private static extern int RtcBridgeNative(byte[] config, nuint configLength,
         OriginalsCallback status, CancellationCallback cancellation, IntPtr context);
 
-    [DllImport("p2p_sync_core", EntryPoint = "p2p_sync_pull_v6", CallingConvention = CallingConvention.Cdecl)]
+    [DllImport("p2p_sync_core", EntryPoint = "p2p_sync_pull_v7", CallingConvention = CallingConvention.Cdecl)]
     private static extern int PullNative(
         byte[] config, nuint configLength, byte[] state, nuint stateLength,
         byte[] destination, nuint destinationLength, out PullSummary summary,
-        OriginalsCallback originals, IntPtr context, CancellationCallback cancellation);
+        OriginalsCallback originals, IntPtr context, CancellationCallback cancellation,
+        TransferProgressCallback progress);
 
     [DllImport("p2p_sync_core", EntryPoint = "p2p_sync_recover_receiver_v1", CallingConvention = CallingConvention.Cdecl)]
     private static extern int RecoverReceiverNative(
