@@ -11,6 +11,12 @@ struct JoinView: View {
     @AppStorage("directConfigBookmark") private var directBookmark = Data()
     @AppStorage("writerInternalConfigPath") private var writerConfigPath = ""
     @AppStorage("writerConfigBookmark") private var writerBookmark = Data()
+    @AppStorage("directAutomaticSync") private var automaticSync = false
+    @AppStorage("previousDirectConfigPath") private var previousDirectConfigPath = ""
+    @AppStorage("previousDirectConfigBookmark") private var previousDirectBookmark = Data()
+    @AppStorage("previousWriterConfigPath") private var previousWriterConfigPath = ""
+    @AppStorage("previousWriterConfigBookmark") private var previousWriterBookmark = Data()
+    @AppStorage("previousDirectAutomaticSync") private var previousAutomaticSync = false
     @AppStorage("pendingJoinDraftPath") private var pendingDraftPath = ""
     @AppStorage("pendingJoinPackagePath") private var pendingPackagePath = ""
     @AppStorage("pendingJoinSharePath") private var pendingSharePath = ""
@@ -128,6 +134,15 @@ struct JoinView: View {
                 if joining {
                     ProgressView("参加処理中…")
                     Button("中断", role: .cancel) { cancellation?.cancel() }
+                }
+            }
+            if !previousDirectConfigPath.isEmpty || !previousDirectBookmark.isEmpty ||
+                !previousWriterConfigPath.isEmpty || !previousWriterBookmark.isEmpty {
+                Section("共有の切り替え") {
+                    Button("前の共有設定に切り替える") { switchToPreviousShare() }
+                        .disabled(joining)
+                    Text("接続設定だけを切り替えます。同期済みファイルは移動・削除しません。")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
             }
             if joinedConfigFolder != nil {
@@ -257,14 +272,23 @@ struct JoinView: View {
                     Task { @MainActor in route = rtcStatusText(message) }
                 }
             }.value
+            // Keep the previous selection so joining another share never
+            // strands an existing manually selected or app-private config.
+            if !directConfigPath.isEmpty || !directBookmark.isEmpty ||
+                !writerConfigPath.isEmpty || !writerBookmark.isEmpty {
+                previousDirectConfigPath = directConfigPath
+                previousDirectBookmark = directBookmark
+                previousWriterConfigPath = writerConfigPath
+                previousWriterBookmark = writerBookmark
+                previousAutomaticSync = automaticSync
+            }
+            automaticSync = false
             directBookmark = Data()
             directConfigPath = share.path
-            if joined.role == "Writer" {
-                writerBookmark = Data()
-                writerConfigPath = share.path
-            }
+            writerBookmark = Data()
+            writerConfigPath = joined.role == "Writer" ? share.path : ""
             pendingJoinConfirmed = true
-            status = "管理端末の有効化を確認しました（\(joined.role == "Writer" ? "読み書き可能" : "読み取り専用")）。同期できます。必要なら参加確認を再送できます。"
+            status = "管理端末の有効化を確認しました（\(joined.role == "Writer" ? "読み書き可能" : "読み取り専用")）。自動同期はオフです。"
         } catch {
             status = stop.isCancelled() ? "参加を中断しました。前回の参加を再開できます。" :
                 "参加できませんでした。キーの期限、管理端末の受付、通信状態を確認してください。前回の参加は再開できます。"
@@ -272,6 +296,28 @@ struct JoinView: View {
     }
 
     private enum JoinError: Error { case missingDraft, cancelled }
+
+    private func switchToPreviousShare() {
+        guard !joining, !previousDirectConfigPath.isEmpty || !previousDirectBookmark.isEmpty ||
+                !previousWriterConfigPath.isEmpty || !previousWriterBookmark.isEmpty else { return }
+        let currentDirectPath = directConfigPath
+        let currentDirectBookmark = directBookmark
+        let currentWriterPath = writerConfigPath
+        let currentWriterBookmark = writerBookmark
+        let currentAutomaticSync = automaticSync
+        automaticSync = false
+        directBookmark = previousDirectBookmark
+        directConfigPath = previousDirectConfigPath
+        writerBookmark = previousWriterBookmark
+        writerConfigPath = previousWriterConfigPath
+        previousDirectConfigPath = currentDirectPath
+        previousDirectBookmark = currentDirectBookmark
+        previousWriterConfigPath = currentWriterPath
+        previousWriterBookmark = currentWriterBookmark
+        automaticSync = previousAutomaticSync
+        previousAutomaticSync = currentAutomaticSync
+        status = "共有設定を切り替えました。受信・配信画面で接続先を確認してください。"
+    }
 
     private func managerStateFolder() throws -> URL {
         let support = try FileManager.default.url(for: .applicationSupportDirectory,

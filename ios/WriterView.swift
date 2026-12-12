@@ -272,7 +272,16 @@ struct WriterView: View {
             restoreConfigFolder()
             prepareSourceFolder()
         }
-        .onChange(of: internalConfigPath) { _, _ in restoreConfigFolder() }
+        .onChange(of: internalConfigPath) { _, _ in
+            stopServer()
+            invalidateLists()
+            restoreConfigFolder()
+        }
+        .onChange(of: configBookmark) { _, _ in
+            stopServer()
+            invalidateLists()
+            restoreConfigFolder()
+        }
         .onChange(of: phase) { _, newPhase in
             if newPhase != .active {
                 stopServer()
@@ -463,7 +472,11 @@ struct WriterView: View {
             }
             internalConfigPath = ""
         }
-        guard !configBookmark.isEmpty else { return }
+        guard !configBookmark.isEmpty else {
+            configFolder = nil
+            invalidateLists()
+            return
+        }
         do {
             var stale = false
             let url = try URL(resolvingBookmarkData: configBookmark, options: [.withoutUI],

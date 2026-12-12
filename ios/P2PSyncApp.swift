@@ -507,7 +507,7 @@ struct DirectSyncView: View {
                                   rejoinPreparedState.isEmpty ||
                                   rejoinArchiveConfig != configFolder?.path)
                     Button("中断した復帰を再開") { Task { await switchRejoin(resume: true) } }
-                        .disabled(configFolder == nil)
+                        .disabled(configFolder == nil || rejoinArchiveConfig != configFolder?.path)
                 }
             }
             .disabled(syncing)
@@ -600,7 +600,20 @@ struct DirectSyncView: View {
                 restoreConfigFolder()
             }
         }
-        .onChange(of: internalConfigPath) { _, _ in restoreConfigFolder() }
+        .onChange(of: internalConfigPath) { _, _ in
+            syncCancellation?.cancel()
+            originals = []
+            conflicts = []
+            history = []
+            restoreConfigFolder()
+        }
+        .onChange(of: configBookmark) { _, _ in
+            syncCancellation?.cancel()
+            originals = []
+            conflicts = []
+            history = []
+            restoreConfigFolder()
+        }
         .task(id: shouldPoll) {
             guard shouldPoll else { return }
             while !Task.isCancelled && shouldPoll {
@@ -657,7 +670,10 @@ struct DirectSyncView: View {
             }
             internalConfigPath = ""
         }
-        guard !configBookmark.isEmpty else { return }
+        guard !configBookmark.isEmpty else {
+            configFolder = nil
+            return
+        }
         do {
             var stale = false
             let url = try URL(resolvingBookmarkData: configBookmark, options: [.withoutUI],
@@ -673,6 +689,7 @@ struct DirectSyncView: View {
             configFolder = url
             result = ""
         } catch {
+            configFolder = nil
             result = "保存した接続設定フォルダーを開けませんでした。もう一度選択してください。"
         }
     }
