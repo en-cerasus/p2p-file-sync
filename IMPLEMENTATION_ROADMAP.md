@@ -3,7 +3,7 @@
 キー入力による参加と旧キー失効の実装ゲートは [JOIN_DESIGN.md](JOIN_DESIGN.md) に記録する。
 変更イベントの圧縮と古い端末の復帰条件は [HISTORY_COMPACTION.md](HISTORY_COMPACTION.md) に記録する。
 
-別回線のWindowsとiPhone 11でWebRTCの直接接続とファイル同期を確認した。詳細は[NAT_POC.md](NAT_POC.md)。Cloudflare Realtime TURNの実サービス試験とiOSのバックグラウンド動作は未検証。課金が生じ得るTURNサービスは明示的承認まで有効化しない。次の実装対象は、削除済みデータの復活防止である。共有キー入力UIと参加手順の完成は引き続き保留する。
+別回線のWindowsとiPhone 11でWebRTCの直接接続とファイル同期を確認した。詳細は[NAT_POC.md](NAT_POC.md)。Cloudflare Realtime TURNの実サービス試験とiOSのバックグラウンド動作は未検証。課金が生じ得るTURNサービスは明示的承認まで有効化しない。現在は[v1.0完成・検証計画](V1_RELEASE_PLAN.md)を優先する。共有キー入力と参加手順は両GUIに接続済みで、実機の通し操作と失効の確認を残している。
 
 設計レビュー後の計画。各段階は実装・検証中で、表の成功条件はまだ全て満たしていない。WindowsとiOSの基本GUI、署名付きイベント、履歴・原本保護、既存ファイル反映の試験実装はある。iPhone 11の別回線直接接続と一部の同期動作は検証済み。失効後の旧端末の扱いや画面ロック中の動作などは個別の検証が残る。
 
