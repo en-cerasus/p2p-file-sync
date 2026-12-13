@@ -288,7 +288,7 @@ struct JoinView: View {
             writerBookmark = Data()
             writerConfigPath = joined.role == "Writer" ? share.path : ""
             pendingJoinConfirmed = true
-            status = "管理端末の有効化を確認しました（\(joined.role == "Writer" ? "読み書き可能" : "読み取り専用")）。自動同期はオフです。"
+            status = "管理端末の有効化を確認しました（\(joined.role == "Writer" ? "読み書き可能" : "読み取り専用")）。自動同期はオフです。受信先は受信画面で確認できます。"
         } catch {
             status = stop.isCancelled() ? "参加を中断しました。前回の参加を再開できます。" :
                 "参加できませんでした。キーの期限、管理端末の受付、通信状態を確認してください。前回の参加は再開できます。"

@@ -107,6 +107,27 @@ private func startSyncConfigAccess(_ folder: URL) throws -> Bool {
     return true
 }
 
+/// Existing manually selected configurations keep their Files destination.
+/// App-private shares use a separate folder so a new join cannot mix files
+/// with the previously selected share. The UUID is stable across generations.
+private func receiverDestination(for folder: URL, documents: URL) throws -> URL {
+    let support = try FileManager.default.url(for: .applicationSupportDirectory,
+                                              in: .userDomainMask, appropriateFor: nil, create: true)
+    let shares = support.appendingPathComponent("P2PSync/Shares", isDirectory: true)
+        .resolvingSymlinksInPath().path + "/"
+    let parent = folder.deletingLastPathComponent()
+    let base = parent.lastPathComponent == "generations"
+        ? parent.deletingLastPathComponent() : folder
+    guard base.resolvingSymlinksInPath().path.hasPrefix(shares) else {
+        return documents.appendingPathComponent("P2PSync", isDirectory: true)
+    }
+    guard let id = UUID(uuidString: base.lastPathComponent) else {
+        throw SyncRunner.Failure.permissionUnavailable
+    }
+    return documents.appendingPathComponent("P2PSync Shares", isDirectory: true)
+        .appendingPathComponent(id.uuidString, isDirectory: true)
+}
+
 func rtcStatusText(_ status: String) -> String {
     if status == "relay-limit" { return "TURN中継の使用量上限に達しました。" }
     if status == "failed" { return "WebRTC接続に失敗しました。再接続します…" }
@@ -146,9 +167,9 @@ private actor SyncRunner {
                 let state = try manager.url(for: .applicationSupportDirectory, in: .userDomainMask,
                                             appropriateFor: nil, create: true)
                     .appendingPathComponent("P2PSync", isDirectory: true)
-                let destination = try manager.url(for: .documentDirectory, in: .userDomainMask,
-                                                  appropriateFor: nil, create: true)
-                    .appendingPathComponent("P2PSync", isDirectory: true)
+                let documents = try manager.url(for: .documentDirectory, in: .userDomainMask,
+                                                appropriateFor: nil, create: true)
+                let destination = try receiverDestination(for: folder, documents: documents)
                 try manager.createDirectory(at: destination, withIntermediateDirectories: true)
                 let rtc = folder.appendingPathComponent("rtc.json")
                 let bridgeStop = SyncCore.Cancellation()
@@ -190,9 +211,9 @@ private actor SyncRunner {
                 let state = try manager.url(for: .applicationSupportDirectory, in: .userDomainMask,
                                             appropriateFor: nil, create: true)
                     .appendingPathComponent("P2PSync", isDirectory: true)
-                let destination = try manager.url(for: .documentDirectory, in: .userDomainMask,
-                                                  appropriateFor: nil, create: true)
-                    .appendingPathComponent("P2PSync", isDirectory: true)
+                let documents = try manager.url(for: .documentDirectory, in: .userDomainMask,
+                                                appropriateFor: nil, create: true)
+                let destination = try receiverDestination(for: folder, documents: documents)
                 try manager.createDirectory(at: destination, withIntermediateDirectories: true)
                 let rtc = folder.appendingPathComponent("rtc.json")
                 let bridgeStop = SyncCore.Cancellation()
@@ -234,9 +255,9 @@ private actor SyncRunner {
                 let state = try manager.url(for: .applicationSupportDirectory, in: .userDomainMask,
                                             appropriateFor: nil, create: true)
                     .appendingPathComponent("P2PSync", isDirectory: true)
-                let destination = try manager.url(for: .documentDirectory, in: .userDomainMask,
-                                                  appropriateFor: nil, create: true)
-                    .appendingPathComponent("P2PSync", isDirectory: true)
+                let documents = try manager.url(for: .documentDirectory, in: .userDomainMask,
+                                                appropriateFor: nil, create: true)
+                let destination = try receiverDestination(for: folder, documents: documents)
                 try manager.createDirectory(at: destination, withIntermediateDirectories: true)
                 let rtc = folder.appendingPathComponent("rtc.json")
                 let bridgeStop = SyncCore.Cancellation()
@@ -280,7 +301,7 @@ private actor SyncRunner {
                     .appendingPathComponent("P2PSync", isDirectory: true)
                 let documents = try manager.url(for: .documentDirectory, in: .userDomainMask,
                                                 appropriateFor: nil, create: true)
-                let destination = documents.appendingPathComponent("P2PSync", isDirectory: true)
+                let destination = try receiverDestination(for: folder, documents: documents)
                 let backups = documents.appendingPathComponent("P2PSync Backups", isDirectory: true)
                 try manager.createDirectory(at: backups, withIntermediateDirectories: true)
                 let output = backups.appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -326,9 +347,9 @@ private actor SyncRunner {
                 let state = try manager.url(for: .applicationSupportDirectory, in: .userDomainMask,
                                             appropriateFor: nil, create: true)
                     .appendingPathComponent("P2PSync", isDirectory: true)
-                let destination = try manager.url(for: .documentDirectory, in: .userDomainMask,
-                                                  appropriateFor: nil, create: true)
-                    .appendingPathComponent("P2PSync", isDirectory: true)
+                let documents = try manager.url(for: .documentDirectory, in: .userDomainMask,
+                                                appropriateFor: nil, create: true)
+                let destination = try receiverDestination(for: folder, documents: documents)
                 let rtc = folder.appendingPathComponent("rtc.json")
                 let bridgeStop = SyncCore.Cancellation()
                 defer { bridgeStop.cancel() }
@@ -372,9 +393,9 @@ private actor SyncRunner {
                 let state = try manager.url(for: .applicationSupportDirectory, in: .userDomainMask,
                                             appropriateFor: nil, create: true)
                     .appendingPathComponent("P2PSync", isDirectory: true)
-                let destination = try manager.url(for: .documentDirectory, in: .userDomainMask,
-                                                  appropriateFor: nil, create: true)
-                    .appendingPathComponent("P2PSync", isDirectory: true)
+                let documents = try manager.url(for: .documentDirectory, in: .userDomainMask,
+                                                appropriateFor: nil, create: true)
+                let destination = try receiverDestination(for: folder, documents: documents)
                 if cancellation.isCancelled() { throw CancellationError() }
                 return try SyncCore.prepareReceiverRejoin(
                     configuration: folder.appendingPathComponent("direct.json"),
@@ -404,12 +425,13 @@ private actor SyncRunner {
                     .appendingPathComponent("P2PSync", isDirectory: true)
                 let documents = try manager.url(for: .documentDirectory, in: .userDomainMask,
                                                 appropriateFor: nil, create: true)
-                let destination = documents.appendingPathComponent("P2PSync", isDirectory: true)
+                let destination = try receiverDestination(for: folder, documents: documents)
                 if cancellation.isCancelled() { throw CancellationError() }
                 let configuration = folder.appendingPathComponent("direct.json")
                 if resume {
                     return try SyncCore.resumeReceiverRejoin(
-                        configuration: configuration, state: state, destinationParent: documents)
+                        configuration: configuration, state: state,
+                        destinationParent: destination.deletingLastPathComponent())
                 }
                 guard let archive, let preparedDestination, let preparedState else {
                     throw SyncCore.CoreError.rejoinSwitchFailed(2)
@@ -477,6 +499,16 @@ struct DirectSyncView: View {
         automaticSync && configFolder != nil && phase == .active && !pickingFolder
     }
 
+    private var destinationLabel: String? {
+        guard let configFolder,
+              let documents = try? FileManager.default.url(for: .documentDirectory,
+                    in: .userDomainMask, appropriateFor: nil, create: true),
+              let destination = try? receiverDestination(for: configFolder, documents: documents)
+        else { return nil }
+        return destination.path.replacingOccurrences(of: documents.path + "/", with: "",
+            options: .anchored)
+    }
+
     var body: some View {
         Form {
             Section {
@@ -484,6 +516,10 @@ struct DirectSyncView: View {
                 if let configFolder {
                     Text(configFolder.lastPathComponent)
                         .foregroundStyle(.secondary)
+                }
+                if let destinationLabel {
+                    Text("受信先: このiPhone内 / P2P Sync / \(destinationLabel)")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
                 Button("同期を開始") { Task { await sync() } }
                     .disabled(configFolder == nil)
