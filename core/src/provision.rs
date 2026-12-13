@@ -788,7 +788,7 @@ pub fn list_peers(configuration: &Path) -> Result<PeerList> {
     }
     let names = config["member_names"].as_object();
     let own_name = metadata["display_name"].as_str().context("missing local name")?;
-    let mut peers = Vec::new();
+    let mut entries = Vec::new();
     for (peer, role) in roster.roles() {
         let id = hex(peer);
         let name = if id == local { Some(own_name) }
@@ -796,10 +796,12 @@ pub fn list_peers(configuration: &Path) -> Result<PeerList> {
         let name = name.filter(|name| !name.is_empty() && name.chars().count() <= 64
             && !name.chars().any(char::is_control)
             && name.nfc().eq(name.chars())).unwrap_or("");
-        let duplicate = !name.is_empty() && roster.roles().keys().any(|other| {
-            let other_id = hex(other);
-            other_id != id && names.and_then(|entries| entries.get(&other_id))
-                .and_then(|value| value.as_str()) == Some(name)
+        entries.push((id, name.to_owned(), *role));
+    }
+    let mut peers = Vec::new();
+    for (id, name, role) in &entries {
+        let duplicate = !name.is_empty() && entries.iter().any(|(other_id, other_name, _)| {
+            other_id != id && other_name == name
         });
         let label = if name.is_empty() { id[..12].to_owned() }
             else if duplicate { format!("{name} ({})", &id[..12]) }
@@ -1932,6 +1934,31 @@ pub fn create_share(output: &Path, display_name: &str) -> Result<CreatedShare> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peer_labels_detect_duplicate_of_local_metadata_name() {
+        let root = tempfile::tempdir().unwrap();
+        let share = create_share(&root.path().join("share"), "Shared").unwrap();
+        let mut config: serde_json::Value = serde_json::from_slice(
+            &fs::read(&share.server_configuration).unwrap()).unwrap();
+        let other = hex(&SigningKey::from_bytes(&[7; 32]).verifying_key().to_bytes());
+        config["members"][&other] = "reader".into();
+        config["member_names"] = json!({});
+        config["member_names"][&other] = "Shared".into();
+        fs::write(&share.server_configuration, serde_json::to_vec(&config).unwrap()).unwrap();
+
+        let listed = list_peers(&share.server_configuration).unwrap();
+        assert_eq!(listed.peers.len(), 2);
+        for peer in &listed.peers {
+            assert_eq!(peer.display_name, "Shared");
+            assert_eq!(peer.label, format!("Shared ({})", &peer.peer[..12]));
+        }
+        config["member_names"][&other] = "Other".into();
+        fs::write(&share.server_configuration, serde_json::to_vec(&config).unwrap()).unwrap();
+        let listed = list_peers(&share.server_configuration).unwrap();
+        assert!(listed.peers.iter().any(|peer| peer.local && peer.label == "Shared"));
+        assert!(listed.peers.iter().any(|peer| !peer.local && peer.label == "Other"));
+    }
 
     #[test]
     fn unprepared_invitation_can_be_abandoned_without_touching_share_data() {
