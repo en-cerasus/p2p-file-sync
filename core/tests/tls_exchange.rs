@@ -1096,6 +1096,16 @@ fn command_line_publish_can_be_served_to_two_registered_receive_hosts() {
                 pull_from_config(&receive_config, &path.join("client-state"), &destination)
                     .unwrap();
             assert_eq!(report.files_published, 1);
+            if index == 1 {
+                let id = settings["event_peer"].as_str().unwrap();
+                let mut peer = [0_u8; 32];
+                for (offset, byte) in peer.iter_mut().enumerate() {
+                    *byte = u8::from_str_radix(&id[offset * 2..offset * 2 + 2], 16).unwrap();
+                }
+                let status = p2p_sync_core::peer_status::observe(&receive_config, peer);
+                assert_eq!(status.connected, Some(false));
+                assert!(status.last_sync.unwrap().succeeded);
+            }
             assert_eq!(
                 std::fs::read(destination.join("譜面/試験譜面.tja")).unwrap(),
                 contents
