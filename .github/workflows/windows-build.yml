@@ -65,6 +65,19 @@ jobs:
             if (Compare-Object $names $expected) { throw 'Release ZIP has unexpected entries.' }
           } finally { $archive.Dispose() }
           dotnet run --project windows-tests/UpdateSmoke.csproj --configuration Release -- 'target/P2PSync-Windows.zip'
+          $launched = Start-Process -FilePath (Resolve-Path 'target/windows-publish/P2PSync.exe').Path `
+            -WorkingDirectory (Resolve-Path 'target/windows-publish').Path -WindowStyle Hidden -PassThru
+          try {
+            Start-Sleep -Seconds 5
+            $launched.Refresh()
+            if ($launched.HasExited) {
+              throw "Packaged GUI exited during startup (code $($launched.ExitCode))."
+            }
+          } finally {
+            $launched.Refresh()
+            if (-not $launched.HasExited) { Stop-Process -Id $launched.Id -Force }
+            $launched.Dispose()
+          }
           Get-FileHash 'target/P2PSync-Windows.zip' -Algorithm SHA256
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
