@@ -420,7 +420,14 @@ enum SyncCore {
         let label: String
         let role: String
         let local: Bool
+        let connected: Bool?
+        let last_sync: PeerLastSync?
         var id: String { peer }
+    }
+
+    struct PeerLastSync: Decodable, Sendable {
+        let at_unix: Int64
+        let succeeded: Bool
     }
 
     static func listPeers(configuration: URL) throws -> PeerList {

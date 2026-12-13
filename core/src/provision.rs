@@ -21,7 +21,7 @@ use time::{Duration, OffsetDateTime};
 use unicode_normalization::UnicodeNormalization;
 use rustls::pki_types::{CertificateDer, CertificateSigningRequestDer};
 
-use crate::{auth::Role, blob::BlobStore, host::{self, Sender},
+use crate::{auth::Role, blob::BlobStore, host::{self, Sender}, peer_status,
     invite::{Admission, Invitation, JoinRequest}};
 
 pub const DEFAULT_SIGNAL_URL: &str =
@@ -769,6 +769,8 @@ pub struct PeerEntry {
     pub label: String,
     pub role: Role,
     pub local: bool,
+    pub connected: Option<bool>,
+    pub last_sync: Option<peer_status::LastSync>,
 }
 
 /// Read the current generation's roster for either GUI. The supplied path is
@@ -806,8 +808,12 @@ pub fn list_peers(configuration: &Path) -> Result<PeerList> {
         let label = if name.is_empty() { id[..12].to_owned() }
             else if duplicate { format!("{name} ({})", &id[..12]) }
             else { name.to_owned() };
+        let observation = if id == local { peer_status::Observation {
+            connected: None, last_sync: None,
+        } } else { peer_status::observe(configuration, parse_hex::<32>(id)?) };
         peers.push(PeerEntry { peer: id.clone(), display_name: name.to_owned(),
-            label, role: *role, local: id == local });
+            label, role: *role, local: id == local,
+            connected: observation.connected, last_sync: observation.last_sync });
     }
     Ok(PeerList { share: hex(&roster.membership().share),
         generation: roster.membership().generation, peers })

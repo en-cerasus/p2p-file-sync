@@ -112,10 +112,27 @@ pub(crate) fn pull_with_reader_progress(
     cancelled: &dyn Fn() -> bool,
     progress: &dyn Fn(u64, u64),
 ) -> Result<SyncReport, DirectError> {
+    pull_with_reader_progress_observed(client, peer, timeout, store, roster, destination,
+        reader, cancelled, progress, &|| {})
+}
+
+pub(crate) fn pull_with_reader_progress_observed(
+    client: &Client,
+    peer: &PeerEndpoint,
+    timeout: Duration,
+    store: &mut Store,
+    roster: &Roster,
+    destination: Destination<'_>,
+    reader: Option<&PeerSigningKey>,
+    cancelled: &dyn Fn() -> bool,
+    progress: &dyn Fn(u64, u64),
+    authenticated: &dyn Fn(),
+) -> Result<SyncReport, DirectError> {
     if cancelled() {
         return Err(DirectError::Cancelled);
     }
     let (stream, history_capable) = connect(client, peer, timeout)?;
+    authenticated();
     pull_authenticated_stream_progress(stream, store, roster, destination, reader, reader,
         peer.event_peer, history_capable, cancelled, progress)
 }
@@ -563,9 +580,11 @@ pub fn serve_signed(
     roster: &Roster,
     completed: &BlobStore,
     signer: &PeerSigningKey,
+    authenticated: &dyn Fn(Option<PeerId>),
 ) -> Result<(), DirectError> {
     configure(&socket, timeout).map_err(DirectError::Socket)?;
-    serve_over_stream_signed(server, socket, peers, Some(identities), store, roster, completed, Some(signer))
+    serve_over_stream_signed(server, socket, peers, Some(identities), store, roster,
+        completed, Some(signer), authenticated)
 }
 
 /// Serve a supplied byte stream with the same TLS peer checks as TCP.
@@ -577,7 +596,8 @@ pub fn serve_over_stream(
     roster: &Roster,
     completed: &BlobStore,
 ) -> Result<(), DirectError> {
-    serve_over_stream_signed(server, stream, peers, None, store, roster, completed, None)
+    serve_over_stream_signed(server, stream, peers, None, store, roster, completed,
+        None, &|_| {})
 }
 
 fn serve_over_stream_signed(
@@ -589,6 +609,7 @@ fn serve_over_stream_signed(
     roster: &Roster,
     completed: &BlobStore,
     signer: Option<&PeerSigningKey>,
+    authenticated: &dyn Fn(Option<PeerId>),
 ) -> Result<(), DirectError> {
     let (mut connection, pin) = server
         .accept_registered_with_pin(stream, peers)
@@ -598,6 +619,7 @@ fn serve_over_stream_signed(
             .ok_or(DirectError::Wire(WireError::InvalidFrame))?;
         challenge_member(&mut connection, roster, expected).map_err(DirectError::Wire)?;
     }
+    authenticated(identities.and_then(|members| members.get(&pin)).copied());
     let mut session = ShareSession::default();
     while session
         .serve_next_signed(&mut connection, store, completed, roster, signer)

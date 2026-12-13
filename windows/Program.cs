@@ -1027,9 +1027,19 @@ internal sealed class SyncWindow : Window
             }
             loadedPeers = list.Peers;
             peerList.ItemsSource = loadedPeers.Select(peer =>
-                $"{peer.Label}  /  {(peer.Role == "Writer" ? "読み書き" : "読み取り専用")}" +
-                (peer.Local ? "  (この端末)" : "")).ToArray();
-            peerStatus.Text = $"世代 {list.Generation}・{list.Peers.Length} 台。接続状態と最終同期は未確認です。";
+            {
+                var connection = peer.Connected switch
+                {
+                    true => "通信中", false => "現在通信なし", _ => "未確認",
+                };
+                var last = peer.LastSync is { } sync
+                    ? $"{(sync.Succeeded ? "成功" : "失敗")} " +
+                      $"{DateTimeOffset.FromUnixTimeSeconds(sync.AtUnix).ToLocalTime():yyyy/MM/dd HH:mm}"
+                    : "未確認";
+                return $"{peer.Label}  /  {(peer.Role == "Writer" ? "読み書き" : "読み取り専用")}" +
+                    (peer.Local ? "  (この端末)" : $"  /  {connection}  /  最終通信 {last}");
+            }).ToArray();
+            peerStatus.Text = $"世代 {list.Generation}・{list.Peers.Length} 台。端末一覧を更新しました。";
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or
             DllNotFoundException or EntryPointNotFoundException or JsonException)
@@ -2878,7 +2888,13 @@ internal static class SyncCore
         [property: JsonPropertyName("display_name")] string DisplayName,
         [property: JsonPropertyName("label")] string Label,
         [property: JsonPropertyName("role")] string Role,
-        [property: JsonPropertyName("local")] bool Local);
+        [property: JsonPropertyName("local")] bool Local,
+        [property: JsonPropertyName("connected")] bool? Connected,
+        [property: JsonPropertyName("last_sync")] PeerLastSync? LastSync);
+
+    internal sealed record PeerLastSync(
+        [property: JsonPropertyName("at_unix")] long AtUnix,
+        [property: JsonPropertyName("succeeded")] bool Succeeded);
 
     internal sealed record PeerList(
         [property: JsonPropertyName("share")] string Share,

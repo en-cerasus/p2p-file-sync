@@ -168,6 +168,19 @@ struct JoinView: View {
                             Text(peer.label + (peer.local ? "（この端末）" : ""))
                             Text(peer.role == "Writer" ? "読み書き可能" : "読み取り専用")
                                 .font(.caption).foregroundStyle(.secondary)
+                            if !peer.local {
+                                Text(peer.connected == true ? "通信中" :
+                                     peer.connected == false ? "現在通信なし" : "接続状態は未確認")
+                                    .font(.caption).foregroundStyle(.secondary)
+                                if let last = peer.last_sync {
+                                    Text("最終通信: \(last.succeeded ? "成功" : "失敗") " +
+                                         Date(timeIntervalSince1970: TimeInterval(last.at_unix))
+                                            .formatted(date: .abbreviated, time: .shortened))
+                                        .font(.caption).foregroundStyle(.secondary)
+                                } else {
+                                    Text("最終通信: 未確認").font(.caption).foregroundStyle(.secondary)
+                                }
+                            }
                             if managerFolder != nil && !peer.local {
                                 Button("この端末を登録解除", role: .destructive) {
                                     selectedRemovalPeer = peer.peer
@@ -614,7 +627,7 @@ struct JoinView: View {
             }.value
             registeredPeers = list.peers
             peerGeneration = list.generation
-            peerStatus = "世代 \(peerGeneration)。接続状態と最終同期は未確認です。"
+            peerStatus = "世代 \(peerGeneration)。端末一覧を更新しました。"
         } catch {
             peerStatus = "端末一覧を読み込めませんでした。共有設定を確認してください。"
         }

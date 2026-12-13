@@ -15,6 +15,7 @@ pub mod isolation;
 mod local_target;
 pub mod materialize;
 pub mod names;
+pub mod peer_status;
 pub mod projection;
 pub mod provision;
 pub mod publish;

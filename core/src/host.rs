@@ -1,4 +1,5 @@
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
     io::{Read, Write},
@@ -25,6 +26,7 @@ use crate::{
     local_target::{open_root, NewFileTarget},
     materialize::FileTarget,
     names::collision_key,
+    peer_status,
     projection::Projection,
     publish::{
         ensure_recovered_directory, publish_directory_path, publish_file, publish_tree,
@@ -248,6 +250,7 @@ pub struct Sender {
     recovery_review_marker: PathBuf,
     recovery_anchor: Option<(PathBuf, PeerId)>,
     _session_lock: File,
+    peer_status_configuration: PathBuf,
 }
 
 impl Sender {
@@ -417,6 +420,7 @@ impl Sender {
             recovery_review_marker: root.join("recovery-review-required"),
             recovery_anchor,
             _session_lock: session_lock,
+            peer_status_configuration: configuration.to_owned(),
         };
         if recovery_only {
             if recovery_behind {
@@ -2453,7 +2457,10 @@ impl Sender {
                 Err(std::fs::TryLockError::Error(error)) => return Err(HostError::Io(error)),
             }
         }
-        direct::serve_signed(
+        let status_configuration = self.peer_status_configuration.clone();
+        let active = RefCell::new(None);
+        let observed = RefCell::new(None);
+        let result = direct::serve_signed(
             &self.server,
             socket,
             &self.client_pins,
@@ -2463,8 +2470,18 @@ impl Sender {
             &self.roster,
             &self.completed,
             &self.signer,
-        )
-        .map_err(HostError::Direct)
+            &|peer| {
+                if let Some(peer) = peer {
+                    *observed.borrow_mut() = Some(peer);
+                    *active.borrow_mut() = peer_status::begin(&status_configuration, peer).ok();
+                }
+            },
+        );
+        drop(active);
+        if let Some(peer) = observed.into_inner() {
+            let _ = peer_status::finish(&status_configuration, peer, result.is_ok());
+        }
+        result.map_err(HostError::Direct)
     }
 }
 
@@ -4824,7 +4841,8 @@ pub(crate) fn pull_with_originals_progress(
     let mut first_error = None;
     let mut succeeded = false;
     for peer in &peers {
-        let report = direct::pull_with_reader_progress(
+        let active = RefCell::new(None);
+        let report = direct::pull_with_reader_progress_observed(
             &client,
             peer,
             Duration::from_secs(15),
@@ -4838,7 +4856,16 @@ pub(crate) fn pull_with_originals_progress(
             reader.as_ref(),
             cancelled,
             progress,
+            &|| {
+                if let Some(id) = peer.event_peer {
+                    *active.borrow_mut() = peer_status::begin(configuration, id).ok();
+                }
+            },
         );
+        drop(active);
+        if let Some(id) = peer.event_peer {
+            let _ = peer_status::finish(configuration, id, report.is_ok());
+        }
         match report {
             Ok(report) => {
                 succeeded = true;
