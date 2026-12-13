@@ -432,7 +432,7 @@ struct WriterView: View {
             let created = try await Task.detached(priority: .utility) {
                 try SyncCore.createShare(output: output, displayName: name)
             }.value
-            try Data().write(to: output.appendingPathComponent("source-isolated-v1"), options: .atomic)
+            try Data().write(to: output.appendingPathComponent("share-folders-isolated-v1"), options: .atomic)
             configFolder = output
             internalConfigPath = output.path
             configBookmark = Data()

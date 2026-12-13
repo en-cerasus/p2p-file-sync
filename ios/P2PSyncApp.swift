@@ -107,9 +107,9 @@ private func startSyncConfigAccess(_ folder: URL) throws -> Bool {
     return true
 }
 
-/// Existing manually selected configurations keep their Files destination.
-/// App-private shares use a separate folder so a new join cannot mix files
-/// with the previously selected share. The UUID is stable across generations.
+/// Existing configurations keep their Files destination. Newly joined
+/// app-private shares use a separate folder. An already created isolated
+/// destination also stays selected after an app update.
 private func receiverDestination(for folder: URL, documents: URL) throws -> URL {
     let support = try FileManager.default.url(for: .applicationSupportDirectory,
                                               in: .userDomainMask, appropriateFor: nil, create: true)
@@ -124,8 +124,13 @@ private func receiverDestination(for folder: URL, documents: URL) throws -> URL 
     guard let id = UUID(uuidString: base.lastPathComponent) else {
         throw SyncRunner.Failure.permissionUnavailable
     }
-    return documents.appendingPathComponent("P2PSync Shares", isDirectory: true)
+    let isolated = documents.appendingPathComponent("P2PSync Shares", isDirectory: true)
         .appendingPathComponent(id.uuidString, isDirectory: true)
+    guard FileManager.default.fileExists(atPath: base.appendingPathComponent("share-folders-isolated-v1").path)
+            || FileManager.default.fileExists(atPath: base.appendingPathComponent("source-isolated-v1").path)
+            || FileManager.default.fileExists(atPath: isolated.path)
+    else { return documents.appendingPathComponent("P2PSync", isDirectory: true) }
+    return isolated
 }
 
 /// New app-private shares opt into an isolated source. Older shares retain
@@ -144,7 +149,8 @@ func writerSourceFolder(for folder: URL?, documents: URL) -> URL {
         ? parent.deletingLastPathComponent() : folder
     guard base.resolvingSymlinksInPath().path.hasPrefix(shares),
           let id = UUID(uuidString: base.lastPathComponent),
-          FileManager.default.fileExists(atPath: base.appendingPathComponent("source-isolated-v1").path)
+          (FileManager.default.fileExists(atPath: base.appendingPathComponent("share-folders-isolated-v1").path)
+           || FileManager.default.fileExists(atPath: base.appendingPathComponent("source-isolated-v1").path))
     else { return legacy }
     return documents.appendingPathComponent("P2PShared Shares", isDirectory: true)
         .appendingPathComponent(id.uuidString, isDirectory: true)
