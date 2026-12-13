@@ -422,6 +422,7 @@ enum SyncCore {
         let local: Bool
         let connected: Bool?
         let last_sync: PeerLastSync?
+        let last_pull: PeerLastSync?
         var id: String { peer }
     }
 

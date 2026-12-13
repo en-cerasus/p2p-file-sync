@@ -180,6 +180,14 @@ struct JoinView: View {
                                 } else {
                                     Text("最終通信: 未確認").font(.caption).foregroundStyle(.secondary)
                                 }
+                                if let last = peer.last_pull {
+                                    Text("最終取得: \(last.succeeded ? "成功" : "失敗") " +
+                                         Date(timeIntervalSince1970: TimeInterval(last.at_unix))
+                                            .formatted(date: .abbreviated, time: .shortened))
+                                        .font(.caption).foregroundStyle(.secondary)
+                                } else {
+                                    Text("最終取得: 未確認").font(.caption).foregroundStyle(.secondary)
+                                }
                             }
                             if managerFolder != nil && !peer.local {
                                 Button("この端末を登録解除", role: .destructive) {

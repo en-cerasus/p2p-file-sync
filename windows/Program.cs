@@ -1036,8 +1036,13 @@ internal sealed class SyncWindow : Window
                     ? $"{(sync.Succeeded ? "成功" : "失敗")} " +
                       $"{DateTimeOffset.FromUnixTimeSeconds(sync.AtUnix).ToLocalTime():yyyy/MM/dd HH:mm}"
                     : "未確認";
-                return $"{peer.Label}  /  {(peer.Role == "Writer" ? "読み書き" : "読み取り専用")}" +
-                    (peer.Local ? "  (この端末)" : $"  /  {connection}  /  最終通信 {last}");
+                var pull = peer.LastPull is { } completed
+                    ? $"{(completed.Succeeded ? "成功" : "失敗")} " +
+                      $"{DateTimeOffset.FromUnixTimeSeconds(completed.AtUnix).ToLocalTime():yyyy/MM/dd HH:mm}"
+                    : "未確認";
+                var nameAndRole = $"{peer.Label}  /  {(peer.Role == "Writer" ? "読み書き" : "読み取り専用")}";
+                return peer.Local ? nameAndRole + " (この端末)" :
+                    $"{nameAndRole}\n  {connection}  /  最終通信 {last}\n  最終取得 {pull}";
             }).ToArray();
             peerStatus.Text = $"世代 {list.Generation}・{list.Peers.Length} 台。端末一覧を更新しました。";
         }
@@ -2890,7 +2895,8 @@ internal static class SyncCore
         [property: JsonPropertyName("role")] string Role,
         [property: JsonPropertyName("local")] bool Local,
         [property: JsonPropertyName("connected")] bool? Connected,
-        [property: JsonPropertyName("last_sync")] PeerLastSync? LastSync);
+        [property: JsonPropertyName("last_sync")] PeerLastSync? LastSync,
+        [property: JsonPropertyName("last_pull")] PeerLastSync? LastPull);
 
     internal sealed record PeerLastSync(
         [property: JsonPropertyName("at_unix")] long AtUnix,

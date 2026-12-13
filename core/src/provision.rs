@@ -771,6 +771,7 @@ pub struct PeerEntry {
     pub local: bool,
     pub connected: Option<bool>,
     pub last_sync: Option<peer_status::LastSync>,
+    pub last_pull: Option<peer_status::LastSync>,
 }
 
 /// Read the current generation's roster for either GUI. The supplied path is
@@ -809,11 +810,12 @@ pub fn list_peers(configuration: &Path) -> Result<PeerList> {
             else if duplicate { format!("{name} ({})", &id[..12]) }
             else { name.to_owned() };
         let observation = if id == local { peer_status::Observation {
-            connected: None, last_sync: None,
+            connected: None, last_sync: None, last_pull: None,
         } } else { peer_status::observe(configuration, parse_hex::<32>(id)?) };
         peers.push(PeerEntry { peer: id.clone(), display_name: name.to_owned(),
             label, role: *role, local: id == local,
-            connected: observation.connected, last_sync: observation.last_sync });
+            connected: observation.connected, last_sync: observation.last_sync,
+            last_pull: observation.last_pull });
     }
     Ok(PeerList { share: hex(&roster.membership().share),
         generation: roster.membership().generation, peers })

@@ -1166,6 +1166,17 @@ fn command_line_publish_can_be_served_to_two_registered_receive_hosts() {
         serving.join().unwrap();
     });
 
+    let receive_config = setup.join("receiver-1/direct.json");
+    let receive_settings: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&receive_config).unwrap()).unwrap();
+    let id = receive_settings["event_peer"].as_str().unwrap();
+    let mut peer = [0_u8; 32];
+    for (offset, byte) in peer.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&id[offset * 2..offset * 2 + 2], 16).unwrap();
+    }
+    assert!(p2p_sync_core::peer_status::observe(&receive_config, peer)
+        .last_pull.unwrap().succeeded);
+
     let mut legacy: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&server_config).unwrap()).unwrap();
     let pin = legacy["client_pins"][0].clone();

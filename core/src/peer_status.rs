@@ -18,6 +18,7 @@ pub struct LastSync {
 pub struct Observation {
     pub connected: Option<bool>,
     pub last_sync: Option<LastSync>,
+    pub last_pull: Option<LastSync>,
 }
 
 fn base(configuration: &Path) -> io::Result<PathBuf> {
@@ -49,7 +50,18 @@ pub fn begin(configuration: &Path, peer: PeerId) -> io::Result<File> {
 /// Record the outcome after the authenticated session ends. This never stores
 /// a key, address, filename or file contents.
 pub fn finish(configuration: &Path, peer: PeerId, succeeded: bool) -> io::Result<()> {
+    write_result(configuration, peer, succeeded, false)
+}
+
+/// Record the result of an authenticated file pull after the local receiver
+/// has finished applying it. This is separate from any other TLS exchange.
+pub fn finish_pull(configuration: &Path, peer: PeerId, succeeded: bool) -> io::Result<()> {
+    write_result(configuration, peer, succeeded, true)
+}
+
+fn write_result(configuration: &Path, peer: PeerId, succeeded: bool, pull: bool) -> io::Result<()> {
     let (presence, status, directory) = peer_files(configuration, peer)?;
+    let status = if pull { status.with_extension("pull.json") } else { status };
     fs::create_dir_all(&directory)?;
     let _presence = OpenOptions::new().read(true).write(true).create(true).truncate(false)
         .open(presence)?;
@@ -65,9 +77,19 @@ pub fn finish(configuration: &Path, peer: PeerId, succeeded: bool) -> io::Result
     Ok(())
 }
 
+fn read_result(status: &Path) -> Option<LastSync> {
+    File::open(status).ok().and_then(|file| {
+        let mut bytes = Vec::new();
+        file.take(1025).read_to_end(&mut bytes).ok()?;
+        if bytes.len() > 1024 { return None; }
+        serde_json::from_slice::<LastSync>(&bytes).ok()
+            .filter(|value| (0..=253_402_300_799).contains(&value.at_unix))
+    })
+}
+
 pub fn observe(configuration: &Path, peer: PeerId) -> Observation {
     let Ok((presence, status, _)) = peer_files(configuration, peer) else {
-        return Observation { connected: None, last_sync: None };
+        return Observation { connected: None, last_sync: None, last_pull: None };
     };
     let connected = match OpenOptions::new().read(true).write(true).open(presence) {
         Ok(file) => match file.try_lock() {
@@ -77,14 +99,9 @@ pub fn observe(configuration: &Path, peer: PeerId) -> Observation {
         },
         Err(_) => None,
     };
-    let last_sync = File::open(status).ok().and_then(|file| {
-        let mut bytes = Vec::new();
-        file.take(1025).read_to_end(&mut bytes).ok()?;
-        if bytes.len() > 1024 { return None; }
-        serde_json::from_slice::<LastSync>(&bytes).ok()
-            .filter(|value| (0..=253_402_300_799).contains(&value.at_unix))
-    });
-    Observation { connected, last_sync }
+    let last_sync = read_result(&status);
+    let last_pull = read_result(&status.with_extension("pull.json"));
+    Observation { connected, last_sync, last_pull }
 }
 
 #[cfg(test)]
@@ -101,6 +118,11 @@ mod tests {
         assert_eq!(observe(&configuration, peer).connected, Some(true));
         finish(&configuration, peer, true).unwrap();
         assert!(observe(&configuration, peer).last_sync.unwrap().succeeded);
+        assert!(observe(&configuration, peer).last_pull.is_none());
+        finish_pull(&configuration, peer, false).unwrap();
+        assert!(!observe(&configuration, peer).last_pull.unwrap().succeeded);
+        finish(&configuration, peer, true).unwrap();
+        assert!(!observe(&configuration, peer).last_pull.unwrap().succeeded);
         drop(active);
         assert_eq!(observe(&configuration, peer).connected, Some(false));
     }

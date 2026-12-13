@@ -4865,6 +4865,7 @@ pub(crate) fn pull_with_originals_progress(
         drop(active);
         if let Some(id) = peer.event_peer {
             let _ = peer_status::finish(configuration, id, report.is_ok());
+            let _ = peer_status::finish_pull(configuration, id, report.is_ok());
         }
         match report {
             Ok(report) => {
