@@ -1027,7 +1027,7 @@ internal sealed class SyncWindow : Window
             }
             loadedPeers = list.Peers;
             peerList.ItemsSource = loadedPeers.Select(peer =>
-                $"{peer.Label} [{peer.Peer[..12]}]  /  {(peer.Role == "Writer" ? "読み書き" : "読み取り専用")}" +
+                $"{peer.Label}  /  {(peer.Role == "Writer" ? "読み書き" : "読み取り専用")}" +
                 (peer.Local ? "  (この端末)" : "")).ToArray();
             peerStatus.Text = $"世代 {list.Generation}・{list.Peers.Length} 台。接続状態と最終同期は未確認です。";
         }

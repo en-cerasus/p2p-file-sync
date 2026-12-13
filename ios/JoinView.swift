@@ -166,8 +166,7 @@ struct JoinView: View {
                     ForEach(registeredPeers) { peer in
                         VStack(alignment: .leading) {
                             Text(peer.label + (peer.local ? "（この端末）" : ""))
-                            Text(String(peer.peer.prefix(12)) + "・" +
-                                (peer.role == "Writer" ? "読み書き可能" : "読み取り専用"))
+                            Text(peer.role == "Writer" ? "読み書き可能" : "読み取り専用")
                                 .font(.caption).foregroundStyle(.secondary)
                             if managerFolder != nil && !peer.local {
                                 Button("この端末を登録解除", role: .destructive) {
