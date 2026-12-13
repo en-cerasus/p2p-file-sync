@@ -54,6 +54,14 @@ struct WriterView: View {
     @State private var confirmMove = false
     @State private var confirmResolve = false
 
+    private var sourceLabel: String {
+        guard let sourceFolder else { return "共有元フォルダーを準備しています" }
+        let parent = sourceFolder.deletingLastPathComponent().lastPathComponent
+        let relative = parent == "P2PShared Shares"
+            ? "P2PShared Shares / \(sourceFolder.lastPathComponent)" : "P2PShared"
+        return "このiPhone内の P2P Sync / \(relative)"
+    }
+
     var body: some View {
         Form {
             Section("書き込みピア") {
@@ -66,7 +74,7 @@ struct WriterView: View {
                     .foregroundStyle(.secondary)
             }
             Section("共有元") {
-                Text("このiPhone内の P2PSync / P2PShared")
+                Text(sourceLabel)
                 Text("Filesアプリでこのフォルダーに譜面・音源を入れます。")
                     .font(.caption).foregroundStyle(.secondary)
                 Button("新規・変更ファイルを登録") { Task { await refresh() } }
@@ -270,7 +278,6 @@ struct WriterView: View {
         .navigationTitle("共有・配信")
         .task {
             restoreConfigFolder()
-            prepareSourceFolder()
         }
         .onChange(of: internalConfigPath) { _, _ in
             stopServer()
@@ -299,7 +306,7 @@ struct WriterView: View {
             Button("作成") { Task { await createShare() } }
             Button("キャンセル", role: .cancel) { }
         } message: {
-            Text("表示名を入力して共有を作成します。共有元にはこのiPhone内のP2PSharedを使います。")
+            Text("表示名を入力して共有を作成します。共有元フォルダーは作成後に表示します。")
         }
         .fileImporter(isPresented: $pickingFolder, allowedContentTypes: [.folder]) { selection in
             switch selection {
@@ -379,10 +386,11 @@ struct WriterView: View {
         do {
             let documents = try FileManager.default.url(for: .documentDirectory, in: .userDomainMask,
                                                         appropriateFor: nil, create: true)
-            let folder = documents.appendingPathComponent("P2PShared", isDirectory: true)
+            let folder = writerSourceFolder(for: configFolder, documents: documents)
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             sourceFolder = folder
         } catch {
+            sourceFolder = nil
             result = "共有元フォルダーを作成できませんでした。"
         }
     }
@@ -424,12 +432,13 @@ struct WriterView: View {
             let created = try await Task.detached(priority: .utility) {
                 try SyncCore.createShare(output: output, displayName: name)
             }.value
+            try Data().write(to: output.appendingPathComponent("source-isolated-v1"), options: .atomic)
             configFolder = output
             internalConfigPath = output.path
             configBookmark = Data()
             invalidateLists()
             prepareSourceFolder()
-            result = "共有を作成しました（端末 \(String(created.peer.prefix(12)))）。P2PSharedへファイルを入れて登録できます。"
+            result = "共有を作成しました（端末 \(String(created.peer.prefix(12)))）。表示中の共有元へファイルを入れて登録できます。"
         } catch {
             result = "共有を作成できませんでした。表示名と保存領域を確認してください。"
         }
@@ -464,6 +473,7 @@ struct WriterView: View {
     }
 
     private func restoreConfigFolder() {
+        defer { prepareSourceFolder() }
         if !internalConfigPath.isEmpty {
             let local = URL(fileURLWithPath: internalConfigPath, isDirectory: true)
             if FileManager.default.fileExists(atPath: local.appendingPathComponent("server.json").path) {

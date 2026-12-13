@@ -272,6 +272,9 @@ struct JoinView: View {
                     Task { @MainActor in route = rtcStatusText(message) }
                 }
             }.value
+            if joined.role == "Writer" {
+                try Data().write(to: share.appendingPathComponent("source-isolated-v1"), options: .atomic)
+            }
             // Keep the previous selection so joining another share never
             // strands an existing manually selected or app-private config.
             if !directConfigPath.isEmpty || !directBookmark.isEmpty ||

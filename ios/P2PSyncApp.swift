@@ -128,6 +128,28 @@ private func receiverDestination(for folder: URL, documents: URL) throws -> URL 
         .appendingPathComponent(id.uuidString, isDirectory: true)
 }
 
+/// New app-private shares opt into an isolated source. Older shares retain
+/// P2PShared so an update never silently changes their existing source tree.
+func writerSourceFolder(for folder: URL?, documents: URL) -> URL {
+    let legacy = documents.appendingPathComponent("P2PShared", isDirectory: true)
+    guard let folder,
+          let support = try? FileManager.default.url(for: .applicationSupportDirectory,
+                                                     in: .userDomainMask, appropriateFor: nil, create: true) else {
+        return legacy
+    }
+    let shares = support.appendingPathComponent("P2PSync/Shares", isDirectory: true)
+        .resolvingSymlinksInPath().path + "/"
+    let parent = folder.deletingLastPathComponent()
+    let base = parent.lastPathComponent == "generations"
+        ? parent.deletingLastPathComponent() : folder
+    guard base.resolvingSymlinksInPath().path.hasPrefix(shares),
+          let id = UUID(uuidString: base.lastPathComponent),
+          FileManager.default.fileExists(atPath: base.appendingPathComponent("source-isolated-v1").path)
+    else { return legacy }
+    return documents.appendingPathComponent("P2PShared Shares", isDirectory: true)
+        .appendingPathComponent(id.uuidString, isDirectory: true)
+}
+
 func rtcStatusText(_ status: String) -> String {
     if status == "relay-limit" { return "TURN中継の使用量上限に達しました。" }
     if status == "failed" { return "WebRTC接続に失敗しました。再接続します…" }
