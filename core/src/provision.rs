@@ -2,6 +2,7 @@
 //! Admission and invitation delivery are separate steps.
 
 use std::{
+    collections::BTreeMap,
     fs::{self, OpenOptions},
     io::{self, Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener},
@@ -774,6 +775,69 @@ pub struct PeerEntry {
     pub last_pull: Option<peer_status::LastSync>,
 }
 
+#[derive(Debug, Deserialize, Serialize)]
+struct LocalPeerNames {
+    version: u8,
+    names: BTreeMap<String, String>,
+}
+
+impl Default for LocalPeerNames {
+    fn default() -> Self { Self { version: 1, names: BTreeMap::new() } }
+}
+
+fn private_share_root(configuration: &Path) -> Result<&Path> {
+    let root = configuration.parent().context("missing share directory")?;
+    if root.file_name().is_some_and(|name| name.to_string_lossy().parse::<u64>().is_ok())
+        && root.parent().and_then(Path::file_name).is_some_and(|name| name == "generations") {
+        return root.parent().and_then(Path::parent).context("missing share root");
+    }
+    Ok(root)
+}
+
+fn read_local_peer_names(root: &Path) -> Result<LocalPeerNames> {
+    let path = root.join("peer-names.json");
+    if !path.try_exists()? { return Ok(LocalPeerNames::default()); }
+    let names: LocalPeerNames = serde_json::from_slice(&read_limited(&path, 512 * 1024)?)?;
+    if names.version != 1 || names.names.len() > 1024 || names.names.iter().any(|(id, name)| {
+        parse_hex::<32>(id).is_err() || name.is_empty() || name.chars().count() > 64
+            || name.chars().any(char::is_control) || name.nfc().ne(name.chars())
+    }) { bail!("invalid local peer names"); }
+    Ok(names)
+}
+
+/// Change only this device's presentation name for a registered peer. Signed
+/// membership, peer identity, credentials and other devices are untouched.
+/// An empty name clears the local override.
+pub fn set_local_peer_name(configuration: &Path, peer_id: &str, name: &str) -> Result<()> {
+    let roster = host::read_sender_roster(configuration)
+        .map_err(|error| anyhow::anyhow!("invalid peer roster: {error:?}"))?;
+    let metadata: serde_json::Value = serde_json::from_slice(
+        &read_limited(&configuration.parent().context("missing share directory")?
+            .join("share.json"), 4096)?)?;
+    if metadata["share"].as_str() != Some(hex(&roster.membership().share).as_str()) {
+        bail!("share metadata mismatch");
+    }
+    let peer = parse_hex::<32>(peer_id)?;
+    if !roster.membership().members.contains(&peer) { bail!("peer is not registered"); }
+    let name: String = name.nfc().collect();
+    if !name.is_empty() && (name.trim().is_empty() || name.chars().count() > 64
+        || name.chars().any(char::is_control)) { bail!("invalid display name"); }
+    let root = private_share_root(configuration)?;
+    let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false)
+        .open(root.join(".peer-names.lock"))?;
+    lock.lock()?;
+    let mut names = read_local_peer_names(root)?;
+    let id = hex(&peer);
+    if name.is_empty() { names.names.remove(&id); }
+    else { names.names.insert(id, name); }
+    let bytes = serde_json::to_vec_pretty(&names)?;
+    let mut temporary = tempfile::NamedTempFile::new_in(root)?;
+    temporary.write_all(&bytes)?;
+    temporary.as_file().sync_all()?;
+    temporary.persist(root.join("peer-names.json"))?;
+    Ok(())
+}
+
 /// Read the current generation's roster for either GUI. The supplied path is
 /// the private server.json of this device; names are presentation metadata.
 pub fn list_peers(configuration: &Path) -> Result<PeerList> {
@@ -790,11 +854,13 @@ pub fn list_peers(configuration: &Path) -> Result<PeerList> {
         bail!("local peer metadata differs from roster");
     }
     let names = config["member_names"].as_object();
+    let aliases = read_local_peer_names(private_share_root(configuration)?)?;
     let own_name = metadata["display_name"].as_str().context("missing local name")?;
     let mut entries = Vec::new();
     for (peer, role) in roster.roles() {
         let id = hex(peer);
-        let name = if id == local { Some(own_name) }
+        let name = if let Some(alias) = aliases.names.get(&id) { Some(alias.as_str()) }
+            else if id == local { Some(own_name) }
             else { names.and_then(|entries| entries.get(&id)).and_then(|value| value.as_str()) };
         let name = name.filter(|name| !name.is_empty() && name.chars().count() <= 64
             && !name.chars().any(char::is_control)
@@ -1966,6 +2032,21 @@ mod tests {
         let listed = list_peers(&share.server_configuration).unwrap();
         assert!(listed.peers.iter().any(|peer| peer.local && peer.label == "Shared"));
         assert!(listed.peers.iter().any(|peer| !peer.local && peer.label == "Other"));
+        let original_config = fs::read(&share.server_configuration).unwrap();
+        let original_metadata = fs::read(root.path().join("share/share.json")).unwrap();
+        set_local_peer_name(&share.server_configuration, &other, "Shared").unwrap();
+        let duplicate = list_peers(&share.server_configuration).unwrap();
+        assert!(duplicate.peers.iter().all(|peer| peer.label.ends_with(&format!("({})", &peer.peer[..12]))));
+        set_local_peer_name(&share.server_configuration, &other, "Renamed").unwrap();
+        assert!(list_peers(&share.server_configuration).unwrap().peers.iter()
+            .any(|peer| peer.peer == other && peer.label == "Renamed"));
+        assert!(set_local_peer_name(&share.server_configuration, &"ff".repeat(32), "Unknown").is_err());
+        assert!(set_local_peer_name(&share.server_configuration, &other, "Bad\nName").is_err());
+        set_local_peer_name(&share.server_configuration, &other, "").unwrap();
+        assert!(list_peers(&share.server_configuration).unwrap().peers.iter()
+            .any(|peer| peer.peer == other && peer.label == "Other"));
+        assert_eq!(fs::read(&share.server_configuration).unwrap(), original_config);
+        assert_eq!(fs::read(root.path().join("share/share.json")).unwrap(), original_metadata);
     }
 
     #[test]

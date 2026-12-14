@@ -69,6 +69,7 @@ internal sealed class SyncWindow : Window
     private readonly TextBlock joinStatus = new() { TextWrapping = TextWrapping.Wrap };
     private readonly Button loadPeersButton = new() { Content = "登録端末を確認", Margin = new Thickness(0, 12, 0, 0) };
     private readonly ListBox peerList = new() { MaxHeight = 180 };
+    private readonly Button renamePeerButton = new() { Content = "選択した端末の表示名を変更（この端末のみ）", Margin = new Thickness(0, 8, 0, 0) };
     private readonly TextBlock peerStatus = new() { TextWrapping = TextWrapping.Wrap };
     private readonly Button removePeerButton = new() { Content = "選択した端末を登録解除", Margin = new Thickness(0, 8, 0, 0) };
     private readonly Button resumeRevocationButton = new() { Content = "登録解除を再開", Margin = new Thickness(0, 8, 0, 0) };
@@ -252,6 +253,7 @@ internal sealed class SyncWindow : Window
         sharePanel.Children.Add(joinStatus);
         sharePanel.Children.Add(loadPeersButton);
         sharePanel.Children.Add(peerList);
+        sharePanel.Children.Add(renamePeerButton);
         sharePanel.Children.Add(removePeerButton);
         sharePanel.Children.Add(resumeRevocationButton);
         sharePanel.Children.Add(peerStatus);
@@ -396,6 +398,7 @@ internal sealed class SyncWindow : Window
         resumeExistingButton.Click += async (_, _) => await UpdateExistingPeer(true);
         loadPeersButton.Click += async (_, _) => await LoadPeers();
         peerList.SelectionChanged += (_, _) => UpdateControls();
+        renamePeerButton.Click += async (_, _) => await RenamePeer();
         removePeerButton.Click += async (_, _) => await RemovePeer(false);
         resumeRevocationButton.Click += async (_, _) => await RemovePeer(true);
         cancelJoinButton.Click += (_, _) =>
@@ -1054,6 +1057,58 @@ internal sealed class SyncWindow : Window
         finally { UpdateControls(); }
     }
 
+    private string? AskLocalPeerName(string current)
+    {
+        var dialog = new Window { Owner = this, Title = "この端末での表示名", Width = 420,
+            Height = 190, ResizeMode = ResizeMode.NoResize,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner };
+        var panel = new StackPanel { Margin = new Thickness(16) };
+        panel.Children.Add(new TextBlock { Text = "この端末に表示する名前。空欄で元の名前に戻します。",
+            TextWrapping = TextWrapping.Wrap });
+        var name = new TextBox { Text = current, Margin = new Thickness(0, 8, 0, 12) };
+        panel.Children.Add(name);
+        var buttons = new StackPanel { Orientation = Orientation.Horizontal,
+            HorizontalAlignment = HorizontalAlignment.Right };
+        var cancel = new Button { Content = "キャンセル", Margin = new Thickness(0, 0, 8, 0), MinWidth = 80 };
+        var save = new Button { Content = "保存", MinWidth = 80, IsDefault = true };
+        cancel.Click += (_, _) => dialog.DialogResult = false;
+        save.Click += (_, _) => dialog.DialogResult = true;
+        buttons.Children.Add(cancel);
+        buttons.Children.Add(save);
+        panel.Children.Add(buttons);
+        dialog.Content = panel;
+        return dialog.ShowDialog() == true ? name.Text : null;
+    }
+
+    private async Task RenamePeer()
+    {
+        if (peerList.SelectedIndex < 0 || peerList.SelectedIndex >= loadedPeers.Length) return;
+        var selected = loadedPeers[peerList.SelectedIndex];
+        var server = writerConfiguration;
+        if (server is null && configuration is not null)
+        {
+            var candidate = Path.Combine(Path.GetDirectoryName(configuration)!, "server.json");
+            if (File.Exists(candidate)) server = candidate;
+        }
+        if (server is null) return;
+        var name = AskLocalPeerName(selected.DisplayName);
+        if (name is null) return;
+        renamePeerButton.IsEnabled = false;
+        try
+        {
+            var result = await Task.Run(() => SyncCore.SetLocalPeerName(server, selected.Peer, name));
+            if (result != 0) { peerStatus.Text = "表示名を保存できませんでした。1～64文字で入力してください。"; return; }
+            await LoadPeers();
+            peerStatus.Text = "この端末での表示名を更新しました。他端末の表示は変わりません。";
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or
+            DllNotFoundException or EntryPointNotFoundException)
+        {
+            peerStatus.Text = "表示名を保存できませんでした。";
+        }
+        finally { UpdateControls(); }
+    }
+
     private async Task RemovePeer(bool resume)
     {
         if (joining || syncing || writerServing || writerState is null) return;
@@ -1680,6 +1735,8 @@ internal sealed class SyncWindow : Window
         resumeNoticeButton.IsEnabled = !busy && !writerServing && pendingNoticeConfig is not null
             && (pendingNoticePeers.Length > 0 || pendingNewNoticeRoom is not null) && writerState is not null;
         loadPeersButton.IsEnabled = !busy && (writerConfiguration is not null || configuration is not null);
+        renamePeerButton.IsEnabled = !busy && (writerConfiguration is not null || configuration is not null)
+            && peerList.SelectedIndex >= 0 && peerList.SelectedIndex < loadedPeers.Length;
         removePeerButton.IsEnabled = !busy && !writerServing && writerConfiguration is not null
             && writerState is not null && File.Exists(Path.Combine(Path.GetDirectoryName(writerConfiguration)!,
                 "authority-key.bin")) && pendingManagerRoom is null && pendingRevocationPeer is null
@@ -2974,6 +3031,15 @@ internal static class SyncCore
             callback, IntPtr.Zero));
     }
 
+    internal static int SetLocalPeerName(string configuration, string peer, string name)
+    {
+        var configBytes = Encoding.UTF8.GetBytes(configuration);
+        var peerBytes = Encoding.UTF8.GetBytes(peer);
+        var nameBytes = Encoding.UTF8.GetBytes(name);
+        return JoinSetLocalNameNative(configBytes, (nuint)configBytes.Length,
+            peerBytes, (nuint)peerBytes.Length, nameBytes, (nuint)nameBytes.Length);
+    }
+
     internal static (int Status, StagedExistingJoin? Staged) FetchExistingJoin(
         string configuration, string state, string output,
         CancellationToken cancellation, Action<string> status)
@@ -3857,6 +3923,10 @@ internal static class SyncCore
     [DllImport("p2p_sync_core", EntryPoint = "p2p_sync_join_peers_v1", CallingConvention = CallingConvention.Cdecl)]
     private static extern int JoinPeersNative(byte[] config, nuint configLength,
         OriginalsCallback callback, IntPtr context);
+
+    [DllImport("p2p_sync_core", EntryPoint = "p2p_sync_join_set_local_name_v1", CallingConvention = CallingConvention.Cdecl)]
+    private static extern int JoinSetLocalNameNative(byte[] config, nuint configLength,
+        byte[] peer, nuint peerLength, byte[] name, nuint nameLength);
 
     [DllImport("p2p_sync_core", EntryPoint = "p2p_sync_join_serve_v1", CallingConvention = CallingConvention.Cdecl)]
     private static extern int JoinServeNative(byte[] config, nuint configLength,

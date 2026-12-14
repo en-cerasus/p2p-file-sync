@@ -41,6 +41,48 @@ pub unsafe extern "C" fn p2p_sync_join_peers_v1(
     }
 }
 
+/// Save a name override shown only on this device. An empty name removes the
+/// override. Neither the peer ID nor signed membership is modified.
+/// # Safety
+/// All inputs are borrowed UTF-8 for the duration of this call.
+#[no_mangle]
+pub unsafe extern "C" fn p2p_sync_join_set_local_name_v1(
+    configuration: *const u8, configuration_len: usize,
+    peer: *const u8, peer_len: usize,
+    name: *const u8, name_len: usize,
+) -> i32 {
+    let (Some(configuration), Some(peer), Some(name)) = (
+        path(configuration, configuration_len), input(peer, peer_len, 64),
+        if name_len == 0 { Some("") } else { input(name, name_len, 256) },
+    ) else { return INVALID_ARGUMENT };
+    match catch_unwind(AssertUnwindSafe(||
+        provision::set_local_peer_name(configuration, peer, name))) {
+        Ok(Ok(())) => OK,
+        Ok(Err(_)) => 4,
+        Err(_) => 6,
+    }
+}
+
+#[cfg(test)]
+mod local_name_tests {
+    use super::*;
+
+    #[test]
+    fn ffi_can_clear_a_local_name_with_an_empty_buffer() {
+        let root = tempfile::tempdir().unwrap();
+        let share = provision::create_share(&root.path().join("share"), "Original").unwrap();
+        let config = share.server_configuration.to_str().unwrap().as_bytes();
+        let peer = share.peer.as_bytes();
+        let renamed = b"Renamed";
+        assert_eq!(unsafe { p2p_sync_join_set_local_name_v1(config.as_ptr(), config.len(),
+            peer.as_ptr(), peer.len(), renamed.as_ptr(), renamed.len()) }, OK);
+        assert_eq!(provision::list_peers(&share.server_configuration).unwrap().peers[0].label, "Renamed");
+        assert_eq!(unsafe { p2p_sync_join_set_local_name_v1(config.as_ptr(), config.len(),
+            peer.as_ptr(), peer.len(), std::ptr::null(), 0) }, OK);
+        assert_eq!(provision::list_peers(&share.server_configuration).unwrap().peers[0].label, "Original");
+    }
+}
+
 /// Issue a one-use admission key. `role` is 0 for reader or 1 for writer.
 /// Result JSON includes the secret key and must only be shown to the user.
 /// # Safety

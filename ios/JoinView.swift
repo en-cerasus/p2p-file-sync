@@ -49,6 +49,9 @@ struct JoinView: View {
     @State private var peerStatus = ""
     @State private var selectedRemovalPeer = ""
     @State private var confirmRemoval = false
+    @State private var selectedNamePeer = ""
+    @State private var draftPeerName = ""
+    @State private var editingPeerName = false
 
     private var peerConfigFolder: URL? {
         let path = !writerConfigPath.isEmpty ? writerConfigPath : directConfigPath
@@ -189,6 +192,12 @@ struct JoinView: View {
                                     Text("最終取得: 未確認").font(.caption).foregroundStyle(.secondary)
                                 }
                             }
+                            Button("この端末での表示名を変更") {
+                                selectedNamePeer = peer.peer
+                                draftPeerName = peer.display_name
+                                editingPeerName = true
+                            }
+                            .disabled(joining)
                             if managerFolder != nil && !peer.local {
                                 Button("この端末を登録解除", role: .destructive) {
                                     selectedRemovalPeer = peer.peer
@@ -220,6 +229,29 @@ struct JoinView: View {
             }
         } message: {
             Text("残る端末が次世代を受け取るまで切り替えません。オフライン端末がある場合は後で再開できます。")
+        }
+        .alert("この端末での表示名", isPresented: $editingPeerName) {
+            TextField("空欄で元の名前に戻す", text: $draftPeerName)
+            Button("保存") { Task { await renamePeer() } }
+            Button("キャンセル", role: .cancel) {}
+        } message: {
+            Text("この端末の表示だけ変わります。他端末の名前は変わりません。")
+        }
+    }
+
+    private func renamePeer() async {
+        guard let folder = peerConfigFolder, !selectedNamePeer.isEmpty else { return }
+        let peer = selectedNamePeer
+        let name = draftPeerName
+        let configuration = folder.appendingPathComponent("server.json")
+        do {
+            try await Task.detached(priority: .utility) {
+                try SyncCore.setLocalPeerName(configuration: configuration, peer: peer, name: name)
+            }.value
+            await loadPeers()
+            peerStatus = "この端末での表示名を更新しました。"
+        } catch {
+            peerStatus = "表示名を保存できませんでした。1～64文字で入力してください。"
         }
     }
 

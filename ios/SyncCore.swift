@@ -449,6 +449,21 @@ enum SyncCore {
         return try JSONDecoder().decode(PeerList.self, from: json)
     }
 
+    static func setLocalPeerName(configuration: URL, peer: String, name: String) throws {
+        let configBytes = Array(configuration.path.utf8)
+        let peerBytes = Array(peer.utf8)
+        let nameBytes = Array(name.utf8)
+        let result = configBytes.withUnsafeBufferPointer { config in
+            peerBytes.withUnsafeBufferPointer { member in
+                nameBytes.withUnsafeBufferPointer { display in
+                    p2p_sync_join_set_local_name_v1(config.baseAddress, config.count,
+                        member.baseAddress, member.count, display.baseAddress, display.count)
+                }
+            }
+        }
+        guard result == P2P_SYNC_OK else { throw CoreError.joinFailed(result) }
+    }
+
     static func beginJoin(key: String, displayName: String, output: URL) throws -> StartedJoin {
         let keyBytes = Array(key.utf8)
         let nameBytes = Array(displayName.utf8)
