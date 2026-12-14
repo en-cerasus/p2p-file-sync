@@ -2731,7 +2731,7 @@ internal sealed class SyncWindow : Window
         }
         var name = entry.Path is null ? "パス不明" : string.Join("/", entry.Path);
         if (MessageBox.Show(this,
-            $"{name} の履歴を新しい同期変更として復元します。\n現在の版が変わっていれば復元は拒否されます。",
+            $"{name} の履歴を新しい同期変更として復元します。\n現在の版が変わっていれば復元は拒否されます。\n共有元フォルダーにはファイルを書き戻しません。",
             "履歴の復元", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes)
         {
             return;
@@ -2741,7 +2741,9 @@ internal sealed class SyncWindow : Window
         try
         {
             var status = await Task.Run(() => SyncCore.RestoreWriterHistory(config, state, entry.Archive, entry.CurrentHeads[0]));
-            historyStatus.Text = status == 0 ? "履歴を新しい同期変更として復元しました。" : SyncCore.ErrorMessage(status);
+            historyStatus.Text = status == 0
+                ? "履歴を新しい同期変更として復元しました。共有元フォルダーにはファイルを書き戻していません。"
+                : SyncCore.ErrorMessage(status);
             if (status == 0) ClearWriterProtection();
             writerHistoryList.ItemsSource = null;
         }

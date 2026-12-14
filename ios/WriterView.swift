@@ -342,7 +342,7 @@ struct WriterView: View {
                 if let pendingHistory { Task { await restoreHistory(pendingHistory) } }
             }
         } message: {
-            Text("現在の版が変わっていれば復元は拒否されます。")
+            Text("現在の版が変わっていれば復元は拒否されます。共有元フォルダーにはファイルを書き戻しません。")
         }
         .confirmationDialog("履歴を削除", isPresented: $confirmDelete, titleVisibility: .visible) {
             Button("この履歴を削除", role: .destructive) {
@@ -930,7 +930,7 @@ struct WriterView: View {
                                                   archive: entry.archive, reviewed: entry.current_heads[0])
             }
             invalidateLists()
-            result = "履歴を新しい同期変更として復元しました。"
+            result = "履歴を新しい同期変更として復元しました。共有元フォルダーにはファイルを書き戻していません。"
         } catch {
             result = writerError(error)
         }
