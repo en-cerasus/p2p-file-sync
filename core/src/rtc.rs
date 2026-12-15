@@ -51,6 +51,13 @@ impl BridgeConfig {
             test_turn_url: None, test_relay_only: false }
     }
 
+    fn clamp_relay_limit(&mut self, user_limit: u64) -> Result<()> {
+        if user_limit == 0 { bail!("relay limit must be positive"); }
+        self.relay_byte_limit = Some(self.relay_byte_limit.map_or(user_limit,
+            |configured| configured.min(user_limit)));
+        Ok(())
+    }
+
     fn validate(&self) -> Result<()> {
         let local_test = self.signal_url.starts_with("ws://127.0.0.1:")
             || self.signal_url.starts_with("ws://localhost:");
@@ -210,11 +217,27 @@ async fn tunnel(channel: Arc<dyn DataChannel>, mode: BridgeMode,
     Ok(())
 }
 
-pub fn run(configuration: &Path, cancelled: &dyn Fn() -> bool,
-    status: &dyn Fn(&str)) -> Result<()> {
+fn read_config(configuration: &Path) -> Result<BridgeConfig> {
     let bytes = fs::read(configuration)?;
     if bytes.len() > 4096 { bail!("WebRTC configuration too large"); }
-    let config: BridgeConfig = serde_json::from_slice(&bytes)?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+pub fn run(configuration: &Path, cancelled: &dyn Fn() -> bool,
+    status: &dyn Fn(&str)) -> Result<()> {
+    let config = read_config(configuration)?;
+    run_config(&config, cancelled, status)
+}
+
+/// Apply a user-selected ceiling without enabling TURN or relaxing a lower
+/// ceiling already present in the configuration.
+pub fn run_with_limit(configuration: &Path, user_limit: u64,
+    cancelled: &dyn Fn() -> bool, status: &dyn Fn(&str)) -> Result<()> {
+    let mut config = read_config(configuration)?;
+    // An existing TURN setup must already be valid and explicitly capped.
+    // The GUI ceiling must not make an incomplete paid-route setup usable.
+    config.validate()?;
+    config.clamp_relay_limit(user_limit)?;
     run_config(&config, cancelled, status)
 }
 
@@ -434,6 +457,22 @@ async fn selected_route(connection: &dyn PeerConnection) -> Option<(bool, u64, u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn user_limit_does_not_enable_turn_or_raise_a_lower_limit() {
+        let mut config = BridgeConfig::direct(
+            "wss://example.com/signal".into(),
+            "0123456789abcdef0123456789abcdef".into(),
+            "127.0.0.1:8765".parse().unwrap(), BridgeMode::Connect);
+        config.clamp_relay_limit(100).unwrap();
+        assert!(config.turn_username.is_none() && config.turn_password.is_none());
+        assert_eq!(config.relay_byte_limit, Some(100));
+        config.relay_byte_limit = Some(50);
+        config.clamp_relay_limit(100).unwrap();
+        assert_eq!(config.relay_byte_limit, Some(50));
+        assert!(config.clamp_relay_limit(0).is_err());
+        assert_eq!(config.relay_byte_limit, Some(50));
+    }
 
     #[test]
     fn rejects_remote_tcp_and_incomplete_turn_credentials() {

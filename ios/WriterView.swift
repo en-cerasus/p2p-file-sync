@@ -9,6 +9,7 @@ struct WriterView: View {
     @Environment(\.scenePhase) private var phase
     @AppStorage("writerConfigBookmark") private var configBookmark = Data()
     @AppStorage("writerInternalConfigPath") private var internalConfigPath = ""
+    @AppStorage("relayLimitMiB") private var relayLimitMiB = 100
     @State private var configFolder: URL?
     @State private var creatingShare = false
     @State private var showingCreateShare = false
@@ -170,6 +171,14 @@ struct WriterView: View {
                     .disabled(configFolder == nil || serving || refreshing || catchingUp || inspecting || phase != .active)
                 Button("配信を停止") { stopServer() }
                     .disabled(!serving || cancellation?.isCancelled() == true)
+                Picker("TURN中継の上限（MiB）", selection: $relayLimitMiB) {
+                    ForEach([10, 100, 500, 1024, 5120, 10240], id: \.self) { value in
+                        Text("\(value) MiB").tag(value)
+                    }
+                }
+                .disabled(serving)
+                Text("有効なTURN設定がある場合だけ次回接続から適用します。")
+                    .font(.caption).foregroundStyle(.secondary)
                 Text(serverStatus).foregroundStyle(.secondary)
                 if !rtcRouteStatus.isEmpty { Text(rtcRouteStatus).foregroundStyle(.secondary) }
                 Text("取得と共有元の登録・更新は配信を停止してから行います。配信は画面を開いている間に動作し、アプリがバックグラウンドへ移ると停止します。")

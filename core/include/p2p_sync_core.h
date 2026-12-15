@@ -285,6 +285,12 @@ int32_t p2p_sync_writer_serve(const uint8_t *config, size_t config_len,
 int32_t p2p_sync_rtc_bridge_run_v1(const uint8_t *config, size_t config_len,
                                    p2p_sync_originals_callback status,
                                    p2p_sync_cancel_callback cancellation, void *context);
+/* Apply an additional user-selected TURN byte ceiling. A lower rtc.json
+   ceiling remains effective. This does not configure TURN credentials. */
+int32_t p2p_sync_rtc_bridge_run_v2(const uint8_t *config, size_t config_len,
+                                   uint64_t user_relay_limit,
+                                   p2p_sync_originals_callback status,
+                                   p2p_sync_cancel_callback cancellation, void *context);
 
 /* Publish new and changed regular files from a selected source folder.
    The source must not contain private keys or the state directory. Missing

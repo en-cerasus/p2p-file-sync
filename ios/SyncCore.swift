@@ -684,10 +684,13 @@ enum SyncCore {
     static func runRTCBridge(configuration: URL, cancellation: Cancellation,
                              onStatus: @escaping @Sendable (String) -> Void) throws {
         let config = Array(configuration.path.utf8)
+        let selected = UserDefaults.standard.integer(forKey: "relayLimitMiB")
+        let limitMiB = [10, 100, 500, 1024, 5120, 10240].contains(selected) ? selected : 100
+        let limitBytes = UInt64(limitMiB) * 1024 * 1024
         var callbacks = RTCContext(cancellation: cancellation, onStatus: onStatus)
         let status = withUnsafeMutablePointer(to: &callbacks) { context in
             config.withUnsafeBufferPointer { bytes in
-                p2p_sync_rtc_bridge_run_v1(bytes.baseAddress, bytes.count,
+                p2p_sync_rtc_bridge_run_v2(bytes.baseAddress, bytes.count, limitBytes,
                     { context, data, length in
                         guard let context, let data else { return }
                         let callbacks = context.assumingMemoryBound(to: RTCContext.self).pointee

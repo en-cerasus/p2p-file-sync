@@ -502,6 +502,7 @@ struct DirectSyncView: View {
     @AppStorage(BackgroundSync.bookmarkKey) private var configBookmark = Data()
     @AppStorage(BackgroundSync.internalKey) private var internalConfigPath = ""
     @AppStorage(BackgroundSync.enabledKey) private var automaticSync = false
+    @AppStorage("relayLimitMiB") private var relayLimitMiB = 100
     @AppStorage("P2PSync.receiverRejoinArchive") private var rejoinArchivePath = ""
     @AppStorage("P2PSync.receiverRejoinArchiveConfig") private var rejoinArchiveConfig = ""
     @AppStorage("P2PSync.receiverRejoinPreparedDestination") private var rejoinPreparedDestination = ""
@@ -578,6 +579,14 @@ struct DirectSyncView: View {
 
             Toggle("自動同期", isOn: $automaticSync)
                 .disabled(configFolder == nil || stopping)
+            Picker("TURN中継の上限（MiB）", selection: $relayLimitMiB) {
+                ForEach([10, 100, 500, 1024, 5120, 10240], id: \.self) { value in
+                    Text("\(value) MiB").tag(value)
+                }
+            }
+            .disabled(syncing)
+            Text("有効なTURN設定がある場合だけ次回接続から適用します。")
+                .font(.caption).foregroundStyle(.secondary)
 
             if syncing {
                 ProgressView(archiving ? (rejoinProgress.isEmpty ? "復帰処理中…" : rejoinProgress) :

@@ -71,6 +71,8 @@ internal sealed class SyncWindow : Window
     private readonly ListBox peerList = new() { MaxHeight = 180 };
     private readonly Button renamePeerButton = new() { Content = "選択した端末の表示名を変更（この端末のみ）", Margin = new Thickness(0, 8, 0, 0) };
     private readonly TextBlock peerStatus = new() { TextWrapping = TextWrapping.Wrap };
+    private readonly ComboBox relayLimitBox = new() { Width = 180, HorizontalAlignment = HorizontalAlignment.Left,
+        Margin = new Thickness(0, 4, 0, 0), ItemsSource = new[] { 10, 100, 500, 1024, 5120, 10240 }, SelectedIndex = 1 };
     private readonly Button removePeerButton = new() { Content = "選択した端末を登録解除", Margin = new Thickness(0, 8, 0, 0) };
     private readonly Button resumeRevocationButton = new() { Content = "登録解除を再開", Margin = new Thickness(0, 8, 0, 0) };
     private SyncCore.PeerEntry[] loadedPeers = [];
@@ -257,6 +259,10 @@ internal sealed class SyncWindow : Window
         sharePanel.Children.Add(removePeerButton);
         sharePanel.Children.Add(resumeRevocationButton);
         sharePanel.Children.Add(peerStatus);
+        sharePanel.Children.Add(new TextBlock { Text = "TURN中継の上限（MiB・次回接続から）", Margin = new Thickness(0, 16, 0, 0) });
+        sharePanel.Children.Add(relayLimitBox);
+        sharePanel.Children.Add(new TextBlock { Text = "有効なTURN設定がある場合だけ適用します。TURNはここから有効化されません。",
+            TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 4, 0, 0) });
         writerPanel.Children.Add(new TextBlock { Text = "共有元・履歴", FontSize = 24, FontWeight = FontWeights.SemiBold });
         AddPicker(writerPanel, writerConfigButton, writerConfigLabel, "書き込みピア設定が未選択です");
         AddPicker(writerPanel, writerStateButton, writerStateLabel, "状態フォルダーが未選択です");
@@ -400,6 +406,7 @@ internal sealed class SyncWindow : Window
         peerList.SelectionChanged += (_, _) => UpdateControls();
         renamePeerButton.Click += async (_, _) => await RenamePeer();
         removePeerButton.Click += async (_, _) => await RemovePeer(false);
+        relayLimitBox.SelectionChanged += (_, _) => SavePreferences();
         resumeRevocationButton.Click += async (_, _) => await RemovePeer(true);
         cancelJoinButton.Click += (_, _) =>
         {
@@ -1424,9 +1431,10 @@ internal sealed class SyncWindow : Window
         {
             joinStatus.Text = "管理端末の通常配信に接続しています…";
             var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var relayLimit = UserRelayLimitBytes;
             bridge = Task.Run(() =>
             {
-                var status = SyncCore.RunRtcBridge(rtc, bridgeStop.Token, phase =>
+                var status = SyncCore.RunRtcBridge(rtc, relayLimit, bridgeStop.Token, phase =>
                 {
                     if (phase == "ready") ready.TrySetResult();
                     if (phase == "failed") ready.TrySetException(new IOException("WebRTC 接続に失敗しました。"));
@@ -1579,7 +1587,11 @@ internal sealed class SyncWindow : Window
         string? ReceiverRejoinArchive = null,
         string? ReceiverRejoinPreparedDestination = null,
         string? ReceiverRejoinPreparedState = null,
-        bool AutomaticServe = false);
+        bool AutomaticServe = false,
+        int RelayLimitMiB = 100);
+
+    private ulong UserRelayLimitBytes => (ulong)(relayLimitBox.SelectedItem is int value ? value : 100)
+        * 1024UL * 1024UL;
 
     private static string PreferencesPath => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "P2PSync", "preferences.json");
@@ -1647,6 +1659,8 @@ internal sealed class SyncWindow : Window
             autoSync.IsChecked = preferences.AutomaticSync;
             autoServe.IsChecked = preferences.AutomaticServe
                 && writerConfiguration is not null && writerState is not null;
+            relayLimitBox.SelectedItem = new[] { 10, 100, 500, 1024, 5120, 10240 }
+                .Contains(preferences.RelayLimitMiB) ? preferences.RelayLimitMiB : 100;
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)
         {
@@ -1670,7 +1684,8 @@ internal sealed class SyncWindow : Window
                 pendingRevocationConfig, pendingRevocationState, pendingRevocationPeer,
                 pendingRevocationPeers, receiverRejoinArchive,
                 receiverRejoinPreparedDestination, receiverRejoinPreparedState,
-                autoServe.IsChecked == true);
+                autoServe.IsChecked == true,
+                relayLimitBox.SelectedItem is int value ? value : 100);
             using (var file = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
                 JsonSerializer.Serialize(file, preferences);
@@ -1843,6 +1858,7 @@ internal sealed class SyncWindow : Window
         {
             var rtc = Path.Combine(Path.GetDirectoryName(config)!, "rtc.json");
             var bridgeStarted = 0;
+            var relayLimit = UserRelayLimitBytes;
             var status = await Task.Run(() => SyncCore.ServeWriter(config, state, operation.Token, address =>
             {
                 Dispatcher.BeginInvoke(new Action(() =>
@@ -1853,7 +1869,7 @@ internal sealed class SyncWindow : Window
                 {
                     _ = Task.Run(() =>
                     {
-                        var bridgeStatus = SyncCore.RunRtcBridge(rtc, operation.Token, phase =>
+                        var bridgeStatus = SyncCore.RunRtcBridge(rtc, relayLimit, operation.Token, phase =>
                             Dispatcher.BeginInvoke(new Action(() =>
                             {
                                 if (!closing && writerServing)
@@ -2391,12 +2407,13 @@ internal sealed class SyncWindow : Window
         try
         {
             var rtc = Path.Combine(Path.GetDirectoryName(config)!, "rtc.json");
+            var relayLimit = UserRelayLimitBytes;
             if (File.Exists(rtc))
             {
                 var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                 _ = Task.Run(() =>
                 {
-                    var status = SyncCore.RunRtcBridge(rtc, bridgeStop.Token, phase =>
+                    var status = SyncCore.RunRtcBridge(rtc, relayLimit, bridgeStop.Token, phase =>
                     {
                         if (phase == "ready") ready.TrySetResult();
                         if (phase == "failed") ready.TrySetException(new IOException("WebRTC 接続に失敗しました。"));
@@ -2494,12 +2511,13 @@ internal sealed class SyncWindow : Window
         try
         {
             var rtc = Path.Combine(Path.GetDirectoryName(config)!, "rtc.json");
+            var relayLimit = UserRelayLimitBytes;
             if (File.Exists(rtc))
             {
                 var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                 _ = Task.Run(() =>
                 {
-                    var status = SyncCore.RunRtcBridge(rtc, bridgeStop.Token, phase =>
+                    var status = SyncCore.RunRtcBridge(rtc, relayLimit, bridgeStop.Token, phase =>
                     {
                         if (phase == "ready") ready.TrySetResult();
                         if (phase == "failed") ready.TrySetException(new IOException("WebRTC 接続に失敗しました。"));
@@ -3662,10 +3680,11 @@ internal static class SyncCore
             }, _ => cancellation.IsCancellationRequested ? (byte)1 : (byte)0, IntPtr.Zero);
     }
 
-    internal static int RunRtcBridge(string config, CancellationToken cancellation, Action<string> onStatus)
+    internal static int RunRtcBridge(string config, ulong userRelayLimit,
+        CancellationToken cancellation, Action<string> onStatus)
     {
         var configBytes = Encoding.UTF8.GetBytes(config);
-        return RtcBridgeNative(configBytes, (nuint)configBytes.Length,
+        return RtcBridgeNative(configBytes, (nuint)configBytes.Length, userRelayLimit,
             (_, data, length) =>
             {
                 if (length > 128) return;
@@ -3994,8 +4013,8 @@ internal static class SyncCore
         byte[] joined, nuint joinedLength, byte[] state, nuint stateLength,
         OriginalsCallback status, CancellationCallback cancellation, IntPtr context);
 
-    [DllImport("p2p_sync_core", EntryPoint = "p2p_sync_rtc_bridge_run_v1", CallingConvention = CallingConvention.Cdecl)]
-    private static extern int RtcBridgeNative(byte[] config, nuint configLength,
+    [DllImport("p2p_sync_core", EntryPoint = "p2p_sync_rtc_bridge_run_v2", CallingConvention = CallingConvention.Cdecl)]
+    private static extern int RtcBridgeNative(byte[] config, nuint configLength, ulong userRelayLimit,
         OriginalsCallback status, CancellationCallback cancellation, IntPtr context);
 
     [DllImport("p2p_sync_core", EntryPoint = "p2p_sync_pull_v7", CallingConvention = CallingConvention.Cdecl)]

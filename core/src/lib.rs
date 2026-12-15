@@ -331,6 +331,42 @@ pub unsafe extern "C" fn p2p_sync_rtc_bridge_run_v1(
     }
 }
 
+/// Run the same bridge with an additional user-selected TURN byte ceiling.
+/// A lower ceiling in rtc.json remains effective; this never enables TURN.
+///
+/// # Safety
+/// The config path is readable UTF-8. Callbacks and context remain valid for
+/// the call; callbacks must not unwind or retain the status buffer.
+#[no_mangle]
+pub unsafe extern "C" fn p2p_sync_rtc_bridge_run_v2(
+    config: *const u8,
+    config_len: usize,
+    user_relay_limit: u64,
+    status: Option<OriginalsCallback>,
+    cancellation: Option<CancellationCallback>,
+    context: *mut std::ffi::c_void,
+) -> i32 {
+    let (Some(status), Some(cancellation)) = (status, cancellation) else {
+        return INVALID_ARGUMENT;
+    };
+    let Some(config) = (unsafe { borrowed_text(config, config_len, 32_768) }) else {
+        return INVALID_ARGUMENT;
+    };
+    if user_relay_limit == 0 { return INVALID_ARGUMENT; }
+    let cancelled = || cancellation(context) != 0;
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        rtc::run_with_limit(std::path::Path::new(config), user_relay_limit, &cancelled, &|state| {
+            status(context, state.as_ptr(), state.len());
+        })
+    }));
+    if cancelled() { return 7; }
+    match outcome {
+        Ok(Ok(())) => OK,
+        Ok(Err(_)) => 4,
+        Err(_) => 6,
+    }
+}
+
 /// Pull with optional cancellation. Return 7 when cancellation is observed.
 ///
 /// # Safety
