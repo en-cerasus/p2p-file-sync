@@ -2536,6 +2536,14 @@ pub struct PendingLocalFile {
     pub destination: Option<Vec<String>>,
 }
 
+#[cfg(target_os = "ios")]
+pub enum PendingScanError {
+    Layout(HostError),
+    Lock(HostError),
+    Open(HostError),
+    List(HostError),
+}
+
 struct LocalReceiverLayout {
     roster: Roster,
     migration: Option<MigrationConfig>,
@@ -2727,17 +2735,21 @@ fn pending_local_file(store: &Store, intent: &crate::materialize::FileIntent,
 
 #[cfg(target_os = "ios")]
 pub fn pending_local_files(configuration: &Path, state: &Path, destination: &Path)
-    -> Result<Vec<PendingLocalFile>, HostError> {
-    let layout = local_receiver_layout(configuration, state, destination)?;
-    let _receiver_session = lock_receiver_session(&layout.share_root)?;
+    -> Result<Vec<PendingLocalFile>, PendingScanError> {
+    let layout = local_receiver_layout(configuration, state, destination)
+        .map_err(PendingScanError::Layout)?;
+    let _receiver_session = lock_receiver_session(&layout.share_root)
+        .map_err(PendingScanError::Lock)?;
     if !layout.state.exists() && !layout.witness.exists() {
         return Ok(Vec::new());
     }
-    let (store, _, _) = open_local_receiver(configuration, layout)?;
-    let pending = store.pending_files_with_paths().map_err(HostError::Materialize)?;
+    let (store, _, _) = open_local_receiver(configuration, layout)
+        .map_err(PendingScanError::Open)?;
+    let pending = store.pending_files_with_paths()
+        .map_err(|error| PendingScanError::List(HostError::Materialize(error)))?;
     let files: Result<Vec<_>, _> = pending.iter()
         .map(|(intent, path)| pending_local_file(&store, intent, path.clone())).collect();
-    Ok(files?.into_iter().flatten().collect())
+    Ok(files.map_err(PendingScanError::List)?.into_iter().flatten().collect())
 }
 
 /// The caller must hold NSFileCoordinator write access for every URL in the

@@ -1727,7 +1727,17 @@ pub unsafe extern "C" fn p2p_sync_ios_pending_v1(
         receiver_paths([(config, config_len), (state, state_len), (destination, destination_len)])
     }) else { return INVALID_ARGUMENT };
     let result = std::panic::catch_unwind(|| {
-        let pending = host::pending_local_files(config, state, destination).map_err(host_error_code)?;
+        let pending = host::pending_local_files(config, state, destination).map_err(|error| {
+            use host::PendingScanError;
+            let (stage, cause) = match error {
+                PendingScanError::Layout(cause) => (12, cause),
+                PendingScanError::Lock(cause) => (13, cause),
+                PendingScanError::Open(cause) => (14, cause),
+                PendingScanError::List(cause) => (15, cause),
+            };
+            let code = host_error_code(cause);
+            if code == 3 { stage } else { code }
+        })?;
         serde_json::to_vec(&pending).map_err(|_| 6)
     });
     match result {
