@@ -1496,7 +1496,11 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let manager = provision::create_share(&root.path().join("manager"), "Windows").unwrap();
         let state = root.path().join("manager-state");
-        drop(Sender::open(&manager.server_configuration, &state).unwrap());
+        let source = root.path().join("joined-sync.tja");
+        fs::write(&source, b"joined generation file").unwrap();
+        let mut initial_sender = Sender::open(&manager.server_configuration, &state).unwrap();
+        initial_sender.publish(&source).unwrap();
+        drop(initial_sender);
         let invite = provision::issue_invitation(&manager.server_configuration, Role::Reader,
             600, provision::DEFAULT_SIGNAL_URL).unwrap();
         let draft = root.path().join("draft");
@@ -1515,6 +1519,7 @@ mod tests {
             &staged.configuration, &state, &invite.room).is_err());
         let active = provision::activate_ready_join_generation(&manager.server_configuration,
             &state, &invite.room).unwrap();
+        let active_sync = active.clone();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let previous = manager.server_configuration.clone();
@@ -1537,6 +1542,42 @@ mod tests {
             &peer_state).is_err());
         fs::write(&marker, intact).unwrap();
         drop(Sender::open(&joined.server_configuration, &peer_state).unwrap());
+
+        // The first ordinary pull must work with the state root already used
+        // to confirm the joining device's activated generation.
+        let manager_state = root.path().join("manager-state");
+        let mut current_sender = Sender::open(&active_sync, &manager_state).unwrap();
+        let sync_listener = current_sender.bind().unwrap();
+        let sync_address = sync_listener.local_addr().unwrap();
+        sync_listener.set_nonblocking(true).unwrap();
+        let mut direct: serde_json::Value = serde_json::from_slice(
+            &fs::read(&joined.direct_configuration).unwrap()).unwrap();
+        direct["address"] = sync_address.to_string().into();
+        fs::write(&joined.direct_configuration, serde_json::to_vec(&direct).unwrap()).unwrap();
+        let destination = root.path().join("joined-files");
+        fs::create_dir(&destination).unwrap();
+        std::thread::scope(|scope| {
+            let serving = scope.spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                let socket = loop {
+                    match sync_listener.accept() {
+                        Ok((socket, _)) => break socket,
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock
+                            && Instant::now() < deadline =>
+                            std::thread::sleep(Duration::from_millis(10)),
+                        Err(error) => panic!("joined sync listener: {error}"),
+                    }
+                };
+                socket.set_nonblocking(false).unwrap();
+                current_sender.serve(socket).unwrap();
+            });
+            let report = host::pull_from_config(&joined.direct_configuration,
+                &peer_state, &destination).unwrap();
+            assert_eq!(report.files_published, 1);
+            serving.join().unwrap();
+        });
+        assert_eq!(fs::read(destination.join("joined-sync.tja")).unwrap(),
+            b"joined generation file");
     }
 
     #[test]
