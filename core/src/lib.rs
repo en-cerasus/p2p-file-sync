@@ -1766,7 +1766,16 @@ pub unsafe extern "C" fn p2p_sync_ios_pending_v1(
         let pending = host::pending_local_files(config, state, destination).map_err(|error| {
             use host::PendingScanError;
             let (stage, cause) = match error {
-                PendingScanError::Layout(cause) => (12, cause),
+                PendingScanError::Layout(cause) => {
+                    let stage = if matches!(&cause, host::HostError::Io(_)) {
+                        // Distinguish the two paths opened by the layout before
+                        // falling back to the existing generic layout error.
+                        if std::fs::File::open(config).is_err() { 16 }
+                        else if destination.canonicalize().is_err() { 17 }
+                        else { 12 }
+                    } else { 12 };
+                    (stage, cause)
+                },
                 PendingScanError::Lock(cause) => (13, cause),
                 PendingScanError::Open(cause) => (14, cause),
                 PendingScanError::List(cause) => (15, cause),

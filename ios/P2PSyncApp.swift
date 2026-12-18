@@ -541,7 +541,9 @@ struct DirectSyncView: View {
     var body: some View {
         Form {
             Section {
-                Button("接続設定フォルダーを選択") { pickingFolder = true }
+                Button("手動の接続設定を選択") { pickingFolder = true }
+                Text("共有キーで参加した場合、接続設定は自動で選ばれます。")
+                    .font(.caption).foregroundStyle(.secondary)
                 if let configFolder {
                     Text(configFolder.lastPathComponent)
                         .foregroundStyle(.secondary)
@@ -834,6 +836,8 @@ struct DirectSyncView: View {
             case 2: result = "接続設定または保存先を確認してください。"
             case 3: result = "保存領域にアクセスできないため、保存済みの変更を反映できませんでした。"
             case 12: result = "同期設定または受信先を読み込めませんでした（段階12）。接続設定と受信先の表示を確認してください。"
+            case 16: result = "アプリ内の接続設定ファイルを開けませんでした（段階16）。既存データを消さずに原因を確認してください。"
+            case 17: result = "受信先フォルダーを開けませんでした（段階17）。Filesアプリで受信先を確認してください。"
             case 13: result = "同期状態の排他ロックを開けませんでした（段階13）。アプリを再起動して確認してください。"
             case 14: result = "保存済み同期状態を開けませんでした（段階14）。既存データを消さずに原因を確認してください。"
             case 15: result = "保存済み変更の一覧を読めませんでした（段階15）。既存データを消さずに原因を確認してください。"
